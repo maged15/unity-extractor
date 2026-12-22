@@ -25,6 +25,7 @@ checked against the shipped data, but playing the updated game is still to be te
 | `audio_clips.py` | Puts FMOD Vorbis audio back into `.ogg` without re-encoding |
 | `static_meshes.py` | Separates static-batched meshes (**not yet tested on real data**) |
 | `stage_shaders.py` | Stages rebuilt shaders (**needs shader tools that are not in this repository**) |
+| `catalog.py`, `catalog_ids.py` | Decode the shipped Addressables catalog and give new bundled assets the developers' own GUIDs |
 | `install_staged.py` | Checks every link, then installs with backups and reads everything back |
 | `prove.py`, `prove_assets.py`, `compare_player_data.py` | Regenerate or compare data to test the results |
 
