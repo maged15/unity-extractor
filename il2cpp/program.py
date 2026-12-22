@@ -62,8 +62,7 @@ class Program:
                     at = l.raw.find(name + b'\0', at + 1, off + size)
                     if at < 0:
                         break
-                    if at == off or l.raw[at - 1] == 0:
-                        text[va + at - off] = name.decode()
+                    text[va + at - off] = name.decode()            # also at the end of a longer name: linkers keep "Drawing.dll" inside "System.Drawing.dll"
         for a, v in words:
             if v in text:
                 where['name'].append((a, text[v]))
@@ -277,7 +276,8 @@ class Program:
                 return ('method', (self.specs[i][0], i)) if i < len(self.specs) else None
             if kind in ('field', 'rva'):
                 t, f = self.m.field_refs[i]
-                return kind, (self.type(t), f)
+                t = self.type(t)
+                return kind, (t, self.m.types[t.index].fieldStart + f)          # counted within its class
             if kind == 'string':
                 return ('string', self.m.literal(i)) if i < self.m.literals else None
         except (IndexError, KeyError, struct.error):

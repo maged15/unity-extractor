@@ -53,11 +53,14 @@ class Side:
     """One player: its files (loaded on demand), a type-tree generator for its assemblies, and
     per-file indexes (GameObject paths, component owners, script classes, canonical names)."""
 
-    def __init__(self, game: Path, bundles: bool = False, version: str = '2022.3.62f2'):
+    def __init__(self, game: Path, bundles: bool = False, version: str = '2022.3.62f2', managed: Path = None):
         self.data = data_dir(game)
         self.env = UnityPy.Environment(path=str(self.data))
         self.generator = TypeTreeGenerator(version)
-        self.generator.load_local_game(str(game))
+        if managed:                           # DLLs made from an Il2Cpp build
+            self.generator.load_local_dll_folder(str(managed))
+        else:
+            self.generator.load_local_game(str(game))
         self.env.typetree_generator = self.generator
         self.index: dict[int, dict] = {}      # id(SerializedFile) -> index
         self.names: dict[tuple, tuple] = {}   # (id(sf), path_id) -> canonical name

@@ -89,6 +89,11 @@ class Writer:
             if not isinstance(e, E):
                 return
             e = real(e)
+            if e.op == 'cat':                                       # halves of one value that went around a loop separately
+                whole = mc.join(*e.a)
+                if whole.op != 'cat':
+                    e.op, e.a = 'same', whole
+                    e = real(e)
             self.uses[id(e)] += 1
             self.users.setdefault(id(e), set()).add(b.index)
             if id(e) in self.need:
@@ -365,6 +370,11 @@ class Writer:
             d = self.m.methods[k]
             if d.flags & 7 == 6 and not d.parameterCount and bool(d.flags & 0x10) == static and (self.m.string(d.name) == want or want is None and self.rec.returns_field(k, f)):
                 return k
+        if owner.value and not static:                          # a conversion, such as the one from LayerMask to int
+            for k in self.x.methods_of(owner):
+                d = self.m.methods[k]
+                if d.flags & 7 == 6 and d.flags & 0x10 and d.parameterCount == 1 and self.p.type(self.m.params[d.parameterStart].type) == owner and self.rec.returns_field(k, f):
+                    return k
         raise Unknown(f'the hidden field {owner.name}.{name}')
 
     def setter(self, f, owner):
@@ -412,6 +422,8 @@ class Writer:
     def step_into(self, f, owner, address, static=False):
         if not self.reach(f):
             k = self.getter(f, owner, static)
+            if not static and self.m.methods[k].flags & 0x10:
+                self.token(0x71, self.asm.token(owner))
             self.token(0x28 if owner.value or static else 0x6f, self.asm.method_token(k, owner))
             if address:
                 t = self.x.type_of_path(owner, ((f, owner),))
@@ -823,7 +835,7 @@ class Writer:
             by = dict(rows)
             for path in order:
                 self.push_as(by[path], self.x.type_of_path(t, path))
-            return self.token(0x73, self.asm.method_token(k, t))
+            return self.token(0x28 if self.m.methods[k].flags & 0x10 else 0x73, self.asm.method_token(k, t))
         n = self.local(t)
         self.ldloca(n)
         self.token(0xfe15, self.asm.token(t))
@@ -1123,7 +1135,7 @@ class Recovery:
         if program.l.arch == 'x64':
             from x64 import X64 as Machine
         else:
-            raise Unknown(f'code for {program.l.arch} processors')
+            Machine = None                                  # declarations only
         self.machine, self.lifted, self.makers, self.fields = Machine, {}, {}, {}
         self.friends = {}
         self.good, self.bad, self.reasons = 0, {}, collections.Counter()
@@ -1151,6 +1163,9 @@ class Recovery:
                 reason = str(e)
             except RecursionError:
                 reason = 'an expression of extraordinary size'
+        return self.give_up(asm, k, reason)
+
+    def give_up(self, asm, k, reason):
         self.bad[k] = reason
         self.reasons[reason] += 1
         text = struct.pack('<I', asm.user('Not recovered from Il2Cpp: ' + reason))
@@ -1163,10 +1178,24 @@ class Recovery:
             x = self.lift(k)
         except Unknown:
             return False
-        e = real(x.blocks[0].term[1]) if len(x.reached) == 1 and x.blocks[0].term[0] == 'return' and x.blocks[0].term[1] is not None else None
+        e = self.result(x)
+        return e is not None and (e.op == 'load' and (e.a[0] in ('obj', 'ref') and real(e.a[1]).op == 'param' or e.a[0] == 'statics') and [p[0] for p in e.a[3]] == [f]
+                                  or e.op == 'part' and real(e.a[0]).op == 'param' and [p[0] for p in e.a[1]] == [f])
+
+    @staticmethod
+    def result(x):
+        """What a method returns that goes straight to its end and changes nothing on the way."""
+        b = x.blocks[0]
+        for _ in range(8):
+            if any(q.op != 'load' for q in b.stmts):
+                return None
+            if b.term[0] != 'jump':
+                break
+            b = b.term[1]
+        e = real(b.term[1]) if b.term[0] == 'return' and b.term[1] is not None else None
         while e is not None and e.op in ('zx', 'sx', 'tr'):
             e = real(e.a[0])
-        return e is not None and e.op == 'load' and (e.a[0] in ('obj', 'ref') and real(e.a[1]).op == 'param' or e.a[0] == 'statics') and [p[0] for p in e.a[3]] == [f] and not any(q.op != 'load' for q in x.blocks[0].stmts)
+        return e
 
     def sets_field(self, k, f):
         """True when a method does nothing but keep its argument in a field."""
@@ -1196,13 +1225,20 @@ class Recovery:
             d = self.m.types[t.index]
             for k in range(d.methodStart, d.methodStart + d.methodCount):
                 q = self.m.methods[k]
-                if self.m.string(q.name) != '.ctor' or not q.parameterCount or q.flags & 7 != 6:
+                fixed = q.flags & 0x10 and self.p.type(q.returns) == t
+                if self.m.string(q.name) != '.ctor' and not fixed or not q.parameterCount or q.flags & 7 != 6:
                     continue
                 try:
                     x = self.lift(k)
                 except Unknown:
                     continue
                 table = {}
+                if fixed:                                        # a static method that puts its arguments into a new one
+                    e = self.result(x)
+                    rows = [(p, real(v)) for p, v in e.a[1]] if e is not None and e.op == 'make' else ()
+                    if len(rows) == q.parameterCount and all(v.op == 'param' for _, v in rows) and {v.a for _, v in rows} == set(range(len(rows))):
+                        self.makers[t].append((k, [p for p, _ in sorted(rows, key=lambda r: r[1].a)]))
+                    continue
                 for s in (s for b in x.blocks if b.index in x.reached for s in b.stmts if s.op != 'load'):
                     v = real(s.a[4]) if s.op == 'store' else None
                     if v is not None and isc(v, 0) and self.p.type(self.m.fields[s.a[3][-1][0]].type).attrs & 7 == 1:

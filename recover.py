@@ -9,7 +9,7 @@ existing project is needed. Engine data is written as shipped (textures and mesh
 numbers in the shortest form that reads back to the same bits), and whatever could not be recovered
 is listed in recovery-report.json instead of being guessed.
 """
-import argparse, collections, contextlib, functools, gc, json, multiprocessing, os, re, sys, time, traceback, zlib
+import argparse, atexit, collections, contextlib, functools, gc, json, multiprocessing, os, re, shutil, sys, tempfile, time, traceback, zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -66,7 +66,11 @@ class Recover:
         ut.set_version(self.version)
         self.il2cpp = (self.game / 'GameAssembly.dll').exists() or (self.data / 'il2cpp_data').exists()
         self.log(f'{self.data.name[:-5]}: Unity {self.version}, {"Il2Cpp" if self.il2cpp else "Mono"}')
-        self.b = Build(self.game, None, True, self.version)
+        self.managed, self.methods = self.data / 'Managed', {}
+        if self.il2cpp:
+            self.step(0.01, 'Recovering code from the machine code')
+            self.managed = self.from_il2cpp()
+        self.b = Build(self.game, None, True, self.version, self.managed if self.il2cpp else None)
         self.at, self.files, self.taken, self.same = {}, {}, set(), {}
         self.h, self.script_refs, self.words, self.field_names = {}, {}, {}, {}
         self.missing, self.stats, self.notes = collections.Counter(), collections.Counter(), collections.defaultdict(list)
@@ -76,6 +80,20 @@ class Recover:
 
     def log(self, text):
         print(f'[{time.time() - self.t0:6.0f}s] {text}', flush=True)
+
+    def from_il2cpp(self):
+        """DLLs like those of a Mono build, made from the game's metadata and machine code."""
+        sys.path.insert(0, str(Path(__file__).resolve().parent / 'il2cpp'))
+        import managed
+        where = managed.find(self.game, self.data)
+        if where is None:
+            raise SystemExit('this is an Il2Cpp game, but its GameAssembly library or global-metadata.dat is missing')
+        folder = Path(tempfile.mkdtemp(prefix='recover-il2cpp-'))
+        atexit.register(shutil.rmtree, folder, True)
+        self.methods, problems = managed.rebuild(*where, folder, self.a.jobs, self.log)
+        for p in problems:
+            self.notes['assembly not rebuilt'].append(p)
+        return folder
 
     def step(self, share, text):
         """How far the work is, for the window (app.py)."""
@@ -416,7 +434,7 @@ class Recover:
     def strings(self):
         """Every string in the game's code, read once."""
         if not hasattr(self, 'code_words'):
-            folder = self.data / 'Managed'
+            folder = self.managed
             self.code_words = words.code_strings(sorted(folder.glob('*.dll'))) if folder.is_dir() else set()
         return self.code_words
 
@@ -662,10 +680,8 @@ class Recover:
                         seen.add(k)
                         monos.append((*k, x['m_ExecutionOrder']))
         self.code = None
-        if self.il2cpp:
-            self.notes['code'].append('Il2Cpp build: only the serialized layouts are known, script bodies are compiled machine code')
-        else:
-            self.code = scripts.Scripts(self.data, self.b.side.generator, monos, self.w, scripts.find_editor(self.version, self.a.editor), self.a.scripts,
+        if self.managed:
+            self.code = scripts.Scripts(self.managed, self.b.side.generator, monos, self.w, scripts.find_editor(self.version, self.a.editor), self.a.scripts,
                                         json.loads(Path(self.a.manifest).read_text())['dependencies'] if self.a.manifest else None, self.log)
             self.code.names = game_settings.product(self.b)
             self.code.run(self.version)
@@ -688,6 +704,8 @@ class Recover:
         r = {'game': self.data.name[:-5], 'unity': self.version, 'seconds': round(time.time() - self.t0), 'written': dict(sorted(self.stats.items())),
              'references without a target': dict(self.missing.most_common()), 'problems': {k: v for k, v in sorted(self.notes.items())},
              'assemblies': {a: [f, self.code.why.get(a, '')] for a, f in sorted(self.code.fate.items()) if f != 'engine'} if self.code else {}}
+        if self.methods:                        # packages and the engine come from Unity, so only the rest matters
+            r['methods recovered from machine code'] = {a: m for a, m in sorted(self.methods.items()) if not self.code or self.code.fate.get(a) in ('source', 'library')}
         (self.out / 'recovery-report.json').write_text(json.dumps(r, indent=1, ensure_ascii=False))
         self.log('written: ' + ', '.join(f'{v} {k}' for k, v in r['written'].items()))
         for k, v in r['problems'].items():

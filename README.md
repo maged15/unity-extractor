@@ -47,7 +47,9 @@ Addressables. Expect other games and Unity versions to need changes.
 
 Not there yet:
 
-- **Il2Cpp** games: assets may work, code does not
+- **Il2Cpp** games (experimental): assemblies are rebuilt from `global-metadata.dat` and the x64 machine code. On one
+  game converted for testing, 87 % of the methods of its main assembly came back; the rest throw an exception that says
+  why. Tested only on libraries built with Clang for Linux, not yet on a released game or a whole recovery
 - **Nested prefabs**: a prefab that contained other prefabs comes back as one
 - Shaders for anything other than Direct3D 11
 

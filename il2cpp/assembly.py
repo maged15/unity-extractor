@@ -277,9 +277,14 @@ class Assembly:
             self.row('Constant', code, owner, self.b(raw))
         return bool(code)
 
+    def runtime(self, d):
+        """True for the methods of delegates: they have no code of their own."""
+        up = self.m.types[d.declaring].parent
+        return d.iflags & 3 == 3 or up >= 0 and self.p.type(up).name == 'System.MulticastDelegate'
+
     def method(self, k, params):
         d = self.m.methods[k]
-        self.row('MethodDef', None, d.iflags & ~0x1000 & ~3 & 0xffff if d.flags & 0x400 == 0 else d.iflags & ~3 if not d.iflags & 3 == 3 else d.iflags, d.flags & ~0x2000, self.s(self.m.string(d.name)), self.b(self.method_sig(k)), params)
+        self.row('MethodDef', None, d.iflags | 3 if self.runtime(d) else d.iflags & ~0x1003 & 0xffff, d.flags & ~0x2000, self.s(self.m.string(d.name)), self.b(self.method_sig(k)), params)
         self.pending.append(k)
         for j in range(d.parameterCount):
             q = self.m.params[d.parameterStart + j]
@@ -319,8 +324,19 @@ class Assembly:
                         self.row('MethodSemantics', code, self.my_methods[start + x], ('Event', r))
 
     def overrides(self, i, t):
-        """Explicit implementations: methods in an interface's slots that do not carry its method's name."""
-        if t.flags & 0x20:
+        """Explicit implementations: methods in an interface's slots that do not carry its method's name, or are not public."""
+        if t.flags & 0x20:                                      # an interface that brings the code for a method of another one
+            for k in range(t.methodStart, t.methodStart + t.methodCount):
+                d = self.m.methods[k]
+                owner, _, name = self.m.string(d.name).rpartition('.')
+                if owner and d.flags & 0x40 and not d.flags & 0x400:
+                    for x in range(t.interfacesStart, t.interfacesStart + t.interfacesCount):
+                        it = self.p.type(self.m.interfaces[x])
+                        q = self.m.types[it.index]
+                        if it.name.replace('/', '.').split('`')[0] == owner.split('<')[0]:
+                            for j in range(q.methodStart, q.methodStart + q.methodCount):
+                                if self.m.string(self.m.methods[j].name) == name and self.m.methods[j].parameterCount == d.parameterCount:
+                                    self.once('MethodImpl', self.mine[i], ('MethodDef', self.my_methods[k]), self.method_token(j, it))
             return
         for x in range(t.offsetsStart, t.offsetsStart + t.offsetsCount):
             ti, off = self.m.interface_offsets[x]
@@ -334,7 +350,7 @@ class Assembly:
                     continue
                 e = self.m.vtable[t.vtableStart + off + w.slot] & 0xffffffff
                 got = self.p.usage(e) if e else None
-                if got and got[0] == 'method' and got[1][0] in self.my_methods and self.m.methods[got[1][0]].declaring == i and self.m.string(self.m.methods[got[1][0]].name) != self.m.string(w.name):
+                if got and got[0] == 'method' and got[1][0] in self.my_methods and self.m.methods[got[1][0]].declaring == i and (self.m.string(self.m.methods[got[1][0]].name) != self.m.string(w.name) or self.m.methods[got[1][0]].flags & 7 != 6):
                     self.once('MethodImpl', self.mine[i], ('MethodDef', self.my_methods[got[1][0]]), self.method_token(k, it))
 
     # ---- attributes ----------------------------------------------------------------------------
@@ -437,7 +453,7 @@ class Assembly:
         head = 72
         for k in self.pending:
             d = self.m.methods[k]
-            if d.flags & 0x400 or d.iflags & 3 == 3:          # abstract, or supplied by the runtime
+            if d.flags & 0x400 or self.runtime(d):          # abstract, or supplied by the runtime
                 starts.append(0)
                 continue
             got = self.bodies(self, k) if self.bodies else None
@@ -452,6 +468,12 @@ class Assembly:
                 if handlers:
                     self.code += bytes(-len(self.code) % 4) + struct.pack('<I', 0x41 | (24 * len(handlers) + 4) << 8) + b''.join(struct.pack('<6I', *h) for h in handlers)
         self.rows['MethodDef'] = [(a, *r[1:]) for a, r in zip(starts, self.rows['MethodDef'])]
+        family = collections.defaultdict(list)
+        for k in self.my_methods if any(table != 'Field' and self.m.methods[k].flags & 0x40 for table, k in self.opened) else ():
+            if self.m.methods[k].flags & 0x40:
+                family[self.m.methods[k].name, self.m.methods[k].slot].append(k)
+        for table, k in [x for x in self.opened if x[0] != 'Field' and self.m.methods[x[1]].flags & 0x40]:              # an override may not be harder to reach than what it overrides
+            self.opened |= {('MethodDef', q) for q in family[self.m.methods[k].name, self.m.methods[k].slot] if self.m.methods[q].flags & 7 == self.m.methods[k].flags & 7}
         for table, k in self.opened:                            # private becomes internal, protected becomes protected internal: Unity saves the same fields as before
             at, column = (self.my_fields[k], 0) if table == 'Field' else (self.my_methods[k], 2)
             r = list(self.rows[table][at - 1])

@@ -346,7 +346,7 @@ class App:
                 ok = False
                 self.say(self.game_note, text + '\nThis game keeps its files in one data.unity3d archive, which is not supported yet.', 'Bad')
             elif g['il2cpp']:
-                self.say(self.game_note, text + '\nThe code of an IL2CPP game is not recovered yet. Scenes and assets may work.', 'Warn')
+                self.say(self.game_note, text + '\nIL2CPP support is experimental: methods that cannot be recovered are marked in the code.', 'Warn')
             else:
                 self.say(self.game_note, text, 'Good')
             if not self.vars['out'].get().strip():

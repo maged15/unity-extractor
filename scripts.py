@@ -36,7 +36,7 @@ def find_editor(version, given=None):
 
 class Scripts:
     def __init__(self, data, generator, monoscripts, writer, editor=None, mode='auto', versions=None, log=print):
-        self.managed, self.gen, self.w, self.editor, self.mode, self.log = data / 'Managed', generator, writer, editor, mode, log
+        self.managed, self.gen, self.w, self.editor, self.mode, self.log = data, generator, writer, editor, mode, log
         self.monos = monoscripts                      # [(assembly without .dll, namespace, class, execution order)]
         self.table = json.loads((Path(__file__).parent / 'package_scripts.json').read_text())
         self.versions = versions or {}
