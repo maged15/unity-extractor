@@ -27,9 +27,9 @@ def is_ref(v):
 class Build:
     """One shipped version with cached trees, layouts and object identities."""
 
-    def __init__(self, game, reftypes, bundles=False):
-        layouts.use_reference_types(reftypes)
-        self.side = cpd.Side(Path(game), bundles)
+    def __init__(self, game, reftypes=None, bundles=False, version='2022.3.62f2'):
+        self.side = cpd.Side(Path(game), bundles, version)
+        layouts.use_reference_types(reftypes, self.side.generator, self.side.bundle_files)
         self.tags = ut.read_tags(self.side.file('globalgamemanagers').objects.values())
         self.layout, self.idents = {}, {}
 

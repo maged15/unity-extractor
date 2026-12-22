@@ -70,11 +70,12 @@ def fsb(data):
     return channels, rate, samples, crc, packets
 
 
-def rebuild(data, setups):
+def rebuild(data, setups, blocks=0xb8):
+    """`blocks`: the block size byte of the identification header the setup header belongs to (0xb8: 256 and 2048)."""
     channels, rate, samples, crc, packets = fsb(data)
     if crc not in setups:
         raise ValueError(f'setup header {crc:08x} not known')
-    ident = b'\x01vorbis' + struct.pack('<IBIiiiBB', 0, channels, rate, 0, 0, 0, 0xb8, 1)
+    ident = b'\x01vorbis' + struct.pack('<IBIiiiBB', 0, channels, rate, 0, 0, 0, blocks, 1)
     note = b'\x03vorbis' + struct.pack('<I', 14) + b'ghpc-extractor' + struct.pack('<I', 0) + b'\x01'
     out, seq = [], 0
 
@@ -90,7 +91,8 @@ def rebuild(data, setups):
     if sum(len(x) // 255 + 1 for x in head) > 255:
         raise ValueError('setup header too long for one page')
     page(head, 0, 0)
-    block = [2048 if p[0] >> 1 & 1 else 256 for p in packets]         # mode 0 short, mode 1 long blocks
+    short, long = 1 << (blocks & 15), 1 << (blocks >> 4)
+    block = [long if p[0] >> 1 & 1 else short for p in packets]         # mode 0 short, mode 1 long blocks
     at, granule, items, lace = 0, 0, [], 0
     for i, p in enumerate(packets):
         need = len(p) // 255 + 1

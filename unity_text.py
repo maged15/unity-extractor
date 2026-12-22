@@ -35,6 +35,14 @@ class Node:
         return k[0].children[1] if len(k) == 1 and k[0].name == 'Array' and len(k[0].children) == 2 else None
 
 
+def set_version(text):
+    """Write for the editor version the game was made with."""
+    global VERSION
+    VERSION = UnityVersion.from_str(text)
+    editor_layout.cache_clear()
+    builtin_versions.cache_clear()
+
+
 @functools.lru_cache(None)
 def editor_layout(class_id):
     blob = Tpk.get_typetree()
@@ -114,6 +122,14 @@ def text(s):
     return s if plain else json.dumps(s, ensure_ascii=True)
 
 
+def guid_text(v):
+    """A GUID as the editor writes it: 32 digits, each number's lowest digit first."""
+    return v if isinstance(v, str) else ''.join(f'{v[k] >> 4 * i & 15:x}' for k in ('data[0]', 'data[1]', 'data[2]', 'data[3]') for i in range(8))
+
+
+REFERENCE_NODE = None       # set by layouts: (type dict) -> layout of a [SerializeReference] class, None for "null"
+
+
 class Emitter:
     """`ref(pptr dict, node) -> '{fileID: ...}'` turns shipped references into project ones."""
 
@@ -124,6 +140,8 @@ class Emitter:
         if n.type.startswith('PPtr<'):
             return self.ref(v, n)
         el = n.array
+        if n.type == 'GUID' and (isinstance(v, str) or 'data[0]' in v):      # a script may have a GUID class of its own
+            return guid_text(v)
         if n.type == 'string' or (el is not None and el.type == 'char' and isinstance(v, (str, bytes))):
             return text(v)
         if n.type in INTS or n.type in FLOATS:
@@ -142,13 +160,32 @@ class Emitter:
 
     @staticmethod
     def mapping(pair):
-        return pair.children[0].type in INTS or pair.children[0].type == 'string'
+        return pair.children[0].type in INTS or pair.children[0].type in ('string', 'GUID')
 
     def put(self, indent, key, val):
         self.out.append(f'{" " * indent}{key}: {val}' if val != '' else f'{" " * indent}{key}: ')
 
+    def registry(self, indent, key, v):
+        """[SerializeReference] objects: each entry has the layout of its own class."""
+        pad = ' ' * indent
+        self.out += [f'{pad}{key}:', f'{pad}  version: {v["version"]}', f'{pad}  RefIds:' + ('' if v['RefIds'] else ' []')]
+        for r in v['RefIds']:
+            t = r['type'] if isinstance(r['type'], dict) else {k: getattr(r['type'], k) for k in ('class', 'ns', 'asm')}
+            self.out += [f'{pad}  - rid: {r["rid"]}', f'{pad}    type: {{class: {text(t["class"])}, ns: {text(t["ns"])}, asm: {text(t["asm"])}}}']
+            node = REFERENCE_NODE(t) if t['class'] else None
+            if node is None:
+                continue
+            at = len(self.out)
+            self.out.append(f'{pad}    data:')
+            self.members(indent + 6, node, r['data'])
+            if len(self.out) == at + 1:
+                self.out[at] += ' '
+
     def field(self, indent, n, v, key=None):
         key = key or n.name
+        if n.type == 'ManagedReferencesRegistry':
+            self.registry(indent, key, v)
+            return
         if n.type == 'TypelessData':
             self.put(indent, key, str(len(v)))
             self.put(indent, '_typelessdata', bytes(v).hex())
@@ -171,7 +208,7 @@ class Emitter:
                 self.out[at] = f'{" " * indent}- ' + self.out[at][indent + 2:]
         elif n.type == 'map' and self.mapping(el):
             for k, x in (v.items() if isinstance(v, dict) else v):
-                self.field(indent + 2, el.children[1], x, text(k) if isinstance(k, str) else number(el.children[0].type, k))
+                self.field(indent + 2, el.children[1], x, guid_text(k) if el.children[0].type == 'GUID' else text(k) if isinstance(k, str) else number(el.children[0].type, k))
         else:
             for x in (v.items() if isinstance(v, dict) else v):
                 self.item(indent, el, x)

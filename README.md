@@ -1,47 +1,87 @@
 # unity-extractor
 
-Python tools that bring a recovered Unity project up to a newer build of the same game, without
-re-exporting everything and losing the repairs already made to it.
+Turns a built Unity game back into a Unity project you can open, edit and build. Free, and written in Python.
 
-They compare three things: the old shipped build, the new shipped build, and the project made from the
-old one. Only the values the developers changed are edited. New assets are written as native Unity
-files that keep the exact shipped bytes.
+    python unity_extractor.py recover "<game folder>" "<new project folder>"
 
-**Status:** work in progress. Built and tested on one game: Unity 2022.3, Mono, Built-in Render
-Pipeline, Windows x64, Addressables. Other games will probably need changes. The results have been
-checked against the shipped data, but playing the updated game is still to be tested.
+You get scenes, prefabs, materials, meshes, textures, animations, sounds, shaders, code, packages and project
+settings. No existing project is needed. Anything that could not be recovered is listed in
+`recovery-report.json` instead of being guessed.
 
-## Tools
+There is a second mode for a project you already have:
 
-| Script | What it does |
+    python unity_extractor.py update "<old game>" "<new game>" "<project>" "<work folder>"
+
+It brings a recovered project up to a newer build of the game and edits only what the developers changed, so your own
+repairs stay. Everything is staged and checked first; the project is touched only when you add `--apply <backup folder>`.
+
+A third mode exports chosen assets with everything they need:
+
+    python unity_extractor.py package "<project>" tank.unitypackage "Assets/Prefab/T72.prefab"
+
+## What it recovers
+
+| | |
 |---|---|
-| `version_delta.py` | Lists every serialized difference between two builds |
-| `link_assets.py` | Finds the project file behind every shipped shared asset |
-| `patch_scenes.py` | Works out the edits that turn an old scene into the new one |
-| `merge_assets.py` | Stages changed and new shared assets, joins duplicates, supports path overrides |
-| `new_scenes.py` | Writes scenes that exist only in the new build |
-| `animation_clips.py`, `editor_forms.py` | Turn compiled clips and animator controllers back into editable ones |
-| `avatar_masks.py` | Restores lost animator layer masks |
-| `audio_clips.py` | Puts FMOD Vorbis audio back into `.ogg` without re-encoding |
-| `static_meshes.py` | Separates static-batched meshes (**not yet tested on real data**) |
-| `stage_shaders.py` | Stages rebuilt shaders (**needs shader tools that are not in this repository**) |
-| `catalog.py`, `catalog_ids.py` | Decode the shipped Addressables catalog and give new bundled assets the developers' own GUIDs |
-| `install_staged.py` | Checks every link, then installs with backups and reads everything back |
-| `prove.py`, `prove_assets.py`, `compare_player_data.py` | Regenerate or compare data to test the results |
+| **Shaders** | Every shipped program is decompiled to readable HLSL inside a ShaderLab file, with Unity's own names put back. A build step keeps exactly the shipped variants. Compute shaders too. Needs [d3dasm](#shader-decompiler); Direct3D 11 only |
+| **Static meshes** | Objects merged by static batching get their original mesh back when the game still ships it. Otherwise their part is cut out of the merged mesh and shared by every object that has the same geometry |
+| **Prefab instances** | A build turns every prefab in a scene into loose objects. They are matched with the game's prefabs again, and only the values that differ are kept, as overrides. `--new-prefabs` also makes a prefab for anything that repeats in the scenes and has none |
+| **Duplicate assets** | Copies that several bundles contain become one file, but only when type, name, size and complete content agree |
+| **Packages** | Unity packages the game was built with are recognised from their classes and go into `Packages/manifest.json` instead of being decompiled |
+| **Code** | The game's own assemblies become source. Common decompiler mistakes are repaired, every result is compiled, every shipped type must be there, and each script must serialize the same fields as the shipped one. An assembly that fails stays a DLL, with its source beside it for reading |
+| **Asset paths** | `--paths overrides.json` decides where assets go. Paths that the game itself records (Resources, Addressables, scenes) are used automatically |
+| **Animation** | Clips keep the exact shipped keys, humanoid muscle curves included. Controllers come back with layers, masks, sub state machines, blend trees and behaviours |
+| **Sound** | Vorbis audio goes back into `.ogg` without being encoded again |
+| **Audio mixers** | Groups, effects, snapshots and exposed parameters |
+| **Addressables** | Groups and addresses, with the developers' own asset GUIDs |
 
-The other files are shared code. Each script explains its arguments at the top of the file.
+Textures and meshes keep their shipped bytes; nothing is converted to PNG and compressed a second time.
 
-## Known gaps
+Names that a build keeps only as a hash (animator parameters, mixer parameters, animated paths) are looked for in the
+game's code and hierarchies, and are used only when the hash matches.
 
-- Humanoid muscle curves, blend trees, synced or masked layers and sub-state machines are reported, not converted.
-- Il2Cpp games are not supported.
-- Prefab outlining and package export are not built yet.
+## Status
+
+Work in progress. It has been developed on **one game**: Unity 2022.3, Mono, Built-in Render Pipeline, Windows x64,
+Addressables. Expect other games and Unity versions to need changes.
+
+Not there yet:
+
+- **Il2Cpp** games: assets may work, code does not
+- **Nested prefabs**: a prefab that contained other prefabs comes back as one
+- Shaders for anything other than Direct3D 11
 
 ## Setup
 
+Python 3.11 or newer, then:
+
     pip install -r requirements.txt
 
-`static_meshes.py` also needs numpy.
+| Also needed | For |
+|---|---|
+| The Unity editor version the game was made with | Recovering code as source |
+| [ILSpy's command line tool](https://www.nuget.org/packages/ilspycmd) (`ilspycmd`) | Recovering code as source |
+| `ffmpeg` with libvorbis | Vorbis sounds |
+| `d3dasm` | Shaders |
 
-Always write to a staging folder first, and back up the project before using `install_staged.py --apply`.
-Use these tools only on games you own, and don't share the extracted content. No game files are included here.
+Without one of them the rest still works, and the report says what is missing.
+
+### Shader decompiler
+
+The shaders need [d3dasm](https://github.com/coconutbird/d3dasm) with the changes in `d3dasm/changes.patch`. You need
+Rust to build it:
+
+    git clone https://github.com/coconutbird/d3dasm && cd d3dasm
+    git checkout a292206a15daf0723d945a475c6254413eda8551
+    git apply <this repository>/d3dasm/changes.patch
+    cargo build --release
+
+Then set `D3DASM` to `target/release/d3dasm`, or put it on your `PATH`. d3dasm is MIT licensed, see `d3dasm/LICENSE`.
+A shader that cannot be decompiled is written with its properties only, so materials still keep every value.
+
+## Use
+
+    python unity_extractor.py recover --help
+    python unity_extractor.py update --help
+
+Use this only on games you own, and don't share what you extract. No game files are included here.

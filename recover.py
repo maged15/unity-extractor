@@ -1,0 +1,692 @@
+#!/usr/bin/env python3
+"""Recover a complete Unity project from a built game.
+
+  recover.py <game folder> <new project folder> [options]
+
+Reads the folder that holds <Name>_Data and writes a project that opens in the same Unity version:
+scenes, prefabs, every asset, code, packages, project settings and streaming files. Nothing from an
+existing project is needed. Engine data is written as shipped (textures and meshes byte for byte,
+numbers in the shortest form that reads back to the same bits), and whatever could not be recovered
+is listed in recovery-report.json instead of being guessed.
+"""
+import argparse, collections, functools, gc, json, multiprocessing, os, re, sys, time, traceback, zlib
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import catalog, project_files as pf, unity_text as ut  # noqa: E402
+import editor_forms as ef  # noqa: E402
+import binary_writer, game_settings, mixers, outline, raw_files, words  # noqa: E402
+from merge_assets import inline  # noqa: E402
+from pairing import BUILTIN, IGNORED, Build, Hierarchy, settle  # noqa: E402
+import compare_player_data as cpd, hashlib  # noqa: E402
+
+EXT = {'GameObject': '.prefab', 'Material': '.mat', 'AnimationClip': '.anim', 'AnimatorController': '.controller', 'AnimatorOverrideController': '.overrideController', 'PhysicMaterial': '.physicMaterial',
+       'PhysicsMaterial2D': '.physicsMaterial2D', 'RenderTexture': '.renderTexture', 'CustomRenderTexture': '.asset', 'TerrainLayer': '.terrainlayer', 'AvatarMask': '.mask', 'Flare': '.flare',
+       'LightingSettings': '.lighting', 'AudioMixerController': '.mixer', 'SpriteAtlas': '.spriteatlas', 'GUISkin': '.guiskin', 'ShaderVariantCollection': '.shadervariants', 'BlendTree': '.asset', 'Font': '.fontsettings'}
+# types Unity imports from a file of their own format: extension and file ID of the main object
+RAW = {'Shader': ('.shader', 4800000), 'ComputeShader': ('.compute', 7200000), 'AudioClip': ('.ogg', 8300000), 'TextAsset': ('.txt', 4900000), 'Font': ('.ttf', 12800000), 'VideoClip': ('.mp4', 32900000)}
+SKIP = {'PreloadData', 'AssetBundle', 'MonoScript', 'ResourceManager', 'AssetBundleManifest'}
+# assets a scene file can hold itself; anything else found inside a level gets a file next to the scene
+INSIDE = {'Mesh', 'Material', 'Texture2D', 'MonoBehaviour', 'PhysicMaterial', 'PhysicsMaterial2D', 'Sprite', 'RenderTexture', 'AnimationClip'}
+# project-wide managers, which are written as project settings
+ENGINE = {'GameManager', 'GlobalGameManager', 'LevelGameManager', 'TimeManager', 'AudioManager', 'InputManager', 'Physics2DSettings', 'GraphicsSettings', 'QualitySettings', 'PhysicsManager', 'TagManager',
+          'BuildSettings', 'ScriptMapper', 'MonoManager', 'PlayerSettings', 'DelayedCallManager', 'NavMeshProjectSettings', 'VFXManager', 'UnityConnectSettings', 'StreamingManager', 'RuntimeInitializeOnLoadManager', 'EditorExtension', 'Component', 'Behaviour'}
+LOCAL = re.compile(r'\{fileID: (-?\d+)\}')
+DOCUMENT = re.compile(r'^--- !u!\d+ &(-?\d+)', re.M)
+SETTINGS = {'OcclusionCullingSettings', 'RenderSettings', 'LightmapSettings', 'NavMeshSettings'}
+JOIN = ('Texture2D', 'Cubemap', 'Texture2DArray', 'Texture3D', 'Mesh', 'PhysicMaterial', 'AudioClip', 'Font', 'TextAsset', 'Shader', 'ComputeShader', 'Avatar', 'AnimationClip', 'Sprite', 'Material', 'TerrainLayer', 'MonoBehaviour')
+
+
+WORK = None                 # the planned recovery, inherited by the worker processes
+
+
+def work(item):
+    return WORK.job(item)
+
+
+def call(job):
+    return job[0](WORK, job[1])
+
+
+class File:
+    __slots__ = ('rel', 'guid', 'kind', 'main', 'source', 'objects', 'recipe')
+
+    def __init__(self, rel, guid, kind, main, source):
+        self.rel, self.guid, self.kind, self.main, self.source, self.objects = rel, guid, kind, main, source, []
+
+
+class Recover:
+    def __init__(self, a):
+        self.a, self.t0 = a, time.time()
+        self.game = Path(a.game).resolve()
+        self.data = cpd.data_dir(self.game)
+        self.out = Path(a.project).resolve()
+        self.w = pf.Writer(self.out)
+        self.version = game_settings.unity_version(self.data)
+        ut.set_version(self.version)
+        self.il2cpp = (self.game / 'GameAssembly.dll').exists() or (self.data / 'il2cpp_data').exists()
+        self.log(f'{self.data.name[:-5]}: Unity {self.version}, {"Il2Cpp" if self.il2cpp else "Mono"}')
+        self.b = Build(self.game, None, True, self.version)
+        self.at, self.files, self.taken, self.same = {}, {}, set(), {}
+        self.h, self.script_refs, self.words, self.field_names = {}, {}, {}, {}
+        self.missing, self.stats, self.notes = collections.Counter(), collections.Counter(), collections.defaultdict(list)
+        self.overrides = {k.lower(): v for k, v in json.loads(Path(a.paths).read_text()).items()} if a.paths else {}
+        self.names = ef.PathNames()
+        self.skip_plugins = {x.strip().lower() for x in (a.skip_plugins or '').split(',') if x.strip()}
+
+    def log(self, text):
+        print(f'[{time.time() - self.t0:6.0f}s] {text}', flush=True)
+
+    # ---- planning ------------------------------------------------------------------------------
+    def plan(self):
+        side, ggm = self.b.side, self.b.side.file('globalgamemanagers')
+        by = {o.type.name: o for o in ggm.objects.values()}
+        self.scenes = by['BuildSettings'].read_typetree()['scenes']
+        self.given = {}                       # (file, path id) -> path the game itself records
+        if 'ResourceManager' in by:
+            for path, p in by['ResourceManager'].read_typetree()['m_Container']:
+                t = self.b.target(ggm, p)
+                if t and t[1] is not None:
+                    self.given.setdefault((t[1].name, t[2]), f'Assets/Resources/{path}')
+        self.catalog = []
+        for f in sorted((self.data / 'StreamingAssets').rglob('catalog*.json')) if (self.data / 'StreamingAssets').exists() else ():
+            try:
+                self.catalog += catalog.decode(f)
+            except Exception as e:  # noqa: BLE001
+                self.notes['addressables catalog not readable'].append(f'{f.name}: {type(e).__name__} {e}')
+        entry = {r['internal'].lower(): r for r in self.catalog}
+        self.catalog_file = {}
+        for sf in side.bundle_files:
+            for o in sf.objects.values():
+                if o.type.name == 'AssetBundle':
+                    for path, info in o.read_typetree()['m_Container']:
+                        p = info['asset']
+                        if p['m_FileID'] or not p['m_PathID']:
+                            continue
+                        r = entry.get(path.lower())
+                        k = (sf.name, p['m_PathID'])
+                        rel = r['internal'] if r else path
+                        if not rel.lower().startswith('assets/'):
+                            rel = 'Assets/' + (rel if '.' in rel.rsplit('/', 1)[-1] else f'AssetBundles/{rel}')
+                        if k not in self.given:
+                            self.given[k] = 'Assets/' + rel[7:]
+                        if r and r['guid']:
+                            self.catalog_file.setdefault(k, r)
+        self.shared = [side.file(p.name) for p in sorted(self.data.iterdir(), key=lambda p: (p.name != 'resources.assets', len(p.name), p.name)) if p.suffix == '.assets'] + list(side.bundle_files)
+        self.log(f'{len(self.scenes)} scenes, {len(self.shared)} asset files, {len(self.given)} assets with a recorded path')
+        for sf in self.shared:
+            self.h[sf.name] = Hierarchy(self.b, sf)
+            self.names.add(self.h[sf.name])
+        paths, params = set(), set()
+        for sf in self.shared:
+            for p in self.h[sf.name].rest:
+                t = sf.objects[p].type.name
+                if t == 'AnimatorController':
+                    self.words.update((k, v) for k, v in sf.objects[p].read_typetree()['m_TOS'])
+                elif t == 'AnimationClip':
+                    for g in sf.objects[p].read_typetree()['m_ClipBindingConstant']['genericBindings']:
+                        paths.add(g['path'])
+                        if g['typeID'] == 95 and g['customType'] == 0:
+                            params.add(g['attribute'])
+        if params - self.words.keys():
+            self.words.update(words.find(params - self.words.keys(), self.strings(), [w for w in self.words.values() if '.' not in w and ' ' not in w], 2))
+        lost = self.names.find(paths)
+        for c in lost:
+            self.names.invent(c)
+        self.log(f'{sum(len(s.objects) for s in self.shared)} shared objects read; {len(paths) - len(lost)} of {len(paths)} animated paths found')
+        self.scene_guids = game_settings.scene_guids(self.shared)
+        self.scene_files = {}
+        for i, rel in enumerate(self.scenes):
+            rel = rel if rel.startswith('Assets/') else f'Assets/Scenes/{Path(rel).name}'
+            self.taken.add(rel.lower())
+            self.scene_files[i] = (rel, self.scene_guids.get(self.scenes[i]) or pf.guid_for(rel))
+        if not self.a.no_join:
+            self.join()
+        self.batched, self.unmerged = {}, set()
+        separate = None
+        if not self.a.no_separate:
+            try:
+                import separate
+            except (ImportError, KeyError):
+                self.log('static meshes: numpy is not installed, so objects stay in their merged meshes')
+        if separate:
+            separate.find(self, self.picked())
+        self.assign()
+        if separate:
+            separate.place(self, File)
+        self.log(f'{len(self.files)} asset files planned: {dict(collections.Counter(f.kind for f in self.files.values()))}')
+
+    # ---- copies of one asset --------------------------------------------------------------------
+    def content(self, sf, pid):
+        obj = sf.objects[pid]
+        t = obj.type.name
+        if t in ('Shader', 'ComputeShader'):
+            return hashlib.blake2b(bytes(obj.get_raw_data()), digest_size=16).digest()
+        tree = inline(self.b, sf, t, self.b.tree(sf, pid))
+        if t in ('AudioClip', 'VideoClip'):
+            tree = {**tree, 'm_Resource': None, 'data': hashlib.sha1(raw_files.resource(self.b, sf, tree)).digest()}
+
+        def key(v):
+            x = self.b.target(sf, v)
+            if x is None:
+                return None
+            if x[1] is None:
+                return x[0], x[2]
+            k = (x[1].name, x[2])
+            k = self.same.get(k, k)
+            return ('self', self.b.ident(x[1], x[2])) if k[0] == sf.name and x[1].objects[x[2]].type.name == t else k
+        return hashlib.blake2b(repr(settle(tree, key)).encode('utf-8', 'surrogateescape'), digest_size=16).digest()
+
+    def join(self):
+        """An asset used by several bundles or levels was built into each of them: one file for all copies that are
+        identical in type, name, size and complete content (references compared by what they point at)."""
+        groups = {t: collections.defaultdict(list) for t in JOIN}
+        for sf in self.shared:
+            for p in self.h[sf.name].rest:
+                o = sf.objects[p]
+                if o.type.name in groups:
+                    i = self.b.ident(sf, p)
+                    if i[1]:
+                        groups[o.type.name][(i, o.byte_size)].append((sf, p))
+        for t in JOIN:
+            for _, copies in groups[t].items():
+                if len(copies) < 2:
+                    continue
+                first = {}
+                for sf, p in sorted(copies, key=lambda c: ((c[0].name, c[1]) not in self.catalog_file, (c[0].name, c[1]) not in self.given)):
+                    try:
+                        d = self.content(sf, p)
+                    except Exception:  # noqa: BLE001 -- not readable: keeps a file of its own and is reported when written
+                        continue
+                    k = (sf.name, p)
+                    main = first.setdefault(d, k)
+                    if main != k and not (k in self.given and main in self.given and self.given[k].lower() != self.given[main].lower()):
+                        self.same[k] = main
+                        self.stats[f'copies joined: {t}'] += 1
+        self.log(f'{len(self.same)} identical copies joined')
+
+    def map(self, func, items):
+        """func(self, item) for every item, spread over the worker processes."""
+        global WORK
+        WORK = self
+        items = list(items)
+        with multiprocessing.get_context('fork').Pool(self.a.jobs, maxtasksperchild=20) as pool:
+            yield from pool.imap(call, [(func, i) for i in items])
+
+    def picked(self):
+        got = range(len(self.scenes)) if self.a.scenes is None else [int(x) for x in self.a.scenes.split(',') if x]
+        return sorted(got, key=lambda i: -(self.data / f'level{i}').stat().st_size)
+
+    # ---- a file, GUID and file ID for every object ----------------------------------------------
+    def free(self, rel):
+        stem, ext = os.path.splitext(rel)
+        n = 0
+        while rel.lower() in self.taken:
+            n += 1
+            rel = f'{stem}_{n}{ext}'
+        self.taken.add(rel.lower())
+        return rel
+
+    def place(self, sf, pid, ext):
+        k = (sf.name, pid)
+        t = sf.objects[pid].type.name
+        chosen = self.overrides.get(f'{sf.name}/{pid}'.lower())
+        if chosen:
+            return self.free(chosen)
+        if k in self.given:
+            rel = self.given[k]
+            stem = rel[:-len(Path(rel).suffix)] if re.fullmatch(r'\.\w{1,16}', Path(rel).suffix) and 'Resources/' not in rel else rel
+            shown = pf.file_name(self.b.ident(sf, pid)[1].split('/')[-1]) if t != 'MonoScript' else ''
+            if shown and shown.lower() == Path(stem).name.lower():                      # Resources paths are recorded in lower case; the object knows its capitals
+                stem = stem[:len(stem) - len(Path(stem).name)] + shown
+            return self.free(stem + ext)
+        i = self.b.ident(sf, pid)
+        name = pf.file_name(i[1].split('/')[-1] if t == 'Shader' else i[1]) or t
+        folder = t
+        if t == 'Shader' and '/' in i[1]:
+            folder += '/' + '/'.join(pf.file_name(x) for x in i[1].split('/')[:-1])
+        elif t == 'MonoBehaviour':
+            folder = 'ScriptableObject/' + pf.file_name(i[2].split('.')[-1] or 'Unknown')
+        elif t == 'GameObject':
+            folder = 'Prefab'
+        return self.free(f'Assets/{folder}/{name}{ext}')
+
+    def new_file(self, sf, pid, kind, ext, main):
+        rel = self.place(sf, pid, ext)
+        r = self.catalog_file.get((sf.name, pid))
+        guid = r['guid'] if r and r['guid'] not in self.files else pf.guid_for(rel)
+        if r and guid == r['guid']:
+            r['project'] = rel
+        f = self.files[guid] = File(rel, guid, kind, main, sf.name)
+        return f
+
+    def assign(self):
+        at_path = {}
+        for sf in self.shared:
+            h, top = self.h[sf.name], {}
+            for g in h.go:
+                r = g
+                while True:
+                    up = h.father.get(h.transform.get(r), 0)
+                    if not up or up not in h.t_go:
+                        break
+                    r = h.t_go[up]
+                if r not in top:
+                    top[r] = self.new_file(sf, r, 'prefab', '.prefab', r)
+                f = top[r]
+                for q in [g] + [c for c in h.go[g][1] if c in sf.objects]:
+                    self.at[(sf.name, q)] = (q, f.guid, 3)
+                    f.objects.append((sf.name, q, q))
+            owner = {}                                                        # behaviours of a state machine live in the controller's file
+            for p in h.rest:
+                if sf.objects[p].type.name == 'AnimatorController':
+                    for v in sf.objects[p].read_typetree().get('m_StateMachineBehaviours', ()):
+                        if not v['m_FileID'] and v['m_PathID'] in sf.objects:
+                            owner[v['m_PathID']] = p
+                elif sf.objects[p].type.name in mixers.PARTS:                  # and groups and snapshots in their mixer's
+                    v = sf.objects[p].read_typetree()['m_AudioMixer']
+                    if not v['m_FileID'] and v['m_PathID'] in sf.objects:
+                        owner[p] = v['m_PathID']
+            rest = sorted(h.rest, key=lambda p: (p in owner, sf.objects[p].type.name == 'Sprite'))
+            for p in rest:
+                o = sf.objects[p]
+                t, k = o.type.name, (sf.name, p)
+                if t in SKIP or k in self.same or k in self.unmerged or t in ENGINE or ((t.endswith('Settings') or t.endswith('Manager')) and t != 'LightingSettings'):
+                    continue
+                if t in RAW and not (t == 'Font' and raw_files.font_ext(self.b, sf, p) == '.fontsettings'):
+                    f = self.new_file(sf, p, 'raw', RAW[t][0], RAW[t][1])
+                    if t in raw_files.EXTENSION:
+                        old = f.rel
+                        ext = raw_files.EXTENSION[t](self.b, sf, p)
+                        if ext != RAW[t][0]:
+                            self.taken.discard(old.lower())
+                            f.rel = self.free(old[:-len(RAW[t][0])] + ext)
+                            if f.guid == pf.guid_for(old):
+                                del self.files[f.guid]
+                                f.guid = pf.guid_for(f.rel)
+                                self.files[f.guid] = f
+                    f.objects.append((sf.name, p, f.main))
+                    self.at[k] = (f.main, f.guid, 3)
+                    continue
+                fid, path = o.type.value * 100000, self.given.get(k, '').lower()
+                f = at_path.get(path) if path and t == 'Sprite' else None        # a sprite and its texture were one file
+                if p in owner and (sf.name, owner[p]) in self.at:
+                    f = self.files[self.at[(sf.name, owner[p])][1]]
+                if f is None:
+                    f = self.new_file(sf, p, 'native', EXT.get(t, '.asset'), fid)
+                    if path and t == 'Texture2D':
+                        at_path.setdefault(path, f)
+                else:
+                    used = {x[2] for x in f.objects}
+                    while fid in used:
+                        fid += 2
+                f.objects.append((sf.name, p, fid))
+                self.at[k] = (fid, f.guid, 2)
+        for k, main in self.same.items():
+            if main in self.at:
+                self.at[k] = self.at[main]
+
+    # ---- references ------------------------------------------------------------------------------
+    def script(self, sf, pid):
+        k = (sf.name, pid)
+        if k not in self.script_refs:
+            o = sf.objects[pid].read_typetree()
+            self.script_refs[k] = self.code.ref(o['m_AssemblyName'], o['m_Namespace'], o['m_ClassName']) if self.code else None
+            if self.script_refs[k] is None:
+                self.missing[f"script {o['m_AssemblyName']} {o['m_Namespace']}.{o['m_ClassName']}"] += 1
+        return self.script_refs[k] or '{fileID: 0}'
+
+    def refs(self, sf, home, local=None):
+        """Turns a shipped reference into project text, for a file whose GUID is `home`."""
+        def f(v, node=None):
+            if 'raw' in v:
+                return v['raw']
+            t = self.b.target(sf, v)
+            if t is None:
+                return '{fileID: 0}'
+            if t[1] is None:
+                if t[0] in BUILTIN:
+                    return '{fileID: %d, guid: %s, type: 0}' % (t[2], BUILTIN[t[0]])
+                self.missing[f'file not shipped: {t[0]}'] += 1
+                return '{fileID: 0}'
+            if local is not None and t[1] is sf:
+                s = local.get(t[2])
+                if s:
+                    return '{fileID: %d}' % s[0] if s[1] == home else '{fileID: %d, guid: %s, type: %d}' % s
+                if t[2] in sf.objects:
+                    return '{fileID: %d}' % t[2]
+            o = t[1].objects.get(t[2])
+            if o is None:
+                self.missing['object not shipped'] += 1
+                return '{fileID: 0}'
+            if o.type.name == 'MonoScript':
+                return self.script(t[1], t[2])
+            s = self.at.get((t[1].name, t[2]))
+            if s is None:
+                self.missing[f'{o.type.name} without a file'] += 1
+                return '{fileID: 0}'
+            return '{fileID: %d}' % s[0] if s[1] == home else '{fileID: %d, guid: %s, type: %d}' % s
+        return f
+
+    # ---- writing -----------------------------------------------------------------------------------
+    def plain(self, sf, pid):
+        """One shipped object with this tool's own repairs applied."""
+        tree = inline(self.b, sf, sf.objects[pid].type.name, self.b.tree(sf, pid))
+        if self.batched and sf.name.startswith('level'):
+            import separate
+            tree = separate.change(self, int(sf.name[5:]), pid, tree)
+        return tree
+
+    def docs(self, sf, pid, fid, guid, ref):
+        """[(file id, text)] of one shipped object."""
+        obj = sf.objects[pid]
+        t = obj.type.name
+        try:
+            tree = self.plain(sf, pid)
+        except Exception as e:  # noqa: BLE001
+            self.notes['object not readable'].append(f'{t} {self.b.ident(sf, pid)[1:]} in {sf.name}: {type(e).__name__} {str(e)[:120]}')
+            head = obj.parse_monobehaviour_head() if t == 'MonoBehaviour' else None
+            if head is None:
+                return []
+            g = lambda p: {'m_FileID': p.m_FileID, 'm_PathID': p.m_PathID}
+            tree = {'m_GameObject': g(head.m_GameObject), 'm_Enabled': head.m_Enabled, 'm_Script': g(head.m_Script), 'm_Name': head.m_Name}
+        if t == 'AnimatorController':
+            return ef.controller_docs(tree, guid, ref, self.names, lambda why: self.notes['controller simplified'].append(f"{tree['m_Name']}: {why}"))
+        if t == 'AnimationClip':
+            tree = ef.clip_tree(tree, self.names, lambda why: self.notes['animation incomplete'].append(f"{tree['m_Name']}: {why}"), lambda v: self.fields(sf, v))
+        if t == 'AudioMixerController' or t in mixers.PARTS:
+            mixer = tree if t == 'AudioMixerController' else sf.objects[tree['m_AudioMixer']['m_PathID']].read_typetree()
+            return mixers.docs(t, fid, tree, mixer, guid, ref, self.strings, lambda why: self.notes['mixer simplified'].append(f"{mixer['m_Name']}: {why}"))
+        node = self.b.node(sf, pid)
+        text = ut.document(obj.type.value, fid, node, tree, ref)
+        return [(fid, ef.sprite_key(text, tree) if t == 'Sprite' else text)]
+
+    def strings(self):
+        """Every string in the game's code, read once."""
+        if not hasattr(self, 'code_words'):
+            folder = self.data / 'Managed'
+            self.code_words = words.code_strings(sorted(folder.glob('*.dll'))) if folder.is_dir() else set()
+        return self.code_words
+
+    def fields(self, sf, v):
+        """{CRC32: name} of the fields a script serializes; for None, of every animator parameter in the game."""
+        if v is None:
+            return self.words
+        t = self.b.target(sf, v)
+        if t is None or t[1] is None:
+            return {}
+        s = t[1].objects[t[2]].read_typetree()
+        k = (s['m_AssemblyName'], (s['m_Namespace'] + '.' if s['m_Namespace'] else '') + s['m_ClassName'])
+        if k not in self.field_names:
+            out = self.field_names[k] = {}
+
+            def walk(n, path):
+                for c in n.m_Children:
+                    if c.m_Name == 'Array':
+                        for i in range(32):
+                            out[zlib.crc32(f'{path}.Array.data[{i}]'.encode())] = f'{path}.Array.data[{i}]'
+                        continue
+                    p = f'{path}.{c.m_Name}' if path else c.m_Name
+                    out[zlib.crc32(p.encode())] = p
+                    walk(c, p)
+            try:
+                walk(self.b.side.generator.get_nodes_up(*k), '')
+            except Exception:  # noqa: BLE001 -- reported as unnamed curves
+                pass
+        return self.field_names[k]
+
+    def compact(self, f):
+        """Large textures and meshes go in Unity's binary form: the same bytes, half the size of text."""
+        (name, pid, fid), = f.objects
+        sf = self.b.side.env.get_cab(name) or self.b.side.file(name)
+        o = sf.objects[pid]
+        if self.a.text or o.type.name not in ('Texture2D', 'Texture2DArray', 'Texture3D', 'Cubemap', 'CubemapArray', 'Mesh'):
+            return False
+        tree = inline(self.b, sf, o.type.name, o.read_typetree())
+        if max(len(tree.get('image data', b'')), len(tree.get('m_VertexData', {}).get('m_DataSize', b''))) < binary_writer.LIMIT:
+            return False
+        self.w.put(f.rel, binary_writer.asset(self.version, o.type.value, fid, o._get_typetree_node(), tree), pf.native(f.guid, f.main))
+        self.stats['native files'] += 1
+        return True
+
+    def linked(self, rel, text):
+        """Checks what was written: a reference inside a file must lead to an object of that file."""
+        lost = {int(x) for x in LOCAL.findall(text)} - {int(x) for x in DOCUMENT.findall(text)} - {0}
+        if lost:
+            self.missing['object of the same file not written'] += len(lost)
+            self.notes['references into nothing'].append(f'{rel}: {len(lost)}, first {sorted(lost)[:5]}')
+        return text
+
+    def write_file(self, f):
+        if f.kind == 'made':
+            self.w.put(f.rel, self.linked(f.rel, f.recipe), pf.prefab(f.guid))
+            self.stats['new prefabs'] += 1
+            return
+        if f.kind == 'mesh':
+            import separate
+            separate.write(self, f)
+            return
+        if len(f.objects) == 1 and self.compact(f):
+            return
+        docs = []
+        for name, pid, fid in f.objects:
+            sf = self.b.side.env.get_cab(name) or self.b.side.file(name)
+            if f.kind == 'raw':
+                raw_files.write(self, sf, pid, f)
+                self.stats[f'raw {sf.objects[pid].type.name}'] += 1
+                return
+            docs += self.docs(sf, pid, fid, f.guid, self.refs(sf, f.guid))
+        if not docs:
+            return
+        if f.kind == 'prefab':
+            docs.sort(key=lambda d: not d[1].startswith('--- !u!1 '))
+        self.w.put(f.rel, self.linked(f.rel, ut.HEADER + ''.join(d for _, d in docs)), pf.prefab(f.guid) if f.kind == 'prefab' else pf.native(f.guid, f.main))
+        self.stats[f'{f.kind} files'] += 1
+
+    def write_scene(self, i):
+        rel, guid = self.scene_files[i]
+        sf = self.b.side.file(f'level{i}')
+        stem = rel[:-len('.unity')]
+        light_rel = f'{stem}/LightingData.asset'
+        light, local, side = pf.guid_for(light_rel), {}, {}
+        for pid, o in sf.objects.items():
+            t = o.type.name
+            if t == 'LightProbes':
+                local[pid] = (25800000, light, 2)
+            elif not t in ENGINE and t not in SKIP and t not in INSIDE and t not in SETTINGS and self.asset(sf, o, pid):
+                base = pf.file_name(self.b.ident(sf, pid)[1]) or t
+                r = self.free(f'{stem}/{base}{EXT.get(t, RAW.get(t, (".asset",))[0])}')
+                g = pf.guid_for(r)
+                fid = RAW[t][1] if t in RAW else o.type.value * 100000 if t != 'LightingSettings' else 850595691
+                local[pid] = (fid, g, 3 if t in RAW else 2)
+                side[pid] = File(r, g, 'raw' if t in RAW else 'native', fid, sf.name)
+        ref, docs, sky, settings = self.refs(sf, guid, local), [], {}, {}
+        hierarchy, copies = outline.find(self, sf, functools.lru_cache(4096)(lambda p: self.plain(sf, p))) if self.prefabs else (outline.Tree(self, sf), [])
+        owner, asked = {}, set()
+        for c in copies:
+            for p in c.pairs:
+                if p in sf.objects:
+                    owner[p] = c
+                    local[p] = (outline.object_id(c, c.source.file_id(self, c.pairs[p])), guid, 0)
+        if copies:
+            plain_ref = ref
+
+            def ref(v, node=None):
+                if not v.get('m_FileID', 1) and v['m_PathID'] in owner:
+                    asked.add(v['m_PathID'])
+                return plain_ref(v, node)
+        for pid, o in sorted(sf.objects.items()):
+            t = o.type.name
+            if t in SKIP or pid in local or pid in owner or t in ENGINE:
+                continue
+            if t in ('RenderSettings', 'LightmapSettings'):
+                tree = self.b.tree(sf, pid)
+                if t == 'RenderSettings':
+                    sky = tree
+                else:
+                    settings = tree
+                    tree = {**tree, 'm_GIWorkflowMode': 1, 'm_LightingDataAsset': {'raw': '{fileID: 112000000, guid: %s, type: 2}' % light}}
+                docs.append(ut.document(o.type.value, pid, self.b.node(sf, pid), tree, ref))
+                continue
+            docs += [d for _, d in self.docs(sf, pid, pid, guid, ref)]
+        for c in copies:
+            docs.append(outline.instance(self, c, ref({'m_FileID': 0, 'm_PathID': c.parent})[9:-1], ref))
+        for p in sorted(asked):
+            s = sf.objects[p].parse_monobehaviour_head().m_Script if sf.objects[p].type.name == 'MonoBehaviour' else None
+            docs.append(outline.stripped(self, sf, owner[p], p, plain_ref({'m_FileID': s.m_FileID, 'm_PathID': s.m_PathID}) if s else ''))
+        if hierarchy.roots and self.lists_roots:
+            docs.append('--- !u!1660057539 &9223372036854775807\nSceneRoots:\n  m_ObjectHideFlags: 0\n  m_Roots:\n' + ''.join('  - {fileID: %d}\n' % (owner[p].id if p in owner else p) for p in hierarchy.roots))
+        self.stats['prefab instances'] += len(copies)
+        self.stats['objects in prefab instances'] += len(owner)
+        self.w.put(rel, self.linked(rel, ut.HEADER + ''.join(docs)), pf.default(guid))
+        tree, extra = game_settings.lighting(self.b, sf, sky, settings, guid), ''
+        for x in tree['m_LightmappedRendererDataIDs'] + tree['m_BakedReflectionProbes']:             # an object of an instance is known by its prefab's id plus the instance
+            c = owner.get(x['targetObject'])
+            if c:
+                x['targetObject'], x['targetPrefab'] = c.source.file_id(self, c.pairs[x['targetObject']]), c.id
+        for pid, s in local.items():
+            if pid in owner:
+                continue
+            r = self.refs(sf, s[1], local)
+            if pid in side:
+                if side[pid].kind == 'raw':
+                    raw_files.write(self, sf, pid, side[pid])
+                else:
+                    d = self.docs(sf, pid, s[0], s[1], r)
+                    self.w.put(side[pid].rel, self.linked(side[pid].rel, ut.HEADER + ''.join(x for _, x in d)), pf.native(s[1], s[0]))
+            else:
+                tree['m_LightProbes'] = {'m_FileID': 0, 'm_PathID': pid}
+                extra += ''.join(x for _, x in self.docs(sf, pid, s[0], s[1], r))
+        self.w.put(light_rel, self.linked(light_rel, ut.HEADER + ut.document(1120, 112000000, ut.editor_layout(1120), tree, self.refs(sf, light, local)) + extra), pf.native(light, 112000000))
+        self.stats['scenes'] += 1
+        self.stats['scene objects'] += len(docs)
+        self.b.side.unload(f'level{i}')
+
+    def asset(self, sf, o, pid):
+        """True for an object that is not part of the scene's hierarchy."""
+        if not hasattr(self, 'owned') or self.owned[0] != sf.name:
+            own = set()
+            for q, x in sf.objects.items():
+                if x.type.name == 'GameObject':
+                    own.add(q)
+                    own.update((c['component'] if 'component' in c else c)['m_PathID'] for c in x.read_typetree()['m_Component'])
+            self.owned = (sf.name, own)
+        return pid not in self.owned[1]
+
+    # ---- workers -------------------------------------------------------------------------------------
+    def job(self, item):
+        before = (collections.Counter(self.missing), collections.Counter(self.stats))
+        self.notes = collections.defaultdict(list)
+        t = time.time()
+        try:
+            if item[0] == 'scene':
+                self.write_scene(item[1])
+            else:
+                for g in item[1]:
+                    f = self.files[g]
+                    try:
+                        self.write_file(f)
+                    except Exception as e:  # noqa: BLE001 -- one bad asset must not lose the others
+                        self.notes['asset not written'].append(f'{f.rel}: {type(e).__name__} {str(e)[:200]}')
+        except Exception:  # noqa: BLE001
+            self.notes['scene not written'].append(f'{self.scenes[item[1]]}: {traceback.format_exc()[-600:]}')
+        gc.collect()
+        return item[0], item[1] if item[0] == 'scene' else len(item[1]), time.time() - t, self.missing - before[0], self.stats - before[1], dict(self.notes)
+
+    def write(self):
+        todo = []
+        todo += [('scene', i) for i in self.picked()]
+        if not self.a.no_assets:
+            groups = collections.defaultdict(list)
+            for g, f in self.files.items():
+                if not self.a.limit or {f.source, f.kind} & set(self.a.limit.split(',')):
+                    groups[f.source].append(g)
+            for source, l in groups.items():
+                todo += [('files', l[i:i + 150]) for i in range(0, len(l), 150)]
+        global WORK
+        WORK, done, last = self, 0, time.time()
+        with multiprocessing.get_context('fork').Pool(self.a.jobs, maxtasksperchild=40) as pool:
+            for kind, what, took, missing, stats, notes in pool.imap_unordered(work, todo):
+                done += 1
+                self.missing.update(missing)
+                self.stats.update(stats)
+                for k, v in notes.items():
+                    self.notes[k] += v
+                if time.time() - last > 20:
+                    self.log(f'{done} of {len(todo)} parts written')
+                    last = time.time()
+        for f in self.files.values():
+            self.w.folder(Path(f.rel).parent)
+        for rel, _ in self.scene_files.values():
+            self.w.folder(Path(rel).parent)
+
+    def run(self):
+        import scripts
+        if self.out.exists() and any(self.out.iterdir()):
+            raise SystemExit(f'{self.out} is not empty')
+        self.plan()
+        monos, seen = [], set()
+        for sf in self.shared + [self.b.side.file('globalgamemanagers.assets')]:
+            for o in sf.objects.values():
+                if o.type.name == 'MonoScript':
+                    x = o.read_typetree()
+                    a = x['m_AssemblyName']
+                    k = (a[:-4] if a.endswith('.dll') else a, x['m_Namespace'], x['m_ClassName'])
+                    if k not in seen:
+                        seen.add(k)
+                        monos.append((*k, x['m_ExecutionOrder']))
+        self.code = None
+        if self.il2cpp:
+            self.notes['code'].append('Il2Cpp build: only the serialized layouts are known, script bodies are compiled machine code')
+        else:
+            self.code = scripts.Scripts(self.data, self.b.side.generator, monos, self.w, scripts.find_editor(self.version, self.a.editor), self.a.scripts,
+                                        json.loads(Path(self.a.manifest).read_text())['dependencies'] if self.a.manifest else None, self.log)
+            self.code.names = game_settings.product(self.b)
+            self.code.run(self.version)
+        game_settings.write(self)
+        self.lists_roots = tuple(int(x) for x in re.findall(r'\d+', self.version)[:2]) >= (2022, 2)
+        self.prefabs = {} if self.a.no_outline else outline.sources(self)
+        if self.a.new_prefabs:
+            outline.invent(self, File, pf)
+        raw_files.prepare(self)
+        gc.collect()
+        gc.freeze()
+        self.write()
+        raw_files.finish(self)
+        self.report()
+
+    def report(self):
+        r = {'game': self.data.name[:-5], 'unity': self.version, 'seconds': round(time.time() - self.t0), 'written': dict(sorted(self.stats.items())),
+             'references without a target': dict(self.missing.most_common()), 'problems': {k: v for k, v in sorted(self.notes.items())},
+             'assemblies': {a: [f, self.code.why.get(a, '')] for a, f in sorted(self.code.fate.items()) if f != 'engine'} if self.code else {}}
+        (self.out / 'recovery-report.json').write_text(json.dumps(r, indent=1, ensure_ascii=False))
+        self.log('written: ' + ', '.join(f'{v} {k}' for k, v in r['written'].items()))
+        for k, v in r['problems'].items():
+            self.log(f'{len(v)} x {k}, e.g. {str(v[0])[:220]}')
+        self.log(f'references without a target: {sum(self.missing.values())} {dict(self.missing.most_common(8))}')
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('game')
+    p.add_argument('project')
+    p.add_argument('--editor', help='folder of the matching Unity editor (found by itself in the usual places)')
+    p.add_argument('--scripts', choices=('auto', 'all', 'libraries'), default='auto', help='auto: the game\'s own code as source, third-party code as DLLs; all: try source for everything; libraries: DLLs only')
+    p.add_argument('--manifest', help='a Packages/manifest.json to take package versions from')
+    p.add_argument('--paths', help='JSON {"<asset file>/<path id>": "Assets/..."} to choose where assets go')
+    p.add_argument('--scenes', help='only these scene numbers, comma separated (empty: none)')
+    p.add_argument('--limit', help=argparse.SUPPRESS)
+    p.add_argument('--no-assets', action='store_true', help='only scenes, code and settings')
+    p.add_argument('--no-join', action='store_true', help='keep every copy of an asset that several bundles contain')
+    p.add_argument('--text', action='store_true', help='write large textures and meshes as text too (twice the size)')
+    p.add_argument('--no-separate', action='store_true', help='leave static-batched objects in their merged meshes')
+    p.add_argument('--new-prefabs', action='store_true', help='also make prefabs for objects that repeat in the scenes but have none in the game')
+    p.add_argument('--no-outline', action='store_true', help='write copies of prefabs in scenes as plain objects')
+    p.add_argument('--no-shaders', action='store_true', help='write shaders as property lists only')
+    p.add_argument('--skip-plugins', help='native plugin files to leave out, comma separated')
+    p.add_argument('--jobs', type=int, default=4)
+    Recover(p.parse_args()).run()
+
+
+if __name__ == '__main__':
+    main()

@@ -1,4 +1,6 @@
 UnityPy==1.25.3
 TypeTreeGeneratorAPI==0.0.10
+fmod_toolkit
+numpy
 Pillow
 texture2ddecoder

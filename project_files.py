@@ -1,0 +1,118 @@
+"""Paths, GUIDs and .meta files of a recovered project."""
+import hashlib, re
+from pathlib import Path
+
+TAIL = '  userData: \n  assetBundleName: \n  assetBundleVariant: \n'
+HEAD = 'fileFormatVersion: 2\nguid: {}\n'
+
+
+def guid_for(rel):
+    """The GUID of a file whose original one is not known: the same for the same path, every run."""
+    return hashlib.md5(('unity-extractor/' + rel).encode()).hexdigest()
+
+
+def file_name(text, limit=120):
+    text = re.sub(r'[\\/:*?"<>|\x00-\x1f]', '_', text).strip().rstrip('.')
+    while len(text.encode('utf-8', 'replace')) > limit:
+        text = text[:-1]
+    return text
+
+
+def native(guid, main):
+    return HEAD.format(guid) + f'NativeFormatImporter:\n  externalObjects: {{}}\n  mainObjectFileID: {main}\n' + TAIL
+
+
+def prefab(guid):
+    return HEAD.format(guid) + 'PrefabImporter:\n  externalObjects: {}\n' + TAIL
+
+
+def default(guid, folder=False):
+    return HEAD.format(guid) + ('folderAsset: yes\n' if folder else '') + 'DefaultImporter:\n  externalObjects: {}\n' + TAIL
+
+
+def text_asset(guid):
+    return HEAD.format(guid) + 'TextScriptImporter:\n  externalObjects: {}\n' + TAIL
+
+
+def assembly_definition(guid):
+    return HEAD.format(guid) + 'AssemblyDefinitionImporter:\n  externalObjects: {}\n' + TAIL
+
+
+def script(guid, order=0):
+    return HEAD.format(guid) + f'MonoImporter:\n  externalObjects: {{}}\n  serializedVersion: 2\n  defaultReferences: []\n  executionOrder: {order}\n  icon: {{instanceID: 0}}\n' + TAIL
+
+
+def library(guid, orders=None):
+    """A managed DLL for every platform. `orders`: {full class name: execution order}."""
+    o = '  executionOrder:\n' + ''.join(f'    {k}: {v}\n' for k, v in sorted(orders.items())) if orders else '  executionOrder: {}\n'
+    return HEAD.format(guid) + 'PluginImporter:\n  externalObjects: {}\n  serializedVersion: 2\n  iconMap: {}\n' + o + \
+        '  defineConstraints: []\n  isPreloaded: 0\n  isOverridable: 0\n  isExplicitlyReferenced: 0\n  validateReferences: 0\n  platformData:\n' \
+        '  - first:\n      Any: \n    second:\n      enabled: 1\n      settings: {}\n' \
+        '  - first:\n      Editor: Editor\n    second:\n      enabled: 1\n      settings:\n        DefaultValueInitialized: true\n' + TAIL
+
+
+def native_library(guid, cpu='x86_64'):
+    """A native Windows DLL: used in 64-bit Windows players and in the Windows editor."""
+    target = 'Win64' if cpu == 'x86_64' else 'Win'
+    return HEAD.format(guid) + 'PluginImporter:\n  externalObjects: {}\n  serializedVersion: 2\n  iconMap: {}\n  executionOrder: {}\n  defineConstraints: []\n' \
+        '  isPreloaded: 0\n  isOverridable: 1\n  isExplicitlyReferenced: 0\n  validateReferences: 1\n  platformData:\n' \
+        '  - first:\n      Any: \n    second:\n      enabled: 0\n      settings: {}\n' \
+        f'  - first:\n      Editor: Editor\n    second:\n      enabled: 1\n      settings:\n        CPU: {cpu}\n        DefaultValueInitialized: true\n        OS: Windows\n' \
+        f'  - first:\n      Standalone: {target}\n    second:\n      enabled: 1\n      settings:\n        CPU: {cpu}\n' + TAIL
+
+
+def shader(guid):
+    return HEAD.format(guid) + 'ShaderImporter:\n  externalObjects: {}\n  defaultTextures: []\n  nonModifiableTextures: []\n  preprocessorOverride: 0\n' + TAIL
+
+
+def compute(guid):
+    return HEAD.format(guid) + 'ComputeShaderImporter:\n  externalObjects: {}\n  preprocessorOverride: 0\n' + TAIL
+
+
+def font(guid, tree):
+    names = ''.join(f'  - {n}\n' for n in tree.get('m_FontNames', [])) or ''
+    return HEAD.format(guid) + f"TrueTypeFontImporter:\n  externalObjects: {{}}\n  serializedVersion: 4\n  fontSize: {int(tree.get('m_FontSize') or 16)}\n  forceTextureCase: -2\n" \
+        f"  characterSpacing: {tree.get('m_CharacterSpacing', 0)}\n  characterPadding: {tree.get('m_CharacterPadding', 1)}\n  includeFontData: 1\n" + \
+        ('  fontNames:\n' + names if names else '  fontNames: []\n') + '  fallbackFontReferences: []\n  customCharacters: \n' \
+        f"  fontRenderingMode: {tree.get('m_FontRenderingMode', 0)}\n  ascentCalculationMode: 1\n  useLegacyBoundsCalculation: {int(tree.get('m_UseLegacyBoundsCalculation', 0))}\n" \
+        f"  shouldRoundAdvanceValue: {int(tree.get('m_ShouldRoundAdvanceValue', 1))}\n" + TAIL
+
+
+def audio(guid, tree, quality=1.0, fmt=1):
+    """fmt: 0 PCM, 1 Vorbis, 2 ADPCM."""
+    return HEAD.format(guid) + 'AudioImporter:\n  externalObjects: {}\n  serializedVersion: 7\n  defaultSettings:\n    serializedVersion: 2\n' \
+        f"    loadType: {tree.get('m_LoadType', 0)}\n    sampleRateSetting: 0\n    sampleRateOverride: 44100\n    compressionFormat: {fmt}\n    quality: {quality:g}\n    conversionMode: 0\n" \
+        f"    preloadAudioData: {int(tree.get('m_PreloadAudioData', 1))}\n  platformSettingOverrides: {{}}\n  forceToMono: 0\n  normalize: 0\n" \
+        f"  loadInBackground: {int(tree.get('m_LoadInBackground', 0))}\n  ambisonic: {int(tree.get('m_Ambisonic', 0))}\n  3D: {int(tree.get('m_3D', 1))}\n" + TAIL
+
+
+def video(guid):
+    return HEAD.format(guid) + 'VideoClipImporter:\n  externalObjects: {}\n  serializedVersion: 2\n  frameRange: 0\n  startFrame: -1\n  endFrame: -1\n  colorSpace: 0\n  deinterlace: 0\n' \
+        '  encodeAlpha: 0\n  flipVertical: 0\n  flipHorizontal: 0\n  importAudio: 1\n  targetSettings: {}\n' + TAIL
+
+
+class Writer:
+    """Writes files with their .meta, and a .meta for every new folder."""
+
+    def __init__(self, root):
+        self.root, self.folders = Path(root), set()
+
+    def put(self, rel, data, meta=None):
+        p = self.root / rel
+        self.folder(Path(rel).parent)
+        if isinstance(data, str):
+            p.write_text(data, encoding='utf-8', errors='surrogateescape', newline='\n')
+        else:
+            p.write_bytes(data)
+        if meta:
+            Path(f'{p}.meta').write_text(meta, newline='\n')
+
+    def folder(self, rel):
+        rel = Path(rel)
+        (self.root / rel).mkdir(parents=True, exist_ok=True)
+        while rel.parts and rel.parts[0] == 'Assets' and len(rel.parts) > 1 and rel not in self.folders:
+            self.folders.add(rel)
+            m = self.root / f'{rel}.meta'
+            if not m.exists():
+                m.write_text(default(guid_for(str(rel)), True), newline='\n')
+            rel = rel.parent

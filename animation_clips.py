@@ -3,7 +3,7 @@
 
 The player keeps only the compiled curves (m_MuscleClip): streamed cubic segments, evenly sampled
 dense curves, and constants. This gives the curves back key for key, with the exact shipped values,
-times and slopes. Humanoid muscle curves are not handled here: they raise.
+times and slopes. With strict, humanoid muscle curves raise.
 """
 import math, struct, zlib
 from collections import defaultdict
@@ -54,13 +54,29 @@ def keys_of(segments, stop):
     return out
 
 
-def curves(tree):
+def fill(keys, times):
+    """{time: key} with keys added at `times`, each on the curve and with its slope there."""
+    have = {k[0]: k for k in keys}
+    for t in times:
+        if t in have:
+            continue
+        v = sample(keys, t)
+        s = 0.0
+        for (t0, v0, _, o0), (t1, v1, i1, _) in zip(keys, keys[1:]):
+            if t0 < t < t1 and not (math.isinf(o0) or math.isinf(i1)):
+                d, u = t1 - t0, (t - t0) / (t1 - t0)
+                s = ((6*u*u - 6*u) * v0 + (6*u - 6*u*u) * v1) / d + (3*u*u - 4*u + 1) * o0 + (3*u*u - 2*u) * i1
+        have[t] = (t, f32(v), f32(s), f32(s))
+    return have
+
+
+def curves(tree, strict=True):
     """[(binding, axis or None, [(time, value, in, out)])] for every curve of the clip."""
     m = tree['m_MuscleClip']
     clip = m['m_Clip']['data']
     s, dense, const = clip['m_StreamedClip'], clip['m_DenseClip'], clip['m_ConstantClip']['data']
     seg, stop = streamed(s), m['m_StopTime']
-    ns, nd = s['curveCount'], dense['m_CurveCount']
+    ns, nd = s['curveCount'] + s.get('discreteCurveCount', 0), dense['m_CurveCount']       # discrete: integers and object references
 
     def one(i):
         if i < ns:
@@ -75,9 +91,9 @@ def curves(tree):
         return [(0.0, v, 0.0, 0.0)] + ([(stop, v, 0.0, 0.0)] if stop > 0 else [])
     out, at = [], 0
     for b in tree['m_ClipBindingConstant']['genericBindings']:
-        if b['typeID'] == 95 or b['customType'] == 8:
+        if strict and (b['typeID'] == 95 or b['customType'] == 8):
             raise ValueError('humanoid muscle curve')
-        if b['isPPtrCurve']:
+        if strict and b['isPPtrCurve']:
             continue
         if b['typeID'] == 4:
             for k in range(SIZE[b['attribute']]):

@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Build package_scripts.json: which Unity package an assembly comes from, and the GUID of every script in it.
+
+A recovered project uses real packages instead of decompiled copies of them, so references must carry
+the GUIDs the packages' own .meta files have. They do not change between versions of a package.
+Usage: package_table.py [--manifest manifest.json] <package folder> [<package folder> ...] <out.json>
+       --manifest: take the address of packages that come from git, not from Unity's registry
+       (a package folder holds one folder per package: Library/PackageCache, BuiltInPackages)
+"""
+import json, re, sys
+from pathlib import Path
+
+GUID = re.compile(r'^guid: ([0-9a-f]{32})', re.M)
+SPACE = re.compile(r'^[ \t]*namespace\s+([\w.]+)', re.M)
+TYPE = re.compile(r'^[ \t]*(?:\[[^\]\n]*\]\s*)*(?:(?:public|internal|private|protected|abstract|sealed|static|partial|unsafe|readonly|new)\s+)*(?:class|struct|interface|record)\s+(\w+)', re.M)
+
+
+def guid_of(path):
+    meta = Path(f'{path}.meta')
+    m = GUID.search(meta.read_text(errors='replace')) if meta.exists() else None
+    return m[1] if m else None
+
+
+def package(folder):
+    """{assembly: {class: guid}} of one package, plus its precompiled libraries: {dll name: guid}."""
+    owners, sources, dlls = {}, {}, {}
+    for f in folder.rglob('*'):
+        if any(part.endswith('~') for part in f.relative_to(folder).parts):
+            continue
+        if f.suffix == '.asmdef':
+            d = json.loads(f.read_text(encoding='utf-8-sig'))
+            if d.get('includePlatforms') != ['Editor']:
+                owners[f.parent] = d['name']
+            else:
+                owners[f.parent] = None
+        elif f.suffix == '.asmref':
+            owners[f.parent] = json.loads(f.read_text(encoding='utf-8-sig'))['reference']
+        elif f.suffix == '.dll':
+            dlls[f.name] = guid_of(f)
+    for f in folder.rglob('*.cs'):
+        if any(part.endswith('~') for part in f.relative_to(folder).parts):
+            continue
+        at = next((p for p in f.parents if p in owners), None)
+        name, g = owners.get(at), guid_of(f)
+        if not name or not g:
+            continue
+        t = f.read_text(encoding='utf-8-sig', errors='replace')
+        t = re.sub(r'/\*.*?\*/', '', t, flags=re.S)
+        ns = SPACE.search(t)
+        table = sources.setdefault(name, {})
+        for c in dict.fromkeys(TYPE.findall(t)):
+            full = (ns[1] + '.' if ns else '') + c
+            if full not in table or f.stem == c:
+                table[full] = g
+    return sources, {k: v for k, v in dlls.items() if v}
+
+
+def main():
+    args, sources_of, out = sys.argv[1:], {}, {}
+    if args[0] == '--manifest':
+        sources_of = {k: v for k, v in json.loads(Path(args[1]).read_text())['dependencies'].items() if '://' in v}
+        args = args[2:]
+    for root in map(Path, args[:-1]):
+        for folder in sorted(p for p in root.iterdir() if (p / 'package.json').exists()):
+            info = json.loads((folder / 'package.json').read_text(encoding='utf-8-sig'))
+            if info['name'].startswith('com.unity.modules.') or info['name'] in out:
+                continue
+            sources, dlls = package(folder)
+            out[info['name']] = {'version': info['version'], 'needs': info.get('dependencies', {}), 'assemblies': sources, 'libraries': dlls,
+                                 **({'source': sources_of[info['name']]} if info['name'] in sources_of else {})}
+    Path(args[-1]).write_text(json.dumps(out, indent=0, sort_keys=True))
+    print(len(out), 'packages,', sum(len(p['assemblies']) for p in out.values()), 'assemblies,', sum(len(t) for p in out.values() for t in p['assemblies'].values()), 'classes')
+
+
+if __name__ == '__main__':
+    main()

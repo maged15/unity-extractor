@@ -42,6 +42,13 @@ def stream(sf, sd):
     return bytes(get_resource_data(sd['path'], sf, sd['offset'], sd['size']))
 
 
+def triangles(tree):
+    """[(topology, vertex numbers)] of every submesh."""
+    width = 4 if tree['m_IndexFormat'] else 2
+    raw = np.frombuffer(bytes(tree['m_IndexBuffer']), f'<u{width}').astype('i8')
+    return [(s['topology'], raw[s['firstByte'] // width:s['firstByte'] // width + s['indexCount']] + s['baseVertex']) for s in tree['m_SubMeshes']]
+
+
 class MeshData:
     """Vertex channels (attribute -> array) and per-submesh triangles of a shipped mesh."""
 
@@ -70,12 +77,7 @@ class MeshData:
             dim, s = c['dimension'] & 0xF, c['stream']
             rows = buf[start[s]:start[s] + self.stride[s] * self.count].reshape(self.count, self.stride[s])
             self.attr[i] = np.ascontiguousarray(rows[:, c['offset']:c['offset'] + size * dim]).view('<' + f).reshape(self.count, dim)
-        raw = np.frombuffer(bytes(tree['m_IndexBuffer']), '<u4' if tree['m_IndexFormat'] else '<u2').astype('i8')
-        width = 4 if tree['m_IndexFormat'] else 2
-        self.subs = []
-        for s in tree['m_SubMeshes']:
-            a = s['firstByte'] // width
-            self.subs.append((s['topology'], raw[a:a + s['indexCount']] + s['baseVertex']))
+        self.subs = triangles(tree)
 
     @property
     def usable(self):

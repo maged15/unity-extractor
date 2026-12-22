@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Rebuild shipped shaders as editable ShaderLab + HLSL project sources.
+
+For each shipped shader: the ShaderLab structure comes from its parsed form (shaderlab.py), each
+pass's keyword plan from its shipped variants (plan.py), and every shipped program is decompiled by
+d3dasm -- whose output is proven semantically equivalent to the original by recompiling it and
+executing both in its reference interpreter -- then given Unity's parameter names (naming.py) so the
+engine binds it. Programs live one per file in `<shader>_programs/`, selected per stage and keyword
+combination from the .shader, which keeps its GUID so materials bind unchanged.
+
+The shipped keyword combinations of every rebuilt pass go to a whitelist the editor build stripper
+(VanillaVariantStripper.cs) enforces, so a plain Unity build compiles exactly the shipped variants.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import UnityPy
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import naming  # noqa: E402
+import plan as planning  # noqa: E402
+import shaderlab as sl  # noqa: E402
+import unity_shader as us  # noqa: E402
+
+D3DASM = Path(os.environ.get('D3DASM') or shutil.which('d3dasm') or HERE / 'd3dasm')
+CACHE = Path(os.environ.get('SHADER_CACHE') or Path.home() / '.cache/unity-extractor/shaders')
+UnityPy.config.FALLBACK_UNITY_VERSION = '2022.3.62f2'
+PREFIX = {'progVertex': 'vs', 'progFragment': 'ps', 'progGeometry': 'gs', 'progHull': 'hs',
+          'progDomain': 'ds'}
+
+
+class RebuildError(Exception):
+    pass
+
+
+def _tool_stamp() -> str:
+    return hashlib.sha256(D3DASM.read_bytes()).hexdigest()[:12]
+
+
+def decompile(dxbc: bytes, stamp: str) -> str:
+    sha = hashlib.sha256(dxbc).hexdigest()
+    folder = CACHE / stamp
+    folder.mkdir(parents=True, exist_ok=True)
+    out = folder / f'{sha}.hlsl'
+    if not out.exists():
+        src = folder / f'{sha}.dxbc'
+        src.write_bytes(dxbc)
+        result = subprocess.run([str(D3DASM), str(src), '--emit', 'hlsl', '-o', str(out)],
+                                capture_output=True, text=True, timeout=120)
+        src.unlink()
+        if result.returncode:
+            raise RebuildError(f'd3dasm failed on {sha}: {result.stderr[:300]}')
+    text = out.read_text()
+    if 'not decompiled' in text:
+        raise RebuildError(f'{sha[:12]}: ' + re.search(r'not decompiled: (.*)', text).group(1))
+    return text
+
+
+def body(text: str, stage: str, header: str) -> str:
+    entry = sl.ENTRY[stage]
+    text = re.sub(r'^// ===== shader #0 =====\n// Decompiled by d3dasm-decompiler\.\n', '', text)
+    # hull entries return their control point (HsControlPoint, or HsInput when pass-through)
+    text, n = re.subn(r'\b(void|HsControlPoint|HsInput) main\(', lambda m: f'{m.group(1)} {entry}(', text)
+    if n != 1:
+        raise RebuildError(f'expected one entry point, found {n}')
+    text = text.replace('"main"', f'"{entry}"')  # hull patch-constant attribute references
+    return header + text
+
+
+def meta_folder(guid: str) -> str:
+    return (f'fileFormatVersion: 2\nguid: {guid}\nfolderAsset: yes\nDefaultImporter:\n  externalObjects: {{}}\n'
+            f'  userData: \n  assetBundleName: \n  assetBundleVariant: \n')
+
+
+def meta_include(guid: str) -> str:
+    return (f'fileFormatVersion: 2\nguid: {guid}\nShaderIncludeImporter:\n  externalObjects: {{}}\n'
+            f'  userData: \n  assetBundleName: \n  assetBundleVariant: \n')
+
+
+def meta_shader(guid: str) -> str:
+    return (f'fileFormatVersion: 2\nguid: {guid}\nShaderImporter:\n  externalObjects: {{}}\n'
+            f'  defaultTextures: []\n  nonModifiableTextures: []\n  preprocessorOverride: 0\n'
+            f'  userData: \n  assetBundleName: \n  assetBundleVariant: \n')
+
+
+def guid_for(path: str) -> str:
+    return hashlib.md5(('unity-extractor/' + path).encode()).hexdigest()
+
+
+def rebuild(tree: dict, shader_path: Path, assets: Path, stamp: str) -> dict:
+    """Write `shader_path` (.shader) and its programs folder. Returns the whitelist entry."""
+    pf = tree['m_ParsedForm']
+    blob = us.ShaderBlob(tree)
+    names, flags = pf['m_KeywordNames'], pf['m_KeywordFlags']
+    stem = shader_path.stem
+    folder_name = f'{stem}_programs'
+    folder = shader_path.parent / folder_name
+    files: dict[str, str] = {}
+    lines = [f'Shader {sl.quote(pf["m_Name"])}', '{']
+    lines += ['\t// Rebuilt from the shipped game by tools/shader-rebuild: every program is the shipped',
+              '\t// DXBC decompiled by d3dasm (proven equivalent) with Unity\'s parameter names restored.']
+    lines += ['\tProperties', '\t{'] + [f'\t\t{sl.prop_line(p)}' for p in pf['m_PropInfo']['m_Props']] + ['\t}']
+    whitelist = {'name': pf['m_Name'], 'passes': []}
+    plans = {}
+    for si, ss in enumerate(pf['m_SubShaders']):
+        for pi, p in enumerate(ss['m_Passes']):
+            if p['m_Type'] == 0:
+                plans[(si, pi)] = planning.plan_pass(blob, p, names, flags)
+    used = set().union(*[set().union(*pl.combos) for pl in plans.values() if pl])
+    unused = planning.unused_keyword_declarations(names, flags, used)
+    for si, ss in enumerate(pf['m_SubShaders']):
+        lines += ['\tSubShader', '\t{']
+        tag = sl.tags_line(ss['m_Tags'])
+        if tag:
+            lines.append(f'\t\t{tag}')
+        if ss['m_LOD']:
+            lines.append(f'\t\tLOD {ss["m_LOD"]}')
+        for pi, p in enumerate(ss['m_Passes']):
+            if p['m_Type'] == 1:
+                lines.append(f'\t\tUsePass {sl.quote(p["m_UseName"])}')
+                continue
+            state = p['m_State']
+            inner = []
+            if state['m_Name']:
+                inner.append(f'Name {sl.quote(state["m_Name"])}')
+            tag = sl.tags_line(state['m_Tags']) or sl.tags_line(p['m_Tags'])
+            if tag:
+                inner.append(tag)
+            if state['m_LOD']:
+                inner.append(f'LOD {state["m_LOD"]}')
+            inner += sl.state_lines(state)
+            if p['m_Type'] == 2:
+                grab = f'GrabPass {{ {sl.quote(p["m_TextureName"]) if p["m_TextureName"] else ""} }}'
+                lines.append(f'\t\t{grab}')
+                continue
+            plan = plans[(si, pi)]
+            if plan is not None:
+                inner += ['', 'HLSLPROGRAM']
+                inner += [f'#pragma {sl.PRAGMA[s]} {sl.ENTRY[s]}' for s in plan.stages]
+                inner += plan.targets + plan.declarations + unused
+                unused = []
+                first = True
+                for stage, variants in plan.stages.items():
+                    inner.append(f'#{"if" if first else "elif"} defined({sl.STAGE_MACRO[stage]})')
+                    first = False
+                    chosen = {}
+                    for v in variants:
+                        named, report = naming.name_program(decompile(v.dxbc, stamp), v.params)
+                        header = (f'// {pf["m_Name"]}, pass {si}.{pi} {state["m_Name"] or ""} {stage[4:].lower()} '
+                                  f'program for keywords [{" ".join(sorted(v.keywords))}]\n'
+                                  f'// shipped DXBC sha256 {v.digest}; decompiled by d3dasm, names from Unity\n')
+                        text = body(named, stage, header)
+                        key = hashlib.sha256(text.split('\n', 2)[2].encode()).hexdigest()[:16]
+                        fname = f'{PREFIX[stage]}_{key}.hlsl'
+                        files.setdefault(fname, text)
+                        chosen.setdefault(v.keywords, fname)
+                    relevant = plan.relevant[stage]
+                    for i, (kws, fname) in enumerate(sorted(chosen.items(), key=lambda kv: sorted(kv[0]))):
+                        inner.append(f'\t#{"if" if i == 0 else "elif"} {planning.condition(kws, relevant)}')
+                        inner.append(f'\t\t#include "{folder_name}/{fname}"')
+                    inner.append('\t#else')
+                    inner.append(f'\t\t#include "{folder_name}/{next(iter(chosen.values()))}"')
+                    inner.append('\t#endif')
+                inner += ['#endif', 'ENDHLSL']
+                whitelist['passes'].append({'subshader': si, 'pass': pi,
+                                            'combos': sorted(' '.join(sorted(c)) for c in plan.combos),
+                                            'shader_feature': plan.shader_feature,
+                                            'lightmode': dict(state['m_Tags']['tags']).get('LIGHTMODE', '')})
+            lines += ['\t\tPass', '\t\t{'] + [f'\t\t\t{x}' if x else '' for x in inner] + ['\t\t}']
+        lines.append('\t}')
+    if pf['m_FallbackName']:
+        lines.append(f'\tFallback {sl.quote(pf["m_FallbackName"])}')
+    for dep in pf['m_Dependencies']:  # {'from': 'BaseMapShader', 'to': 'Hidden/..._Base...'}
+        lines.append(f'\tDependency {sl.quote(dep["from"])} = {sl.quote(dep["to"])}')
+    if pf['m_CustomEditorName']:
+        lines.append(f'\tCustomEditor {sl.quote(pf["m_CustomEditorName"])}')
+    for entry in pf['m_CustomEditorForRenderPipelines']:
+        lines.append(f'\tCustomEditorForRenderPipeline {sl.quote(entry["customEditorName"])} '
+                     f'{sl.quote(entry["renderPipelineType"])}')
+    lines.append('}')
+
+    folder.mkdir(exist_ok=True)
+    rel_folder = str(folder.relative_to(assets))
+    (folder.parent / (folder.name + '.meta')).write_text(meta_folder(guid_for(rel_folder)))
+    for existing in folder.glob('*.hlsl'):
+        if existing.name not in files:
+            existing.unlink()
+            existing.with_name(existing.name + '.meta').unlink(missing_ok=True)
+    for fname, text in files.items():
+        (folder / fname).write_text(text)
+        (folder / (fname + '.meta')).write_text(meta_include(guid_for(f'{rel_folder}/{fname}')))
+    shader_path.write_text('\n'.join(lines) + '\n')
+    whitelist['programs'] = len(files)
+    return whitelist

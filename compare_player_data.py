@@ -28,7 +28,7 @@ import argparse
 import collections
 import hashlib
 import json
-import math
+import mmap, math
 import sys
 from pathlib import Path
 
@@ -53,10 +53,10 @@ class Side:
     """One player: its files (loaded on demand), a type-tree generator for its assemblies, and
     per-file indexes (GameObject paths, component owners, script classes, canonical names)."""
 
-    def __init__(self, game: Path, bundles: bool = False):
+    def __init__(self, game: Path, bundles: bool = False, version: str = '2022.3.62f2'):
         self.data = data_dir(game)
         self.env = UnityPy.Environment(path=str(self.data))
-        self.generator = TypeTreeGenerator('2022.3.62f2')
+        self.generator = TypeTreeGenerator(version)
         self.generator.load_local_game(str(game))
         self.env.typetree_generator = self.generator
         self.index: dict[int, dict] = {}      # id(SerializedFile) -> index
@@ -71,7 +71,9 @@ class Side:
     def file(self, name: str):
         cab = self.env.get_cab(name)
         if cab is None:
-            self.env.load_file(str(self.data / name), name=name)
+            # mapped, not read: files are shared between worker processes and cost no memory of their own
+            with open(self.data / name, 'rb') as f:
+                self.env.load_file(memoryview(mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)), name=name)
             cab = self.env.get_cab(name)
         return cab
 

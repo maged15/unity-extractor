@@ -118,6 +118,8 @@ class Merge:
                 self.fileid, self.by_class, self.dll = unity_fileid.file_id, collections.defaultdict(list), {}
                 ns = re.compile(r'^\s*namespace\s+([\w.]+)', re.M)
                 for g, rel in self.index.items():
+                    if not (self.project / rel).exists():
+                        continue
                     if rel.endswith('.cs'):
                         head = (self.project / rel).read_text(encoding='utf-8', errors='replace')
                         n = ns.search(head)
@@ -379,13 +381,13 @@ class Merge:
             d = pickle.load(open(f, 'rb'))
             if not d['embedded']:
                 continue
-            level = f.stem
-            osf, nsf = self.old.side.file(level), self.new.side.file(level)
+            level, was = f.stem, d.get('was', f.stem)                 # a scene can have another number in the new build
+            osf, nsf = self.old.side.file(was), self.new.side.file(level)
             nxt = max([0, *d['fresh'].values(), *osf.objects, *nsf.objects]) + 1
             for n, o in d['pairs'].items():
-                if (level, o) in d['project']:
-                    self.pairs[(level, n)] = (level, o)
-                    self.links[(level, o)] = max(d['project'][(level, o)].items(), key=lambda x: x[1])[0]
+                if (was, o) in d['project']:
+                    self.pairs[(level, n)] = (was, o)
+                    self.links[(was, o)] = max(d['project'][(was, o)].items(), key=lambda x: x[1])[0]
             for n, o in d['embedded']:
                 if o is None:
                     self.made[(level, n)] = (nxt, self.scene_guid[d['scene']], 3)
@@ -394,10 +396,10 @@ class Merge:
             for n, o in d['embedded']:
                 if o is not None:
                     obj = nsf.objects[n]
-                    if (level, o) not in self.links:
+                    if (was, o) not in self.links:
                         self.todo['changed inside a scene, no project file known'].append((obj.type.name, self.new.ident(nsf, n)[1], level, n, o))
                         continue
-                    self.change(nsf, n, obj, (level, o), osf)
+                    self.change(nsf, n, obj, (was, o), osf)
                     self.stats['scene ' + obj.type.name + ' compared'] += 1
             texts = {}
             for n in self.inside[level]:
@@ -405,7 +407,7 @@ class Merge:
                 texts[fid] = ''.join(t for _, t in self.new_docs(nsf, n, fid, guid))
                 self.stats['new objects inside scenes'] += 1
             self.inside[level] = texts
-            self.old.side.unload(level), self.new.side.unload(level)
+            self.old.side.unload(was), self.new.side.unload(level)
 
     def compare(self):
         for sf in self.shared:

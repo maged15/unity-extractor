@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Work out the edits that turn one project scene from the old game version into the new one.
-Usage: patch_scenes.py <old game> <new game> <reftypes> <ExportedProject> <out dir> <index:scene path>...
+Usage: patch_scenes.py <old game> <new game> <reftypes> <ExportedProject> <out dir> <index:scene path>... (index: number, or old>new)
 """
 import collections, pickle, sys, time
 from pathlib import Path
@@ -9,9 +9,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pairing import *  # noqa: E402,F403
 
 
-def run(old, new, project, index, scene, out):
+def run(old, new, project, index, scene, out, old_index=None):
     t0 = time.time()
-    osf, nsf = old.side.file(f'level{index}'), new.side.file(f'level{index}')
+    osf, nsf = old.side.file(f'level{index if old_index is None else old_index}'), new.side.file(f'level{index}')
     asset = pt.Asset(project / scene)
     a, b = Hierarchy(old, osf), Hierarchy(new, nsf)
     pairs = pair_objects(a, b)
@@ -89,14 +89,14 @@ def run(old, new, project, index, scene, out):
             stats['same'] += 1
     removed = [f for f in asset.order if f not in back]
     stats['removed'] = len(removed)
-    pickle.dump({'scene': scene, 'edits': edits, 'added': added, 'removed': removed, 'embedded': meshes,
+    pickle.dump({'scene': scene, 'was': osf.name, 'edits': edits, 'added': added, 'removed': removed, 'embedded': meshes,
                  'fresh': fresh, 'pairs': pairs, 'project': {k: dict(v) for k, v in learn.project.items()},
                  'partner': {k: dict(v) for k, v in learn.partner.items()}}, open(out / f'level{index}.tmp', 'wb'))
     (out / f'level{index}.tmp').rename(out / f'level{index}.pkl')
     clash = sum(len(v) > 1 for v in learn.project.values()), sum(len(v) > 1 for v in learn.partner.values())
     print(f'level{index}: {dict(stats)} embedded assets changed {len(meshes)}; linked {len(learn.project)} assets, '
           f'conflicting links {clash}; {time.time() - t0:.0f}s', flush=True)
-    old.side.unload(f'level{index}'), new.side.unload(f'level{index}')
+    old.side.unload(osf.name), new.side.unload(nsf.name)
     old.idents.clear(), new.idents.clear()
 
 
@@ -106,6 +106,7 @@ if __name__ == '__main__':
     out.mkdir(parents=True, exist_ok=True)
     for arg in sys.argv[6:]:
         i, scene = arg.split(':', 1)
+        was, _, i = i.rpartition('>')          # "3>5": number 3 in the old build, 5 in the new one
         if (out / f'level{i}.pkl').exists():
             continue                         # finished in an earlier run; delete the file to redo it
-        run(old, new, Path(sys.argv[4]), int(i), scene, out)
+        run(old, new, Path(sys.argv[4]), int(i), scene, out, int(was) if was else None)

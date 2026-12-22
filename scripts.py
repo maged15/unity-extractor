@@ -1,0 +1,408 @@
+"""Recover a Mono game's code so the project compiles and every script reference resolves.
+
+Each shipped assembly becomes one of:
+  package   it belongs to a Unity package: the package goes into Packages/manifest.json and references
+            use the GUIDs of the package's own scripts;
+  source    decompiled C#, kept only after it compiled without errors against the game's assemblies
+            and its scripts serialize the same fields as shipped;
+  library   the shipped DLL itself, for anything that could not be proven in source form.
+So the project opens without compile errors either way.
+"""
+import collections, json, os, re, shutil, subprocess, tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import project_files as pf
+import unity_fileid
+from package_table import SPACE, TYPE
+
+GENERATED = ('__JobReflectionRegistrationOutput__*.cs', '-BurstDirectCallInitializer.cs', 'UnitySourceGeneratedAssemblyMonoScriptTypes_v1.cs')
+SYSTEM = re.compile(r'(System($|\.)|mscorlib$|netstandard$|Mono\.|Microsoft\.(CSharp|Win32)|WindowsBase$|Accessibility$|I18N|UnityEngine($|\.)|UnityEditor)')
+SERIALIZED = ('UnityEngine', 'System', 'mscorlib', 'netstandard', 'Mono.', 'Microsoft.')
+
+
+def find_editor(version, given=None):
+    """The Data folder of an installed editor of this version (or the one given)."""
+    home = Path.home()
+    places = [Path(given)] if given else []
+    for root in (home / 'Unity/Hub/Editor', Path('/opt/unity/editors'), Path('C:/Program Files/Unity/Hub/Editor'), Path('/Applications/Unity/Hub/Editor')):
+        places += [root / version / 'Editor', root / version]
+    for p in places:
+        for q in (p, p / 'Data', p / 'Unity.app/Contents'):
+            if (q / 'Managed/UnityEngine').is_dir():
+                return q
+    return None
+
+
+class Scripts:
+    def __init__(self, data, generator, monoscripts, writer, editor=None, mode='auto', versions=None, log=print):
+        self.managed, self.gen, self.w, self.editor, self.mode, self.log = data / 'Managed', generator, writer, editor, mode, log
+        self.monos = monoscripts                      # [(assembly without .dll, namespace, class, execution order)]
+        self.table = json.loads((Path(__file__).parent / 'package_scripts.json').read_text())
+        self.versions = versions or {}
+        self.fate, self.why, self.packages, self.compared = {}, {}, {}, {}
+        self.refs = {}
+        self.work = Path(tempfile.mkdtemp(prefix='recover-scripts-'))
+
+    # ---- which assembly comes from where -------------------------------------------------------
+    def sort_out(self):
+        owner = {a: p for p, v in self.table.items() for a in v['assemblies']}
+        lib = {d: p for p, v in self.table.items() for d in v['libraries']}
+        jit = set()
+        if self.editor:
+            jit = {p.name for d in ('unityjit-win32', 'unityjit-win32/Facades') for p in (self.editor / 'MonoBleedingEdge/lib/mono' / d).glob('*.dll')}
+            jit |= {p.name for p in (self.editor / 'Managed/UnityEngine').glob('*.dll')}
+        used = collections.defaultdict(set)
+        for a, ns, c, _ in self.monos:
+            used[a].add((ns + '.' if ns else '') + c)
+        for dll in sorted(self.managed.glob('*.dll')):
+            a = dll.stem
+            p = owner.get(a)
+            if p and self.table[p]['assemblies'][a]:
+                unknown = used[a] - self.table[p]['assemblies'][a].keys()
+                if unknown and len(unknown) > len(used[a]) // 4:
+                    self.fate[a], self.why[a] = 'library', f'{p} in the table lacks {len(unknown)} of its {len(used[a])} scripts'
+                else:
+                    self.fate[a], self.packages[p] = 'package', None
+                    if unknown:
+                        self.why[a] = f'not in the package table: {", ".join(sorted(unknown)[:5])}'
+            elif dll.name in jit or (not self.editor and SYSTEM.match(a)):
+                self.fate[a] = 'engine'
+            elif p or dll.name in lib:
+                self.fate[a], self.packages[p or lib[dll.name]] = 'package', None
+            elif SYSTEM.match(a) and a.startswith('UnityEngine'):
+                self.fate[a] = 'engine'
+            else:
+                self.fate[a] = 'own'
+        recommended = {}
+        if self.editor:
+            f = self.editor / 'Resources/PackageManager/Editor/manifest.json'
+            if f.exists():
+                recommended = json.loads(f.read_text())['packages']
+        for p in self.packages:
+            whole = all(used[a] <= self.table[p]['assemblies'][a].keys() for a in self.table[p]['assemblies'])
+            v = self.versions.get(p) or (self.table[p].get('source') or self.table[p]['version'] if whole else None) or recommended.get(p, {}).get('version') or self.table[p]['version']
+            self.packages[p] = v
+        # a package that another one brings in keeps the version that one asks for, unless it needs a newer one
+        return self
+
+    # ---- source ---------------------------------------------------------------------------------
+    def decompile(self, a):
+        tool = shutil.which('ilspycmd') or str(Path.home() / '.dotnet/tools/ilspycmd')
+        out = self.work / a
+        env = {**os.environ, 'DOTNET_ROLL_FORWARD': 'Major', 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'}
+        for _ in range(3):
+            shutil.rmtree(out, ignore_errors=True)
+            r = subprocess.run([tool, '--disable-updatecheck', '-p', '-lv', 'CSharp9_0', '-r', str(self.managed), '-o', str(out), str(self.managed / f'{a}.dll')], capture_output=True, text=True, env=env)
+            files = list(out.rglob('*.cs'))
+            if r.returncode == 0 and (out / f'{a}.csproj').exists() and files and all(f.stat().st_size for f in files):       # it can stop half way and leave empty files
+                return out
+        raise RuntimeError(f'decompiler failed: {(r.stderr or r.stdout).strip()[-200:]}')
+
+    def types(self, path):
+        """Names of all types in an assembly, without the ones compilers make."""
+        tool = shutil.which('ilspycmd') or str(Path.home() / '.dotnet/tools/ilspycmd')
+        r = subprocess.run([tool, '--disable-updatecheck', '-l', 'cisde', str(path)], capture_output=True, text=True, env={**os.environ, 'DOTNET_ROLL_FORWARD': 'Major', 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'})
+        if r.returncode or not r.stdout.strip():
+            raise RuntimeError(f'types of {path.name} not readable: {r.stderr.strip()[-120:]}')
+        return {l.split(' ', 1)[1].strip() for l in r.stdout.splitlines() if re.match(r'(Class|Struct|Interface|Delegate|Enum) ', l) and not re.search(r'[<$]|__JobReflection|UnitySourceGenerated|\.BurstDirectCall|PostfixBurstDelegate|BurstCompilerInitialize|^\w+ (Microsoft\.CodeAnalysis|System\.Runtime\.CompilerServices)\.', l)}
+
+    def framework(self):
+        """True when the project used the .NET Framework profile: its code then refers to mscorlib, otherwise to netstandard."""
+        own = [self.managed / f'{a}.dll' for a, f in self.fate.items() if f == 'source' or a.startswith('Assembly-CSharp')]
+        return any(b'\0mscorlib\0' in p.read_bytes() for p in own if p.exists())
+
+    def tidy(self, a, folder):
+        """Remove what Unity's own build steps added, and give every component class a file of its own."""
+        import restore_burst
+        notes = restore_burst.restore(folder)
+        for pattern in GENERATED:
+            for p in folder.glob(pattern):
+                p.unlink()
+        info = folder / 'Properties/AssemblyInfo.cs'
+        if info.exists():
+            t = info.read_text(encoding='utf-8-sig')
+            keep = [l for l in t.split('\n') if not re.search(r'RegisterGenericJobType|AssemblyVersion|StaticTypeReinit|AssemblyFileVersion|AssemblyInformationalVersion|TargetFramework|CompilationRelaxations|RuntimeCompatibility|Debuggable|SecurityPermission|\[module:', l)]
+            info.write_text('\n'.join(keep), encoding='utf-8')
+        mine = {(ns, c) for x, ns, c, _ in self.monos if x == a}
+        where = {}
+        for f in folder.rglob('*.cs'):
+            t = f.read_text(encoding='utf-8-sig')
+            ns = SPACE.search(t)
+            for c in TYPE.findall(t):
+                where.setdefault((ns[1] if ns else '', c), []).append(f)
+        for (ns, c) in sorted(mine):
+            at = where.get((ns, c), [])
+            if at and not any(f.stem == c for f in at) and self.split(at[0], c):
+                notes.append(f'{c}: moved to its own file')
+        return notes
+
+    @staticmethod
+    def split(path, cls):
+        lines = path.read_text(encoding='utf-8-sig').split('\n')
+        ind = '\t' if any(l.startswith('namespace ') for l in lines) else ''
+        decl = re.compile(rf'^{ind}(?:(?:public|internal|abstract|sealed|static|partial|unsafe)\s+)*class {cls}\b(?!<)')
+        start = next((i for i, l in enumerate(lines) if decl.match(l)), None)
+        if start is None:
+            return False
+        end = next(i for i in range(start, len(lines)) if lines[i] == ind + '}')
+        while start and lines[start - 1].startswith(ind + '['):
+            start -= 1
+        space = next((l for l in lines if l.startswith('namespace ')), None)
+        body = [l for l in lines if l.startswith('using ')] + [''] + ([space, '{'] if space else []) + lines[start:end + 1] + (['}', ''] if space else [''])
+        to = path.parent / f'{cls}.cs'
+        if to.exists() or any(p.name.lower() == to.name.lower() for p in path.parent.iterdir()):
+            to = path.parent / cls / f'{cls}.cs'
+            to.parent.mkdir(exist_ok=True)
+        to.write_text('\n'.join(body), encoding='utf-8')
+        path.write_text('\n'.join(lines[:start] + lines[end + 1:]), encoding='utf-8')
+        return True
+
+    def compile(self, a, folder):
+        """[(file, line, code, message)] of the compile errors."""
+        host = next((p for p in (self.editor / 'NetCoreRuntime/dotnet', self.editor / 'NetCoreRuntime/dotnet.exe') if p.exists()), None)
+        csc, out = self.editor / 'DotNetSdkRoslyn/csc.dll', self.work / 'built' / f'{a}.dll'
+        out.parent.mkdir(exist_ok=True)
+        rsp = self.work / f'{a}.rsp'
+        rows = ['-nologo -target:library -langversion:9 -optimize+ -deterministic -unsafe -nostdlib -noconfig -warn:0', f'-out:"{out}"']
+        rows += [f'-r:"{p}"' for p in sorted(self.managed.glob('*.dll')) if p.stem != a] + [f'"{p}"' for p in sorted(folder.rglob('*.cs'))]
+        rsp.write_text('\n'.join(rows), encoding='utf-8')
+        r = subprocess.run([str(host), str(csc), '-noconfig', f'@{rsp}'], capture_output=True, text=True, env={**os.environ, 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'})
+        bad = [(m[1], int(m[2]), m[3], m[4]) for m in re.finditer(r'^(.*?)\((\d+),\d+\): error (CS\d+): (.*)$', r.stdout, re.M)]
+        if r.returncode and not bad:
+            raise RuntimeError(f'compiler failed: {(r.stdout + r.stderr).strip()[-300:]}')
+        return bad
+
+    def repair(self, bad):
+        """Known slips of the decompiler, fixed where the compiler points. True when something changed."""
+        done = False
+        for f, group in _by(bad, 0).items():
+            path = Path(f)
+            lines = path.read_text(encoding='utf-8-sig').split('\n')
+            for _, n, code, message in group:
+                l = lines[n - 1]
+                m = re.match(r'^(\s*return )(?!unchecked)(.*);\s*$', l)
+                clash = re.match(r"'(\w+)' is a namespace but is used like a type", message)
+                part = re.match(r"The type or namespace name '(\w+)' does not exist in the namespace '(?:[\w.]+\.)?(\w+)'", message)
+                if code == 'CS0234' and part and self.engine_type(part[2]) and re.search(rf'(?<![\w.]){part[2]}\.{part[1]}\b', l):
+                    lines[n - 1], done = re.sub(rf'(?<![\w.]){part[2]}\.{part[1]}\b', f'UnityEngine.{part[2]}.{part[1]}', l), True
+                elif code == 'CS0118' and clash and self.engine_type(clash[1]):
+                    new = re.sub(rf'(?<![\w.]){clash[1]}\b(?!\.)', f'UnityEngine.{clash[1]}', l)
+                    if new != l:
+                        lines[n - 1], done = new, True
+                elif code == 'CS0220' and m:                       # constants fold in a checked context, the shipped code ran unchecked
+                    lines[n - 1], done = f'{m[1]}unchecked({m[2]});', True
+            path.write_text('\n'.join(lines), encoding='utf-8')
+        return done
+
+    def engine_type(self, name):
+        if not hasattr(self, 'engine_names'):
+            blob = b''.join(p.read_bytes() for p in self.managed.glob('UnityEngine.*Module.dll'))
+            self.engine_names = set(re.findall(rb'(?<=\0)[A-Z]\w{2,40}(?=\0)', blob))
+        return name.encode() in self.engine_names
+
+    def layouts(self, a, folder):
+        """Serialized fields of every script, shipped against compiled. Puts dropped [field: SerializeField] marks back."""
+        import layouts
+        other = layouts.ShippedLayouts(self.version)
+        both = self.work / 'check' / a
+        both.mkdir(parents=True, exist_ok=True)
+        for p in self.managed.glob('*.dll'):
+            to = both / p.name
+            if not to.exists():
+                os.symlink(self.work / 'built' / p.name if p.stem == a else p, to)
+        other.load_local_dll_folder(str(both))
+        flat = lambda g, full: [(n.m_Level, n.m_Type, n.m_Name) for n in g.get_nodes(a + '.dll', full)]
+        lost, marks = [], 0
+        if not hasattr(self, 'known'):
+            r = self.gen.get_monobehavior_definitions()
+            self.known = {(x[:-4] if x.endswith('.dll') else x, c) for x, c in (r.items() if isinstance(r, dict) else r)}
+        self.compared[a] = 0
+        for x, ns, c, _ in self.monos:
+            if x != a:
+                continue
+            full = (ns + '.' if ns else '') + c
+            if (a, full) not in self.known:
+                continue
+            try:
+                was = flat(self.gen, full)
+            except Exception:
+                continue
+            self.compared[a] += 1
+            try:
+                now = flat(other, full)
+            except Exception:
+                lost.append((full, 'no layout'))
+                continue
+            gone = collections.Counter(was) - collections.Counter(now)
+            more = collections.Counter(now) - collections.Counter(was)
+            if gone or more:
+                lost.append((full, sorted({n for _, _, n in gone})[:4], sorted({n for _, _, n in more})[:4]))
+        fields = {m[1] for l in lost if len(l) == 3 for n in l[1] for m in [re.match(r'<(\w+)>k__BackingField$', n)] if m}
+        for f in folder.rglob('*.cs') if fields else ():
+            t = f.read_text(encoding='utf-8-sig')
+            new = t
+            for name in fields:
+                new = re.sub(rf'(?m)^(?P<i>[ \t]*)(?P<d>(?:public|internal|protected|private)[\w<>\[\], .?]* {name}\s*(?:\{{ get;.*)?)$(?<!SerializeField\]\n)',
+                             lambda m: m[0] if t[:m.start()].rstrip().endswith('SerializeField]') or '(' in m['d'] or 'interface' in m['d'] or not self.auto(t, m) else f"{m['i']}[field: UnityEngine.SerializeField]\n{m[0]}", new)
+            if new != t:
+                f.write_text(new, encoding='utf-8')
+                marks += 1
+        return lost, marks
+
+    @staticmethod
+    def auto(text, m):
+        rest = text[m.start():m.start() + 400]
+        return bool(re.match(r'[^{;=]*\{\s*(?:\[[^\]]*\]\s*)*get;', rest))
+
+    def source(self, a):
+        folder = self.decompile(a)
+        notes = self.tidy(a, folder)
+        for _ in range(4):
+            bad = self.compile(a, folder)
+            if not bad:
+                break
+            if not self.repair(bad):
+                return folder, f'{len(bad)} compile errors, first: {Path(bad[0][0]).name}:{bad[0][1]} {bad[0][2]} {bad[0][3][:90]}', notes
+        absent = sorted(self.types(self.managed / f'{a}.dll') - self.types(self.work / 'built' / f'{a}.dll'))
+        if absent:
+            return folder, f'{len(absent)} types are missing from the source, first: {absent[0]}', notes
+        lost, marks = self.layouts(a, folder)
+        if marks:
+            notes.append(f'{marks} files: dropped [field: SerializeField] put back')
+            bad = self.compile(a, folder)
+            for p in (self.work / 'check' / a).glob('*.dll'):
+                p.unlink()
+            lost, _ = self.layouts(a, folder) if not bad else (lost, 0)
+        notes.append(f'{self.compared[a]} scripts serialize the same fields as shipped')
+        if any((x, (ns + '.' if ns else '') + c) in self.known for x, ns, c, _ in self.monos if x == a) and not self.compared[a]:
+            return folder, 'serialized fields could not be compared', notes
+        if lost:
+            return folder, f'{len(lost)} scripts serialize different fields, first: {lost[0]}', notes
+        return folder, None, notes
+
+    # ---- output ---------------------------------------------------------------------------------
+    def run(self, version):
+        self.version, self.defines = version, set()
+        self.sort_out()
+        own = [a for a, f in self.fate.items() if f == 'own']
+        results = {}
+        if self.mode != 'libraries' and self.editor:
+            pick = own if self.mode == 'all' else [a for a in own if a.startswith('Assembly-CSharp') or self.is_game_code(a)]
+            with ThreadPoolExecutor(3) as ex:
+                for a, r in zip(pick, ex.map(self.attempt, pick)):
+                    results[a] = r
+        for a in own:
+            folder, problem, notes = results.get(a, (None, 'kept as shipped', []))
+            if folder is not None and problem is None:
+                self.fate[a] = 'source'
+                self.install_source(a, folder)
+            else:
+                self.fate[a] = 'library'
+                self.install_library(a)
+                if folder is not None:
+                    shutil.copytree(folder, self.w.root / 'DecompiledForReading' / a, dirs_exist_ok=True)
+            self.why[a] = problem or '; '.join(notes)
+        for a, f in self.fate.items():
+            if f == 'package':
+                self.link_package(a)
+        self.defines = {d for d in self.defines if not re.match(r'DEBUG$|TRACE$|DEVELOPMENT_BUILD$|ENABLE_|UNITY_(EDITOR|ASSERTIONS|STANDALONE|DOTS_DEBUG|\d)', d)}
+        self.manifest()
+        shutil.rmtree(self.work, ignore_errors=True)
+        c = collections.Counter(self.fate.values())
+        self.log(f"scripts: {c['source']} assemblies as source, {c['library']} as shipped DLLs, {c['package']} from {len(self.packages)} packages")
+        return self
+
+    def attempt(self, a):
+        try:
+            return self.source(a)
+        except Exception as e:  # noqa: BLE001 -- the shipped DLL is used instead, and the report says why
+            return self.work / a if (self.work / a).exists() else None, f'{type(e).__name__}: {str(e)[:200]}', []
+
+    def is_game_code(self, a):
+        """Assemblies named after the product or company are the game's own; the rest is third-party middleware."""
+        own = {re.sub(r'\W', '', s).lower() for s in self.names if len(s) > 2}
+        return re.sub(r'\W', '', a.split('.')[0]).lower() in own
+
+    names = ()
+    defines = frozenset()       # symbols the project was compiled with, as far as the code shows them
+
+    def orders(self, a):
+        return {(ns + '.' if ns else '') + c: o for x, ns, c, o in self.monos if x == a and o}
+
+    def install_source(self, a, folder):
+        first = a == 'Assembly-CSharp-firstpass'
+        root = 'Assets/Plugins/Assembly-CSharp-firstpass' if first else f'Assets/Scripts/{a}'
+        orders = self.orders(a)
+        made = {}
+        for f in sorted(folder.rglob('*.cs')):
+            t = f.read_text(encoding='utf-8-sig')
+            if f.name == 'AssemblyInfo.cs' and not re.search(r'(?m)^\[assembly:', t):
+                continue
+            rel = f'{root}/' + '/'.join(re.sub(r'(?i)\.(meta|tmp)$', r'_\1', x) for x in f.relative_to(folder).parts)      # Unity takes "Name.Meta" for a file of its own
+            self.defines.update(re.findall(r'(?m)^#define (\w+)', t))
+            ns = SPACE.search(t)
+            g = pf.guid_for(rel)
+            full = (ns[1] + '.' if ns else '') + f.stem
+            for c in TYPE.findall(t):
+                k = (ns[1] if ns else '', c)
+                if k not in made or f.stem == c:
+                    made[k] = g
+            self.w.put(rel, t, pf.script(g, orders.get(full, 0)))
+        for (ns, c), g in made.items():
+            self.refs[(a, ns, c)] = '{fileID: 11500000, guid: %s, type: 3}' % g
+        if a not in ('Assembly-CSharp', 'Assembly-CSharp-firstpass'):
+            refs = re.findall(r'<Reference Include="([^"]+)"', (folder / f'{a}.csproj').read_text(encoding='utf-8-sig'))
+            d = {'name': a, 'rootNamespace': '', 'references': sorted(r for r in refs if self.fate.get(r) in ('own', 'source', 'package') and not r.startswith('Assembly-CSharp')),
+                 'includePlatforms': [], 'excludePlatforms': [], 'allowUnsafeCode': True, 'overrideReferences': False, 'precompiledReferences': [], 'autoReferenced': True,
+                 'defineConstraints': [], 'versionDefines': [], 'noEngineReferences': False}
+            self.w.put(f'{root}/{a}.asmdef', json.dumps(d, indent=4), pf.assembly_definition(pf.guid_for(f'{root}/{a}.asmdef')))
+        else:
+            self.w.put('Assets/csc.rsp', '-unsafe\n-nowarn:0618,0612,0108,0114,0162,0168,0219,0414,0649,0169,0067,1998,4014,0659,0660,0661\n', pf.default(pf.guid_for('Assets/csc.rsp')))
+
+    def install_library(self, a):
+        rel = f'Assets/Plugins/Managed/{a}.dll'
+        g = pf.guid_for(rel)
+        self.w.put(rel, (self.managed / f'{a}.dll').read_bytes(), pf.library(g, self.orders(a)))
+        for x, ns, c, _ in self.monos:
+            if x == a:
+                self.refs[(a, ns, c)] = '{fileID: %d, guid: %s, type: 3}' % (unity_fileid.file_id(ns, c), g)
+
+    def link_package(self, a):
+        for p, v in self.table.items():
+            classes = v['assemblies'].get(a)
+            if classes:
+                for x, ns, c, _ in self.monos:
+                    g = classes.get((ns + '.' if ns else '') + c) if x == a else None
+                    if g:
+                        self.refs[(a, ns, c)] = '{fileID: 11500000, guid: %s, type: 3}' % g
+            elif f'{a}.dll' in v['libraries']:
+                for x, ns, c, _ in self.monos:
+                    if x == a:
+                        self.refs[(a, ns, c)] = '{fileID: %d, guid: %s, type: 3}' % (unity_fileid.file_id(ns, c), v['libraries'][f'{a}.dll'])
+
+    def manifest(self):
+        modules = [p.stem for p in self.managed.glob('UnityEngine.*Module.dll')]
+        have = {}
+        root = self.editor / 'Resources/PackageManager/BuiltInPackages' if self.editor else None
+        for d in sorted(root.glob('com.unity.modules.*')) if root else ():
+            if d.is_dir():
+                have[d.name] = '1.0.0'
+        inner = {d for p in self.packages for d in self.table[p]['needs']}
+        deps = {**have, **{p: v for p, v in self.packages.items() if p not in inner or p in self.versions or '://' in str(v)}}
+        self.direct = {p: self.packages[p] for p in self.packages}
+        for p in self.packages:
+            deps.setdefault(p, self.packages[p])
+        self.w.put('Packages/manifest.json', json.dumps({'dependencies': dict(sorted(deps.items()))}, indent=2) + '\n')
+        return len(modules)
+
+    def ref(self, assembly, ns, cls):
+        a = assembly[:-4] if assembly.endswith('.dll') else assembly
+        return self.refs.get((a, ns, cls))
+
+
+def _by(rows, i):
+    out = collections.defaultdict(list)
+    for r in rows:
+        out[r[i]].append(r)
+    return out

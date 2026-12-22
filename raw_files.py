@@ -1,0 +1,298 @@
+"""Assets Unity imports from a file format of their own: sound, fonts, text, video and shaders."""
+import collections, json, os, re, struct, subprocess, sys, zlib
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from UnityPy.helpers.ResourceReader import get_resource_data
+
+import audio_clips as ac
+import project_files as pf
+import unity_text as ut
+
+
+def resource(b, sf, tree):
+    r = tree.get('m_Resource') or tree.get('m_ExternalResources') or {}
+    if not r.get('m_Source'):
+        return bytes(tree.get('m_AudioData') or tree.get('m_VideoData') or b'')
+    if r['m_Source'].startswith('archive:'):
+        return bytes(get_resource_data(r['m_Source'], sf, r['m_Offset'], r['m_Size']))
+    with open(b.side.data / Path(r['m_Source']).name, 'rb') as f:
+        f.seek(r['m_Offset'])
+        return f.read(r['m_Size'])
+
+
+def raw_text(tree):
+    s = tree['m_Script']
+    return s.encode('utf-8', 'surrogateescape') if isinstance(s, str) else bytes(s)
+
+
+def text_ext(b, sf, pid):
+    d = raw_text(sf.objects[pid].read_typetree())
+    try:
+        t = d.decode('utf-8')
+    except UnicodeDecodeError:
+        return '.bytes'
+    if '\0' in t:
+        return '.bytes'
+    head = t.lstrip('\ufeff \r\n\t')[:1]
+    if head in '{[' and head:
+        try:
+            json.loads(t.lstrip('\ufeff'))
+            return '.json'
+        except ValueError:
+            return '.txt'
+    return '.xml' if head == '<' and t.rstrip().endswith('>') else '.txt'
+
+
+def font_ext(b, sf, pid):
+    d = sf.objects[pid].read_typetree().get('m_FontData') or b''
+    return '.fontsettings' if not d else '.otf' if bytes(x & 255 for x in d[:4]) == b'OTTO' else '.ttf'
+
+
+def audio_ext(b, sf, pid):
+    return {1: '.ogg', 3: '.mp3'}.get(sf.objects[pid].read_typetree().get('m_CompressionFormat'), '.wav')
+
+
+def video_ext(b, sf, pid):
+    return Path(sf.objects[pid].read_typetree().get('m_OriginalPath') or '.mp4').suffix.lower() or '.mp4'
+
+
+EXTENSION = {'TextAsset': text_ext, 'Font': font_ext, 'AudioClip': audio_ext, 'VideoClip': video_ext}
+
+
+# ---- sound --------------------------------------------------------------------------------------
+def make_setups(wanted):
+    """{CRC32: (setup header, block sizes, quality)} for Vorbis setup headers the game's sounds need.
+
+    FMOD drops these headers from the data. They depend only on the encoder settings, so encoding silence with
+    libvorbis at every rate and quality makes them again, and the CRC32 kept in the game proves which one is right."""
+    out = {}
+
+    def one(job):
+        ch, rate, q = job
+        r = subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', f'anullsrc=r={rate}:cl={"mono" if ch == 1 else "stereo"}', '-t', '0.05', '-c:a', 'libvorbis', '-q:a', f'{q / 10:g}', '-f', 'ogg', '-'],
+                           capture_output=True)
+        h = ac.ogg_packets(r.stdout, 3)
+        return (zlib.crc32(h[2][0]), h[2][0], h[0][0][28], q / 100) if len(h) == 3 else None
+    rates = [44100, 48000, 22050, 24000, 32000, 16000, 11025, 12000, 8000]
+    with ThreadPoolExecutor(8) as ex:
+        for rate in rates:
+            if wanted <= out.keys():
+                break
+            for r in ex.map(one, [(ch, rate, q) for ch in (1, 2) for q in range(-10, 101)]):
+                if r:
+                    out.setdefault(r[0], r[1:])
+    return {c: v for c, v in out.items() if c in wanted}
+
+
+PCM = {1: 1, 2: 2, 3: 3, 4: 4, 5: 4}
+IMA_STEP = [7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544,
+            598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635,
+            13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767]
+IMA_INDEX = [-1, -1, -1, -1, 2, 4, 6, 8]
+
+
+def bank(data):
+    """(mode, channels, rate, samples, payload) of a one-sound FSB5 bank."""
+    magic, version, count, headers, names, size, mode = struct.unpack_from('<4s6I', data)
+    if magic != b'FSB5' or count != 1:
+        raise ValueError(f'not one FSB5 sound ({magic!r}, {count})')
+    at = 60 if version else 64
+    raw, = struct.unpack_from('<Q', data, at)
+    more, rate, ch, start, samples = raw & 1, ac.RATES.get(raw >> 1 & 15), (raw >> 5 & 1) + 1, (raw >> 6 & 0xfffffff) * 16, raw >> 34 & 0x3fffffff
+    p = at + 8
+    while more:
+        v, = struct.unpack_from('<I', data, p)
+        more, length, kind = v & 1, v >> 1 & 0xffffff, v >> 25
+        if kind == 1:
+            ch = data[p + 4]
+        elif kind == 2:
+            rate, = struct.unpack_from('<I', data, p + 4)
+        p += 4 + length
+    first = at + headers + names + start
+    return mode, ch, rate, samples, data[first:at + headers + names + size]
+
+
+def ima(data, ch, samples):
+    """FMOD's IMA ADPCM: per block and channel 4 header bytes, then 4-byte groups by turns, 64 samples in all."""
+    out = [[] for _ in range(ch)]
+    for at in range(0, len(data) - 36 * ch + 1, 36 * ch):
+        for c in range(ch):
+            v, i = struct.unpack_from('<hB', data, at + 4 * c)
+            i = min(i, 88)
+            mine = [v]
+            for g in range(8):
+                for x in data[at + 4 * ch + (g * ch + c) * 4:][:4]:
+                    for n in (x & 15, x >> 4):
+                        s = IMA_STEP[i]
+                        d = (s >> 3) + (s if n & 4 else 0) + (s >> 1 if n & 2 else 0) + (s >> 2 if n & 1 else 0)
+                        v = max(-32768, min(32767, v - d if n & 8 else v + d))
+                        i = max(0, min(88, i + IMA_INDEX[n & 7]))
+                        mine.append(v)
+            out[c] += mine[:64]
+    n = min(samples, len(out[0]))
+    return struct.pack(f'<{n * ch}h', *(out[c][k] for k in range(n) for c in range(ch)))
+
+
+def wav(data):
+    mode, ch, rate, samples, body = bank(data)
+    if mode == 7:
+        body, width, tag = ima(body, ch, samples), 2, 1
+    elif mode in PCM:
+        width, tag = PCM[mode], 3 if mode == 5 else 1
+        body = body[:samples * ch * width]
+        if mode == 1:
+            body = bytes(x + 128 & 255 for x in body)
+    else:
+        raise ValueError(f'sound format {mode} not supported')
+    return b'RIFF' + struct.pack('<I', 36 + len(body)) + b'WAVEfmt ' + struct.pack('<IHHIIHH', 16, tag, ch, rate, rate * ch * width, ch * width, width * 8) + b'data' + struct.pack('<I', len(body)) + body
+
+
+def sound(r, sf, pid, f):
+    tree = sf.objects[pid].read_typetree()
+    data = resource(r.b, sf, tree)
+    if f.rel.endswith('.ogg'):
+        crc = ac.fsb(data)[3]
+        if crc not in r.setups:
+            try:                                                     # not a header libvorbis makes: decode it instead
+                import fmod_toolkit
+                ch, rate = ac.fsb(data)[:2]
+                sound, = fmod_toolkit.raw_to_wav(data, 'sound', ch, rate, False).values()
+            except Exception as e:  # noqa: BLE001
+                r.notes['sound not recovered'].append(f'{f.rel}: Vorbis header {crc:08x} could not be made, decoding failed ({type(e).__name__})')
+                return
+            r.notes['sound decoded to WAV'].append(f.rel)
+            f.rel = r.free(f.rel[:-4] + '.wav')
+            r.w.put(f.rel, bytes(sound), pf.audio(f.guid, tree, 0.7))
+            return
+        setup, blocks, q = r.setups[crc]
+        r.w.put(f.rel, ac.rebuild(data, {crc: setup}, blocks), pf.audio(f.guid, tree, max(0.0, min(1.0, q))))
+    elif f.rel.endswith('.mp3'):
+        r.w.put(f.rel, bank(data)[4], pf.audio(f.guid, tree, 1.0, 1))
+    else:
+        r.w.put(f.rel, wav(data), pf.audio(f.guid, tree, 1.0, {0: 0, 2: 2}.get(tree.get('m_CompressionFormat'), 0)))
+
+
+# ---- shaders --------------------------------------------------------------------------------------
+def shader_tools():
+    here = Path(__file__).resolve().parent / 'shader_rebuild'
+    if str(here) not in sys.path:
+        sys.path.insert(0, str(here))
+    import rebuild
+    return rebuild
+
+
+def property_list(tree):
+    """Name and properties only, for a shader whose programs could not be rebuilt: materials keep every value."""
+    shader_tools()
+    import shaderlab as sl
+    pf_ = tree['m_ParsedForm']
+    props = ''.join(f'\t\t{sl.prop_line(p)}\n' for p in pf_['m_PropInfo']['m_Props'])
+    fall = f'\tFallback {sl.quote(pf_["m_FallbackName"])}\n' if pf_['m_FallbackName'] else ''
+    return f'Shader {sl.quote(pf_["m_Name"])}\n{{\n\t// The programs of this shader were not recovered: see recovery-report.json.\n\tProperties\n\t{{\n{props}\t}}\n' \
+           f'\tSubShader\n\t{{\n\t\tPass\n\t\t{{\n\t\t\tColorMask 0\n\t\t\tZWrite Off\n\t\t}}\n\t}}\n{fall}}}\n'
+
+
+def shader(r, sf, pid, f):
+    tree = sf.objects[pid].read_typetree()
+    if not r.a.no_shaders and r.d3dasm:
+        tool = shader_tools()
+        path = r.out / f.rel
+        r.w.folder(Path(f.rel).parent)
+        try:
+            entry = tool.rebuild(tree, path, r.out / 'Assets', r.d3dasm)
+            Path(f'{path}.meta').write_text(pf.shader(f.guid), newline='\n')
+            (r.out / '.unity-extractor/shaders').mkdir(parents=True, exist_ok=True)
+            (r.out / f'.unity-extractor/shaders/{f.guid}.json').write_text(json.dumps({**entry, 'guid': f.guid}))
+            r.stats['shader programs decompiled'] += entry['programs']
+            return
+        except Exception as e:  # noqa: BLE001
+            r.notes['shader kept as property list'].append(f"{tree['m_ParsedForm']['m_Name']}: {type(e).__name__} {str(e)[:160]}")
+    r.w.put(f.rel, property_list(tree), pf.shader(f.guid))
+
+
+PASS_TYPE = {'': 0, 'ALWAYS': 0, 'VERTEX': 1, 'VERTEXLM': 2, 'FORWARDBASE': 4, 'FORWARDADD': 5, 'SHADOWCASTER': 8, 'DEFERRED': 10, 'META': 11, 'MOTIONVECTORS': 12}
+
+
+def collection(shaders):
+    """The shipped variants of passes with too many keywords to compile every combination, as a ShaderVariantCollection."""
+    rows = ''
+    for s in shaders:
+        got = sorted({(c, PASS_TYPE.get(p['lightmode'].upper(), 13)) for p in s['passes'] if p['shader_feature'] for c in p['combos']})
+        if got:
+            rows += f"  - first: {{fileID: 4800000, guid: {s['guid']}, type: 3}}\n    second:\n      variants:\n" + ''.join(f'      - keywords: {c}\n        passType: {t}\n' for c, t in got)
+    return rows and '%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!200 &20000000\nShaderVariantCollection:\n  m_ObjectHideFlags: 0\n  m_CorrespondingSourceObject: {fileID: 0}\n  m_PrefabInstance: {fileID: 0}\n' \
+        '  m_PrefabAsset: {fileID: 0}\n  m_Name: ShippedShaderVariants\n  m_Shaders:\n' + rows
+
+
+def finish(r):
+    """After the workers: one list of the shipped shader variants, and the build step that keeps to it."""
+    found = sorted((r.out / '.unity-extractor/shaders').glob('*.json')) if (r.out / '.unity-extractor/shaders').is_dir() else []
+    if found:
+        shaders = [json.loads(p.read_text()) for p in found]
+        home = 'Assets/Editor/UnityExtractor'
+        r.w.put(f'{home}/shipped-variants.json', json.dumps({'shaders': shaders}, indent=0), pf.text_asset(pf.guid_for(f'{home}/shipped-variants.json')))
+        svc, at = collection(shaders), 'Assets/Resources/ShippedShaderVariants.shadervariants'        # in Resources: a build only compiles what it can reach
+        if svc:
+            r.w.put(at, svc, pf.native(pf.guid_for(at), 20000000))
+        code = (Path(__file__).resolve().parent / 'editor/ShippedShaderVariants.cs').read_text()
+        r.w.put(f'{home}/ShippedShaderVariants.cs', code, pf.script(pf.guid_for(f'{home}/ShippedShaderVariants.cs')))
+
+
+def compute(r, sf, pid, f):
+    tree = sf.objects[pid].read_typetree()
+    if not r.a.no_shaders and r.d3dasm:
+        shader_tools()
+        import rebuild_compute
+        r.w.folder(Path(f.rel).parent)
+        try:
+            got = rebuild_compute.rebuild_compute(tree, r.out / f.rel, r.out / 'Assets', r.d3dasm)
+            Path(f'{r.out / f.rel}.meta').write_text(pf.compute(f.guid), newline='\n')
+            r.stats['compute programs decompiled'] += got['programs']
+            return
+        except Exception as e:  # noqa: BLE001
+            r.notes['compute shader not decompiled'].append(f"{tree['m_Name']}: {type(e).__name__} {str(e)[:160]}")
+    names = sorted({k['name'] for v in tree.get('variants', []) for k in v.get('kernels', [])}) or ['CSMain']
+    text = '// The kernels of this compute shader were not recovered.\n' + ''.join(f'#pragma kernel {n}\n' for n in names) + ''.join(f'\n[numthreads(1,1,1)]\nvoid {n}(uint3 id : SV_DispatchThreadID) {{ }}\n' for n in names)
+    r.notes['compute shader kept as kernel list'].append(f'{tree["m_Name"]}: {", ".join(names)[:120]}')
+    r.w.put(f.rel, text, pf.compute(f.guid))
+
+
+def write(r, sf, pid, f):
+    t = sf.objects[pid].type.name
+    if t == 'AudioClip':
+        sound(r, sf, pid, f)
+    elif t == 'Shader':
+        shader(r, sf, pid, f)
+    elif t == 'ComputeShader':
+        compute(r, sf, pid, f)
+    elif t == 'TextAsset':
+        r.w.put(f.rel, raw_text(sf.objects[pid].read_typetree()), pf.text_asset(f.guid))
+    elif t == 'Font':
+        tree = sf.objects[pid].read_typetree()
+        r.w.put(f.rel, bytes(x & 255 for x in tree['m_FontData']), pf.font(f.guid, tree))
+    elif t == 'VideoClip':
+        r.w.put(f.rel, resource(r.b, sf, sf.objects[pid].read_typetree()), pf.video(f.guid))
+
+
+def prepare(r):
+    """Before the workers start: the Vorbis headers all sounds need, and the shader decompiler."""
+    wanted = collections.Counter()
+    for f in r.files.values():
+        if f.kind == 'raw' and f.rel.endswith('.ogg'):
+            name, pid, _ = f.objects[0]
+            sf = r.b.side.env.get_cab(name)
+            try:
+                wanted[ac.fsb(resource(r.b, sf, sf.objects[pid].read_typetree()))[3]] += 1
+            except Exception as e:  # noqa: BLE001
+                r.notes['sound not recovered'].append(f'{f.rel}: {e}')
+    r.setups = make_setups(set(wanted)) if wanted else {}
+    if wanted:
+        r.log(f'sounds: {len(r.setups)} of {len(wanted)} Vorbis headers made, for {sum(n for c, n in wanted.items() if c in r.setups)} of {sum(wanted.values())} sounds')
+    r.d3dasm = None
+    if not r.a.no_shaders:
+        tool = shader_tools()
+        if tool.D3DASM and Path(tool.D3DASM).exists():
+            r.d3dasm = tool._tool_stamp()
+        else:
+            r.log('shaders: d3dasm not found (set D3DASM), writing property lists only')

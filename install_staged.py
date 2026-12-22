@@ -102,7 +102,7 @@ def main():
     if scenes.exists():
         shutil.copy2(settings, backup / 'EditorBuildSettings.asset')
         add = ''.join(f'  - enabled: 1\n    path: {s}\n    guid: {g}\n' for _, s, g in json.loads(scenes.read_text()) if g not in text)
-        at = re.search(r'(?ms)^  m_Scenes:\n(?:  - .*?\n(?:    .*\n)*)+', text).end()
+        at = re.search(r'(?m)^  m_Scenes:\n(?:  - .*\n(?:    .*\n)*)+', text).end()
         settings.write_text(text[:at] + add + text[at:])
     os.sync()
     wrong = [str(p) for p in files if not filecmp.cmp(p, project / p.relative_to(staged), shallow=False)]

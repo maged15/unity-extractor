@@ -7,11 +7,15 @@ import hashlib, re, zlib
 from collections import defaultdict
 
 from animation_clips import AXES, FIELD, curves
+import muscles
 import unity_text as ut
 
 PROPERTIES = {zlib.crc32(n.encode()): n for n in ('m_IsActive', 'm_Enabled', 'm_Intensity', 'm_Range', 'm_SpotAngle', 'field of view', 'm_Volume',
-                                                  'm_Color.r', 'm_Color.g', 'm_Color.b', 'm_Color.a', 'm_Alpha', 'm_Mass', 'm_IsKinematic')}
-CLASS = {1: 'GameObject', 4: 'Transform', 20: 'Camera', 23: 'MeshRenderer', 54: 'Rigidbody', 82: 'AudioSource', 95: 'Animator', 108: 'Light', 111: 'Animation', 225: 'CanvasGroup'}
+                                                  'm_Color.r', 'm_Color.g', 'm_Color.b', 'm_Color.a', 'm_Alpha', 'm_Mass', 'm_IsKinematic', 'near clip plane', 'far clip plane', 'orthographic size',
+                                                  'm_Pitch', 'm_Sprite', 'm_FlipX', 'm_FlipY', 'm_Size.x', 'm_Size.y', 'm_Interactable', 'm_BlocksRaycasts',
+                                                  *(f'{v}.{a}' for v in ('m_AnchoredPosition', 'm_SizeDelta', 'm_AnchorMin', 'm_AnchorMax', 'm_Pivot') for a in 'xy'),
+                                                  *(f'{v}.{a}' for v in ('m_LocalPosition', 'm_LocalScale', 'localEulerAnglesRaw') for a in 'xyz'))}
+CLASS = {1: 'GameObject', 4: 'Transform', 20: 'Camera', 23: 'MeshRenderer', 54: 'Rigidbody', 82: 'AudioSource', 95: 'Animator', 108: 'Light', 111: 'Animation', 114: 'MonoBehaviour', 137: 'SkinnedMeshRenderer', 212: 'SpriteRenderer', 224: 'RectTransform', 225: 'CanvasGroup'}
 SETTINGS = {'m_StartTime': 'm_StartTime', 'm_StopTime': 'm_StopTime', 'm_OrientationOffsetY': 'm_OrientationOffsetY', 'm_Level': 'm_Level',
             'm_CycleOffset': 'm_CycleOffset', 'm_LoopTime': 'm_LoopTime', 'm_LoopBlend': 'm_LoopBlend', 'm_LoopBlendOrientation': 'm_LoopBlendOrientation',
             'm_LoopBlendPositionY': 'm_LoopBlendPositionY', 'm_LoopBlendPositionXZ': 'm_LoopBlendPositionXZ',
@@ -90,33 +94,67 @@ def curve(keys, wide=None, order=4):
     return {'m_Curve': [key(*k, wide) for k in keys], 'm_PreInfinity': 2, 'm_PostInfinity': 2, 'm_RotationOrder': order}
 
 
-def clip_tree(tree, names):
-    """The clip with its curves back in m_PositionCurves and so on, and its settings."""
-    got = curves(tree)
+CONSTRAINTS = {1773428102: 'ParentConstraint'}
+
+
+def attribute_of(b, fields, names=None):
+    """Editor name of the animated property of a binding, or None."""
+    if b['typeID'] == 95 and b['customType'] == 8:
+        return muscles.NAMES[b['attribute']] if b['attribute'] < len(muscles.NAMES) else None
+    if b['typeID'] == 114:
+        return fields(b['script']).get(b['attribute']) if fields else None
+    if b['typeID'] == 95:
+        known = (fields(None) if fields else {}).get(b['attribute'])
+        return known or (names.invent(b['attribute'], 'parameter_') if names else None)      # another name with the same hash binds the same
+    if b['typeID'] in CONSTRAINTS and b['attribute'] & 15 == 15:
+        return f"m_Sources.Array.data[{b['attribute'] >> 4}].weight"
+    return PROPERTIES.get(b['attribute']) if b['typeID'] in CLASS else None
+
+
+def clip_tree(tree, names, warn=None, fields=None):
+    """The clip with its curves back in m_PositionCurves and so on, and its settings.
+
+    `fields(script)`: {CRC32: field path} of a script's fields, or of animator parameters for None.
+    With `warn`, a curve that cannot be named is reported and left out; without it the clip raises."""
+    def fail(why):
+        if warn is None:
+            raise ValueError(why)
+        warn(why)
+    got = curves(tree, strict=warn is None)
     lost = names.find({b['path'] for b, _, _ in got})
     lost = [c for c in lost if not (len(lost) < len(got) and names.invent(c))]
     if lost:
-        raise ValueError(f'{len(lost)} animated paths not found in any hierarchy')
-    if tree['m_ClipBindingConstant']['pptrCurveMapping']:
+        fail(f'{len(lost)} animated paths not found in any hierarchy')
+        got = [g for g in got if g[0]['path'] not in lost]
+    mapping = tree['m_ClipBindingConstant']['pptrCurveMapping']
+    if mapping and warn is None:
         raise ValueError('object reference curves')
     out = {k: v for k, v in tree.items() if k not in ('m_MuscleClip', 'm_MuscleClipSize')}
-    for f in (*FIELD.values(), 'm_FloatCurves'):
+    for f in (*FIELD.values(), 'm_FloatCurves', 'm_PPtrCurves'):
         out[f] = []
     group = defaultdict(dict)
     for b, k, keys in got:
         if b['typeID'] == 4:
             group[(b['attribute'], b['path'])][k] = (keys, b)
             continue
-        attribute, cls = PROPERTIES.get(b['attribute']), CLASS.get(b['typeID'])
-        if not attribute or not cls or b['script']['m_PathID']:
-            raise ValueError(f"animated property {b['typeID']}/{b['attribute']} not known")
-        out['m_FloatCurves'].append({'curve': curve(keys), 'attribute': attribute, 'path': names.names[b['path']], 'classID': b['typeID'], 'script': b['script'], 'flags': 0})
+        attribute = attribute_of(b, fields, names)
+        if not attribute:
+            fail(f"animated property {b['typeID']}/{b['customType']}/{b['attribute']} not known")
+            continue
+        if b['isPPtrCurve']:
+            picks = [{'time': t, 'value': mapping[int(v)]} for t, v, _, _ in keys]
+            out['m_PPtrCurves'].append({'curve': picks, 'attribute': attribute, 'path': names.names[b['path']], 'classID': b['typeID'], 'script': b['script'], 'flags': 2})
+            continue
+        out['m_FloatCurves'].append({'curve': curve(keys), 'attribute': attribute, 'path': names.names[b['path']], 'classID': b['typeID'], 'script': b['script'], 'flags': 16 if b.get('isIntCurve') else 0})
     for (attribute, path), axes in group.items():
         wide = AXES[:len(axes)]
         times = sorted({k[0] for keys, _ in axes.values() for k in keys})
         table = [{k[0]: k for k in axes[i][0]} for i in range(len(axes))]
         if any(len(t) != len(times) for t in table):
-            raise ValueError('axes with different key times')
+            if warn is None:
+                raise ValueError('axes with different key times')
+            from animation_clips import fill
+            table = [fill(axes[i][0], times) for i in range(len(axes))]        # the missing keys lie on the curve: adding them changes nothing
         keys = [(t, *({a: table[i][t][n] for i, a in enumerate(wide)} for n in (1, 2, 3))) for t in times]
         order = axes[0][1]['customType'] if attribute == 4 else 4
         out[FIELD[attribute]].append({'curve': curve(keys, wide, order), 'path': names.names[path]})
@@ -127,87 +165,10 @@ def clip_tree(tree, names):
     return out
 
 
-BASE = '  m_ObjectHideFlags: %d\n  m_CorrespondingSourceObject: {fileID: 0}\n  m_PrefabInstance: {fileID: 0}\n  m_PrefabAsset: {fileID: 0}\n'
-FULL_BODY = (0xffffffff, 0xffffffff, 0x7ffff)
-
-
-def controller_docs(tree, guid, ref):
+def controller_docs(tree, guid, ref, names=None, warn=None):
     """[(file id, text)] of a controller, its state machines, states and transitions."""
-    c, tos = tree['m_Controller'], dict(tree['m_TOS'])
-    fid = lambda kind, *at: int.from_bytes(hashlib.md5(f'{guid}/{kind}/{at}'.encode()).digest()[:8], 'little') >> 2 | 1 << 40
-    num, q = lambda v: ut.number('float', v), ut.text
-    name = lambda i: q(tos[i]) if i else ''
-    line = lambda key, v: f'{key}: {v}'.rstrip() + '\n'
-    if tree.get('m_StateMachineBehaviours'):
-        raise ValueError('state machine behaviours')
-    d = c['m_DefaultValues']['data']
-    head = line('  m_Name', q(tree['m_Name']))
-    params = ''
-    for v in c['m_Values']['data']['m_ValueArray']:
-        t, i = v['m_Type'], v['m_Index']
-        params += line('  - m_Name', name(v['m_ID'])) + f"    m_Type: {t}\n    m_DefaultFloat: {num(d['m_FloatValues'][i]) if t == 1 else 0}\n    m_DefaultInt: {d['m_IntValues'][i] if t == 3 else 0}\n" \
-            f"    m_DefaultBool: {int(d['m_BoolValues'][i]) if t in (4, 9) else 0}\n    m_Controller: {{fileID: 9100000}}\n"
-    layers, rest = '', []
-    for n, l in enumerate(x['data'] for x in c['m_LayerArray']):
-        body = tuple(l['m_BodyMask'][w] for w in ('word0', 'word1', 'word2'))
-        if body != FULL_BODY or l['m_SkeletonMask']['data']['m_Data']:
-            raise ValueError('layer with an avatar mask')
-        if l['m_StateMachineSynchronizedLayerIndex']:
-            raise ValueError('synchronised layer')
-        machine = l['m_StateMachineIndex']
-        layers += '  - serializedVersion: 5\n' + line('    m_Name', name(l['m_Binding'])) + f"    m_StateMachine: {{fileID: {fid('machine', machine)}}}\n    m_Mask: {{fileID: 0}}\n    m_Motions: []\n    m_Behaviours: []\n" \
-            f"    m_BlendingMode: {l['(int&)m_LayerBlendingMode']}\n    m_SyncedLayerIndex: -1\n    m_DefaultWeight: {num(l['m_DefaultWeight'])}\n    m_IKPass: {int(l['m_IKPass'])}\n" \
-            f"    m_SyncedLayerAffectsTiming: {int(l['m_SyncedLayerAffectsTiming'])}\n    m_Controller: {{fileID: 9100000}}\n"
-        rest += state_machine(tree, c['m_StateMachineArray'][machine]['data'], machine, name(l['m_Binding']), fid, num, name, line, ref)
-    top = f'--- !u!91 &9100000\nAnimatorController:\n  serializedVersion: 5\n' + BASE % 0 + head + ('  m_AnimatorParameters:\n' + params if params else '  m_AnimatorParameters: []\n') + '  m_AnimatorLayers:\n' + layers
-    return [(9100000, top)] + rest
+    import controllers
 
-
-def state_machine(tree, s, n, title, fid, num, name, line, ref):
-    states = [x['data'] for x in s['m_StateConstantArray']]
-    out = []
-
-    def transition(t, at):
-        dst = t['m_DestinationState']
-        if dst >= 30000:
-            raise ValueError('transition to a sub state machine or exit')
-        cond = ''.join(f"  - m_ConditionMode: {k['data']['m_ConditionMode']}\n" + line('    m_ConditionEvent', name(k['data']['m_EventID'])) + f"    m_EventTreshold: {num(k['data']['m_EventThreshold'])}\n"
-                       for k in t['m_ConditionConstantArray'])
-        me = fid('transition', n, *at)
-        out.append((me, f'--- !u!1101 &{me}\nAnimatorStateTransition:\n  serializedVersion: 3\n' + BASE % 1 + line('  m_Name', name(t['m_UserID'])) + ('  m_Conditions:\n' + cond if cond else '  m_Conditions: []\n') +
-                    f"  m_DstStateMachine: {{fileID: 0}}\n  m_DstState: {{fileID: {fid('state', n, dst)}}}\n  m_Solo: 0\n  m_Mute: 0\n  m_IsExit: 0\n  m_TransitionDuration: {num(t['m_TransitionDuration'])}\n"
-                    f"  m_TransitionOffset: {num(t['m_TransitionOffset'])}\n  m_ExitTime: {num(t['m_ExitTime'])}\n  m_HasExitTime: {int(t['m_HasExitTime'])}\n  m_HasFixedDuration: {int(t['m_HasFixedDuration'])}\n"
-                    f"  m_InterruptionSource: {t['m_InterruptionSource']}\n  m_OrderedInterruption: {int(t['m_OrderedInterruption'])}\n  m_CanTransitionToSelf: {int(t['m_CanTransitionToSelf'])}\n"))
-        return me
-    listing = lambda key, ids: f'  {key}:\n' + ''.join(f'  - {{fileID: {i}}}\n' for i in ids) if ids else f'  {key}: []\n'
-    for x in s.get('m_SelectorStateConstantArray', ()):
-        if x['data']['m_IsEntry'] and len(x['data']['m_TransitionConstantArray']) > 1:
-            raise ValueError('conditional entry transitions')
-    any_ids = [transition(t['data'], ('any', i)) for i, t in enumerate(s['m_AnyStateTransitionConstantArray'])]
-    kids = ''
-    for i, st in enumerate(states):
-        trees = st['m_BlendTreeConstantArray']
-        index = st['m_BlendTreeConstantIndexArray']
-        motion = '{fileID: 0}'
-        if index and index[0] != -1 and trees:
-            nodes = trees[index[0]]['data']['m_NodeArray']
-            if len(nodes) != 1:
-                raise ValueError('blend tree')
-            clip = nodes[0]['data']['m_ClipID']
-            if clip != 0xffffffff:
-                motion = ref(tree['m_AnimationClips'][clip])
-        moves = [transition(t['data'], (i, k)) for k, t in enumerate(st['m_TransitionConstantArray'])]
-        me, x, y = fid('state', n, i), 250 * (i % 4), 100 * (i // 4)
-        at = f'{{x: {x}, y: {y}, z: 0}}'
-        kids += f'  - m_State: {{fileID: {me}}}\n    m_Position: {at}\n'
-        out.append((me, f'--- !u!1102 &{me}\nAnimatorState:\n  serializedVersion: 6\n' + BASE % 1 + line('  m_Name', name(st['m_NameID'])) + f"  m_Speed: {num(st['m_Speed'])}\n  m_CycleOffset: {num(st['m_CycleOffset'])}\n" +
-                    listing('m_Transitions', moves) + f"  m_StateMachineBehaviours: []\n  m_Position: {at}\n  m_IKOnFeet: {int(st['m_IKOnFeet'])}\n  m_WriteDefaultValues: {int(st['m_WriteDefaultValues'])}\n  m_Mirror: {int(st['m_Mirror'])}\n"
-                    f"  m_SpeedParameterActive: {int(st['m_SpeedParamID'] != 0)}\n  m_MirrorParameterActive: {int(st['m_MirrorParamID'] != 0)}\n  m_CycleOffsetParameterActive: {int(st['m_CycleOffsetParamID'] != 0)}\n"
-                    f"  m_TimeParameterActive: {int(st['m_TimeParamID'] != 0)}\n  m_Motion: {motion}\n" + line('  m_Tag', name(st['m_TagID'])) + line('  m_SpeedParameter', name(st['m_SpeedParamID'])) +
-                    line('  m_MirrorParameter', name(st['m_MirrorParamID'])) + line('  m_CycleOffsetParameter', name(st['m_CycleOffsetParamID'])) + line('  m_TimeParameter', name(st['m_TimeParamID']))))
-    me, pos = fid('machine', n), '{x: %d, y: %d, z: 0}'
-    start = '{fileID: %d}' % fid('state', n, s['m_DefaultState']) if states else '{fileID: 0}'
-    out.insert(0, (me, f'--- !u!1107 &{me}\nAnimatorStateMachine:\n  serializedVersion: 6\n' + BASE % 1 + line('  m_Name', title) + ('  m_ChildStates:\n' + kids if kids else '  m_ChildStates: []\n') + '  m_ChildStateMachines: []\n' +
-                       listing('m_AnyStateTransitions', any_ids) + '  m_EntryTransitions: []\n  m_StateMachineTransitions: {}\n  m_StateMachineBehaviours: []\n' +
-                       f"  m_AnyStatePosition: {pos % (0, -100)}\n  m_EntryPosition: {pos % (250, -100)}\n  m_ExitPosition: {pos % (500, -100)}\n  m_ParentStateMachinePosition: {pos % (0, -200)}\n  m_DefaultState: {start}\n"))
-    return out
+    def stop(why):
+        raise ValueError(why)
+    return controllers.docs(tree, guid, ref, names or PathNames(), warn or stop)

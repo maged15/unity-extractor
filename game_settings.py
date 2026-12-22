@@ -1,0 +1,186 @@
+"""Project settings, scene list, lighting data and loose files of a recovered project."""
+import json, re, shutil
+from pathlib import Path
+
+import UnityPy
+
+import project_files as pf
+import unity_text as ut
+
+FILES = {'PlayerSettings': 'ProjectSettings', 'PhysicsManager': 'DynamicsManager', 'NavMeshProjectSettings': 'NavMeshAreas'}
+PLAIN = {'InputManager', 'TagManager', 'AudioManager', 'GraphicsSettings', 'TimeManager', 'QualitySettings', 'Physics2DSettings', 'UnityConnectSettings', 'VFXManager', 'MemorySettings', 'ClusterInputManager'}
+NONE = {'m_FileID': 0, 'm_PathID': 0}
+ADDRESSABLES = '''using System.IO;
+using System.Linq;
+using UnityEditor;
+using UnityEditor.AddressableAssets;
+using UnityEditor.AddressableAssets.Settings;
+using UnityEditor.AddressableAssets.Settings.GroupSchemas;
+using UnityEngine;
+
+namespace UnityExtractor
+{
+    /// <summary>Sets up Addressables the way the shipped game had it: same groups, addresses, labels and GUIDs
+    /// (listed in AddressableAssets.tsv in the project folder). Run it once: Tools > Recovered project.</summary>
+    public static class AddressablesSetup
+    {
+        [MenuItem("Tools/Recovered project/Set up Addressables")]
+        public static void Run()
+        {
+            AddressableAssetSettings settings = AddressableAssetSettingsDefaultObject.GetSettings(true);
+            settings.BuildAddressablesWithPlayerBuild = AddressableAssetSettings.PlayerBuildOption.BuildWithPlayer;
+            int added = 0, missing = 0;
+            foreach (string[] c in File.ReadAllLines("AddressableAssets.tsv").Skip(1).Select(l => l.Split('\\t')).Where(c => c.Length >= 5))
+            {
+                string guid = AssetDatabase.AssetPathToGUID(c[0]);
+                if (string.IsNullOrEmpty(guid) || (c[4].Length > 0 && guid != c[4]))
+                {
+                    Debug.LogError($"[AddressablesSetup] {c[0]}: {(string.IsNullOrEmpty(guid) ? "not in the project" : "has another GUID than shipped")}");
+                    missing++;
+                    continue;
+                }
+                AddressableAssetGroup group = settings.FindGroup(c[2]) ?? settings.CreateGroup(c[2], false, false, false, null, typeof(BundledAssetGroupSchema), typeof(ContentUpdateGroupSchema));
+                var schema = group.GetSchema<BundledAssetGroupSchema>();
+                schema.BundleMode = BundledAssetGroupSchema.BundlePackingMode.PackTogether;
+                schema.BuildPath.SetVariableByName(settings, AddressableAssetSettings.kLocalBuildPath);
+                schema.LoadPath.SetVariableByName(settings, AddressableAssetSettings.kLocalLoadPath);
+                AddressableAssetEntry entry = settings.CreateOrMoveEntry(guid, group, false, false);
+                entry.SetAddress(c[1], false);
+                foreach (string label in c[3].Split('|').Where(s => s.Length > 0))
+                {
+                    settings.AddLabel(label, false);
+                    entry.SetLabel(label, true, false, false);
+                }
+                added++;
+            }
+            settings.SetDirty(AddressableAssetSettings.ModificationEvent.BatchModification, null, true, true);
+            AssetDatabase.SaveAssets();
+            Debug.Log($"[AddressablesSetup] {added} entries, {missing} missing");
+        }
+    }
+}
+'''
+
+
+def unity_version(data):
+    for name in ('globalgamemanagers', 'mainData', 'data.unity3d'):
+        if (data / name).exists():
+            env = UnityPy.load(str(data / name))
+            sf = next(iter(env.objects)).assets_file
+            if name == 'data.unity3d':
+                raise SystemExit('this game keeps its files in one data.unity3d archive: unpack it first (UnityPy can), then run again')
+            return sf.unity_version
+    raise SystemExit(f'no globalgamemanagers in {data}: not a Unity game folder?')
+
+
+def product(b):
+    p = next(o for o in b.side.file('globalgamemanagers').objects.values() if o.type.name == 'PlayerSettings').read_typetree()
+    return (p['productName'], p['companyName'], p['companyName'].split(' ')[0])
+
+
+def scene_guids(files):
+    """{scene path: GUID} when the game carries such a table (Eflatun.SceneReference keeps one)."""
+    out = {}
+    for sf in files:
+        for o in sf.objects.values():
+            if o.type.name == 'TextAsset' and 'SceneGuidToPathMap' in (o.peek_name() or ''):
+                try:
+                    out.update({v: k for k, v in json.loads(o.read_typetree()['m_Script']).items()})
+                except ValueError:
+                    pass
+    return out
+
+
+def lighting(b, sf, sky, settings, guid):
+    """LightingData fields of a scene, from what the shipped scene keeps of its bake."""
+    baked = {o.read_typetree()['m_GameObject']['m_PathID']: p for p, o in sf.objects.items() if o.type.name in ('MeshRenderer', 'Terrain')
+             and o.read_typetree().get('m_LightmapIndex', 65535) not in (65535, 65534)} if settings.get('m_Lightmaps') else {}
+    data, ids = [], []
+    for p in baked.values():
+        t = sf.objects[p].read_typetree()
+        data.append({'uvMesh': t.get('m_AdditionalVertexStreams', NONE), 'terrainDynamicUVST': dict.fromkeys('xyzw', 0.0), 'terrainChunkDynamicUVST': dict.fromkeys('xyzw', 0.0),
+                     'lightmapIndex': t['m_LightmapIndex'], 'lightmapIndexDynamic': t.get('m_LightmapIndexDynamic', 65535), 'lightmapST': t.get('m_LightmapTilingOffset', t.get('m_LightmapTilingOffset')),
+                     'lightmapSTDynamic': t.get('m_LightmapTilingOffsetDynamic'), 'explicitProbeSetHash': {f'bytes[{i}]': 0 for i in range(16)}})
+        ids.append({'targetObject': p, 'targetPrefab': 0})
+    cube = sky.get('m_GeneratedSkyboxReflection') or NONE
+    probes = [(p, o.read_typetree()) for p, o in sf.objects.items() if o.type.name == 'ReflectionProbe']
+    held = [(p, t['m_BakedTexture']) for p, t in probes if (t.get('m_BakedTexture') or NONE)['m_PathID']]
+    return {'m_ObjectHideFlags': 0, 'm_CorrespondingSourceObject': NONE, 'm_PrefabInstance': NONE, 'm_PrefabAsset': NONE, 'm_Name': 'LightingData',
+            'm_Scene': {'raw': '{fileID: 102900000, guid: %s, type: 3}' % guid}, 'm_Lightmaps': settings.get('m_Lightmaps', []), 'm_AOTextures': [], 'm_LightmapsCacheFiles': [], 'm_LightProbes': NONE,
+            'm_LightmapsMode': settings.get('m_LightmapsMode', 1), 'm_BakedAmbientProbeInLinear': sky['m_AmbientProbe'], 'm_LightmappedRendererData': data, 'm_LightmappedRendererDataIDs': ids,
+            'm_EnlightenSceneMapping': {'m_Renderers': [], 'm_Systems': [], 'm_Probesets': [], 'm_SystemAtlases': [], 'm_TerrainChunks': []}, 'm_EnlightenSceneMappingRendererIDs': [], 'm_Lights': [],
+            'm_LightBakingOutputs': [], 'm_BakedReflectionProbeCubemapCacheFiles': [], 'm_BakedReflectionProbeCubemaps': ([cube] if cube['m_PathID'] else []) + [t for _, t in held],
+            'm_BakedReflectionProbes': ([{'targetObject': 0, 'targetPrefab': 0}] if cube['m_PathID'] and held else []) + [{'targetObject': p, 'targetPrefab': 0} for p, _ in held],
+            'm_EnlightenData': [], 'm_EnlightenDataVersion': 112}
+
+
+def editor_form(t, tree):
+    """Fields the editor keeps in another shape than the player."""
+    if t == 'GraphicsSettings':
+        tiers = [{'m_BuildTarget': 1, 'm_Tier': i, 'm_Settings': {k: v for k, v in tree[f'm_TierSettings_Tier{i + 1}'].items()}, 'm_Automatic': False} for i in range(3) if f'm_TierSettings_Tier{i + 1}' in tree]
+        # variants a build strips by itself are only known to be unused if the editor sees every scene's need: keep them all
+        return {**tree, 'm_TierSettings': tiers, 'm_FogStripping': 1, 'm_FogKeepLinear': True, 'm_FogKeepExp': True, 'm_FogKeepExp2': True, 'm_InstancingStripping': 2, 'm_LightmapStripping': 0,
+                'm_LightmapKeepPlain': True, 'm_LightmapKeepDirCombined': True, 'm_LightmapKeepDynamicPlain': True, 'm_LightmapKeepDynamicDirCombined': True, 'm_LightmapKeepShadowMask': True, 'm_LightmapKeepSubtractive': True}
+    if t == 'QualitySettings':
+        return {**tree, 'm_PerPlatformDefaultQuality': [('Standalone', tree['m_CurrentQuality'])]}
+    return tree
+
+
+def write(r):
+    b, w, ggm = r.b, r.w, r.b.side.file('globalgamemanagers')
+    ref = r.refs(ggm, '')
+    more = {'PlayerSettings': {'cloudProjectId': '', 'projectName': '', 'organizationId': '', 'cloudEnabled': False}}        # the studio's own Unity services: a recovered project must not report to them
+    if r.code and r.code.defines:
+        more['PlayerSettings']['scriptingDefineSymbols'] = [('Standalone', ';'.join(sorted(r.code.defines)))]
+    level = 3 if r.code and r.code.framework() else 6        # .NET Framework or .NET Standard 2.1
+    tail = {'PlayerSettings': f'  apiCompatibilityLevelPerPlatform:\n    Standalone: {level}\n  apiCompatibilityLevel: {level}\n'}
+    for o in ggm.objects.values():
+        t = o.type.name
+        name = FILES.get(t) or (t if t in PLAIN else None)
+        if name:
+            try:
+                w.put(f'ProjectSettings/{name}.asset', ut.HEADER + ut.document(o.type.value, 1, ut.editor_layout(o.type.value), {**editor_form(t, o.read_typetree()), **more.get(t, {})}, ref) + tail.get(t, ''))
+                r.stats['project settings'] += 1
+            except Exception as e:  # noqa: BLE001
+                r.notes['project settings not written'].append(f'{t}: {type(e).__name__} {str(e)[:160]}')
+    rows = ''.join(f'  - enabled: 1\n    path: {ut.text(rel)}\n    guid: {g}\n' for rel, g in r.scene_files.values())
+    w.put('ProjectSettings/EditorBuildSettings.asset', f'{ut.HEADER}--- !u!1045 &1\nEditorBuildSettings:\n  m_ObjectHideFlags: 0\n  serializedVersion: 2\n  m_Scenes:\n{rows}  m_configObjects: {{}}\n')
+    w.put('ProjectSettings/EditorSettings.asset', f'{ut.HEADER}--- !u!159 &1\nEditorSettings:\n  m_ObjectHideFlags: 0\n  serializedVersion: 12\n  m_SerializationMode: 2\n  m_LineEndingsForNewScripts: 0\n  m_DefaultBehaviorMode: 0\n'
+          '  m_SpritePackerMode: 4\n  m_CacheServerMode: 0\n  m_EnableTextureStreamingInEditMode: 1\n  m_EnableTextureStreamingInPlayMode: 1\n')
+    w.put('ProjectSettings/VersionControlSettings.asset', f'{ut.HEADER}--- !u!890905787 &1\nVersionControlSettings:\n  m_ObjectHideFlags: 0\n  m_Mode: Visible Meta Files\n  m_CollabEditorSettings:\n    inProgressEnabled: 1\n')
+    w.put('ProjectSettings/ProjectVersion.txt', f'm_EditorVersion: {r.version}\n')
+    loose(r)
+
+
+def loose(r):
+    """Streaming files, native plugins and the Addressables table."""
+    data, w = r.data, r.w
+    streaming, own = data / 'StreamingAssets', bool(r.catalog)
+    for f in sorted(streaming.rglob('*')) if streaming.exists() else ():
+        rel = f.relative_to(streaming)
+        if f.is_file() and not (own and rel.parts[0] == 'aa'):
+            to = f'Assets/StreamingAssets/{rel}'
+            w.folder(Path(to).parent)
+            shutil.copyfile(f, w.root / to)
+            Path(f'{w.root / to}.meta').write_text(pf.default(pf.guid_for(to)), newline='\n')
+            r.stats['streaming files'] += 1
+    plugins = data / 'Plugins'
+    for f in sorted(plugins.rglob('*')) if plugins.exists() else ():
+        if not f.is_file() or f.name == 'lib_burst_generated.dll' or f.name.lower() in r.skip_plugins:
+            continue
+        rel = f.relative_to(plugins)
+        to = f'Assets/Plugins/{rel}'
+        w.folder(Path(to).parent)
+        shutil.copyfile(f, w.root / to)
+        g = pf.guid_for(to)
+        Path(f'{w.root / to}.meta').write_text(pf.native_library(g, 'x86' if rel.parts[0] == 'x86' else 'x86_64') if f.suffix == '.dll' else pf.default(g), newline='\n')
+        r.stats['native plugins'] += 1
+    if r.catalog:
+        rows = {(c.get('project'), c['address'], c['group'], '|'.join(c['labels']), c['guid']) for c in r.catalog if c.get('project')}
+        w.put('AddressableAssets.tsv', 'path\taddress\tgroup\tlabels\tguid\n' + ''.join('\t'.join(x) + '\n' for x in sorted(rows)))
+        rel = 'Assets/Editor/UnityExtractor/AddressablesSetup.cs'
+        w.put(rel, ADDRESSABLES, pf.script(pf.guid_for(rel)))
+        r.stats['addressable entries'] += len(rows)
+        lost = [c['internal'] for c in r.catalog if c['guid'] and not c.get('project')]
+        for x in lost:
+            r.notes['addressable without a file'].append(x)

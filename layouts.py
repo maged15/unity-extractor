@@ -61,21 +61,49 @@ def dump_reference_types(game_data, out):
     return len(types)
 
 
-def use_reference_types(path):
+def use_reference_types(path=None, generator=None, files=()):
+    """Layouts of [SerializeReference] classes: from a dumped table, the tables inside bundles, or the game's assemblies."""
     import json
+    import unity_text
     from UnityPy.helpers import TypeTreeHelper
-    with open(path) as fh:
-        table = {k: TypeTreeNode.from_list([TypeTreeNode(lv, t, n, size, ver, m_MetaFlag=flag)
-                                            for lv, t, n, size, ver, flag in v]) for k, v in json.load(fh).items()}
+    table, seen = {}, {}
+    if path:
+        with open(path) as fh:
+            table = {k: TypeTreeNode.from_list([TypeTreeNode(lv, t, n, size, ver, m_MetaFlag=flag)
+                                                for lv, t, n, size, ver, flag in v]) for k, v in json.load(fh).items()}
 
-    def ref_node(ref_object, assetfile):
-        typ = ref_object['type']
-        get = typ.get if isinstance(typ, dict) else lambda k: getattr(typ, k)
+    for sf in files:
+        for r in getattr(sf, 'ref_types', None) or []:
+            if r.m_ClassName and r.node is not None:
+                table.setdefault('|'.join((r.m_AssemblyName, r.m_NameSpace, r.m_ClassName)), r.node)
+
+    def lookup(get):
         if get('class') == '':
             return None
         key = '|'.join((get('asm'), get('ns'), get('class')))
         if key not in table:
-            raise ValueError(f'Referenced type not found: {key}')
+            node = None
+            if generator is not None:
+                try:
+                    node = generator.get_nodes_up(get('asm'), (get('ns') + '.' if get('ns') else '') + get('class'))
+                    kids = [k for k in node.m_Children if k.m_Name not in ('m_GameObject', 'm_Enabled', 'm_Script', 'm_Name')]
+                    node = TypeTreeNode(0, node.m_Type, 'Base', 0, 1, kids, m_MetaFlag=0)
+                except Exception:
+                    node = None
+            if node is None:
+                raise ValueError(f'Referenced type not found: {key}')
+            table[key] = node
         return table[key]
 
+    def ref_node(ref_object, assetfile):
+        typ = ref_object['type']
+        return lookup(typ.get if isinstance(typ, dict) else lambda k: getattr(typ, k))
+
+    def layout(typ):
+        key = tuple(typ[k] for k in ('asm', 'ns', 'class'))
+        if key not in seen:
+            seen[key] = unity_text.script_layout(lookup(typ.get))
+        return seen[key]
+
     TypeTreeHelper.get_ref_type_node = ref_node
+    unity_text.REFERENCE_NODE = layout
