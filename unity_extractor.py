@@ -10,13 +10,16 @@
   unity_extractor.py package <project> <out.unitypackage> <asset, folder or pattern>... [options]
       Part of a project, with everything it needs, as a Unity package.
 
+  unity_extractor.py
+      All of this in a window (app.py).
+
 Add --help to any of them for the options."""
 import runpy, sys
 from pathlib import Path
 
 if __name__ == '__main__':
-    mode = sys.argv[1] if len(sys.argv) > 1 else ''
-    if mode not in ('recover', 'update', 'package'):
+    mode = sys.argv[1] if len(sys.argv) > 1 else 'app'
+    if mode not in ('recover', 'update', 'package', 'app'):
         raise SystemExit(__doc__)
     here = Path(__file__).resolve().parent
     sys.path.insert(0, str(here))

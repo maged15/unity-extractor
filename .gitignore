@@ -1,6 +1,8 @@
-__pycache__/
-*.pyc
-*.pkl
-*.log
-staged/
 backup*/
+*.log
+*.pkl
+*.pyc
+__pycache__/
+shader_rebuild/d3dasm
+staged/
+.venv/

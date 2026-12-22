@@ -1,0 +1,1219 @@
+"""IL for lifted methods. Whatever cannot be expressed raises Unknown and the method says so instead of having a body."""
+import collections, struct
+
+import machine as mc
+from assembly import packed
+from machine import E, as_int, binary, compare, const, isc, negate, real, tr, zx
+from program import Type, prim
+from shapes import BYTES, SIGNED, Unknown
+
+RUNTIME = {'kfield', 'objklass', 'ancestor', 'klass', 'helper', 'helped', 'code', 'statics'}
+STATEMENTS = {'load', 'store', 'call', 'newobj', 'newarr', 'len', 'box', 'boxed', 'as', 'cast', 'throw', 'new', 'begin', 'helper', 'helped'}
+EFFECTS = STATEMENTS - {'load', 'len', 'helped', 'as'}
+BIN = {'add': 0x58, 'sub': 0x59, 'mul': 0x5a, 'sdiv': 0x5b, 'udiv': 0x5c, 'srem': 0x5d, 'urem': 0x5e, 'and': 0x5f, 'or': 0x60, 'xor': 0x61, 'shl': 0x62, 'sar': 0x63, 'shr': 0x64, 'fadd': 0x58, 'fsub': 0x59, 'fmul': 0x5a, 'fdiv': 0x5b}
+# comparison: (opcode after FE, negated)
+TEST = {'eq': (1, 0), 'ne': (1, 1), 'slt': (4, 0), 'sge': (4, 1), 'sgt': (2, 0), 'sle': (2, 1), 'ult': (5, 0), 'uge': (5, 1), 'ugt': (3, 0), 'ule': (3, 1),
+        'feq': (1, 0), 'fne': (1, 1), 'flt': (4, 0), 'fnlt': (4, 1), 'fgt': (2, 0), 'fngt': (2, 1), 'fge': (5, 1), 'fnge': (5, 0), 'fle': (3, 1), 'fnle': (3, 0)}
+JUMP = {'eq': 0x3b, 'sge': 0x3c, 'sgt': 0x3d, 'sle': 0x3e, 'slt': 0x3f, 'ne': 0x40, 'uge': 0x41, 'ugt': 0x42, 'ule': 0x43, 'ult': 0x44,
+        'feq': 0x3b, 'fge': 0x3c, 'fgt': 0x3d, 'fle': 0x3e, 'flt': 0x3f, 'fne': 0x40, 'fnlt': 0x41, 'fnle': 0x42, 'fngt': 0x43, 'fnge': 0x44}
+GETTERS = {'System.Collections.Generic.List`1': {'_size': 'get_Count'}, 'System.Collections.Generic.List`1/Enumerator': {'_current': 'get_Current', 'current': 'get_Current'}, 'System.Nullable`1': {'hasValue': 'get_HasValue', 'has_value': 'get_HasValue', 'value': 'GetValueOrDefault'},
+           'System.Collections.Generic.KeyValuePair`2': {'key': 'get_Key', 'value': 'get_Value'}}
+
+
+class Writer:
+    def __init__(self, asm, lifted, recovery):
+        self.asm, self.x, self.p, self.m, self.s, self.rec = asm, lifted, lifted.p, lifted.m, lifted.s, recovery
+        self.items, self.locals, self.home, self.labels = [], [], {}, 0
+        self.temps = {}
+
+    # ---- output --------------------------------------------------------------------------------
+    def op(self, code, operand=b''):
+        self.items.append(('op', bytes([code]) if code < 256 else struct.pack('>H', code), operand))
+
+    def token(self, code, ref):
+        self.op(code, struct.pack('<I', self.asm.number(ref)))
+
+    def jump(self, code, label):
+        self.items.append(('jump', bytes([code]), label))
+
+    def label(self):
+        self.labels += 1
+        return self.labels
+
+    def mark(self, n):
+        self.items.append(('mark', n))
+
+    def number(self, v):
+        if -1 <= v <= 8:
+            self.op(0x16 + v)
+        elif -128 <= v < 128:
+            self.op(0x1f, struct.pack('<b', v))
+        else:
+            self.op(0x20, struct.pack('<i', v))
+
+    def local(self, t):
+        self.locals.append(t)
+        return len(self.locals) - 1
+
+    def ldloc(self, n):
+        self.op(0x06 + n) if n < 4 else self.op(0x11, bytes([n])) if n < 256 else self.op(0xfe0c, struct.pack('<H', n))
+
+    def stloc(self, n):
+        self.op(0x0a + n) if n < 4 else self.op(0x13, bytes([n])) if n < 256 else self.op(0xfe0e, struct.pack('<H', n))
+
+    def ldloca(self, n):
+        self.op(0x12, bytes([n])) if n < 256 else self.op(0xfe0d, struct.pack('<H', n))
+
+    def ldarg(self, n):
+        self.op(0x02 + n) if n < 4 else self.op(0x0e, bytes([n])) if n < 256 else self.op(0xfe09, struct.pack('<H', n))
+
+    # ---- which values are needed ---------------------------------------------------------------
+    def plan(self):
+        x = self.x
+        self.blocks = [b for b in x.blocks if b.index in x.reached]
+        self.rewrite()
+        self.merge_tests()
+        self.collapse()
+        live, todo = {self.blocks[0].index}, [self.blocks[0]]
+        while todo:
+            for n in self.x.targets(todo.pop()):
+                if n.index not in live:
+                    live.add(n.index)
+                    todo.append(n)
+        self.blocks = [b for b in self.blocks if b.index in live]
+        self.live = live
+        self.uses, self.need, self.users = collections.Counter(), {}, {}
+        todo = []
+
+        def use(e, b):
+            if not isinstance(e, E):
+                return
+            e = real(e)
+            self.uses[id(e)] += 1
+            self.users.setdefault(id(e), set()).add(b.index)
+            if id(e) in self.need:
+                return
+            self.need[id(e)] = e
+            todo.append((e, b))
+        for b in self.blocks:
+            for q in b.stmts:
+                if q.op in EFFECTS:
+                    self.uses[id(q)] += 0
+                    if id(q) not in self.need:
+                        self.need[id(q)] = q
+                        todo.append((q, b))
+            t = b.term
+            for e in t[1:2]:
+                if t[0] in ('if', 'switch', 'return', 'throw') and isinstance(e, E):
+                    use(e, b)
+        self.phis = collections.defaultdict(list)
+        while todo:
+            e, b = todo.pop()
+            here = e.block if e.block is not None else b
+            if e.op == 'phi':
+                self.phis[e.block.index].append(e)
+                for q, v in e.a['args']:
+                    if q.index in live and e.block in self.x.targets(q):
+                        v = real(v)
+                        if v is not e and v.op != 'undef':
+                            use(v, q)
+                continue
+            for v in self.parts(e):
+                use(v, here)
+
+    def parts(self, e):
+        """The values a value is made of."""
+        if e.op in ('param', 'const', 'fconst', 'undef', 'klass', 'text', 'usage', 'local', 'statics', 'sp'):
+            return
+        a = e.a
+        if e.op == 'make':
+            yield from (v for _, v in a[1])
+        elif e.op == 'call':
+            yield from a[3]
+        elif e.op == 'newobj':
+            yield from a[2]
+        elif e.op in ('load', 'store', 'addr'):
+            kind, x, y, path = a[:4]
+            if kind in ('obj', 'elem', 'ref', 'unboxed'):
+                yield x
+            if kind == 'elem':
+                yield y
+            if e.op == 'store':
+                yield a[4]
+        elif isinstance(a, tuple):
+            for v in a:
+                if isinstance(v, E):
+                    yield v
+
+    def inside(self, e):
+        """Every value an expression consists of, down to statements and merges."""
+        seen, todo = set(), [real(e)]
+        while todo:
+            v = todo.pop()
+            if id(v) in seen:
+                continue
+            seen.add(id(v))
+            yield v
+            if v.op in STATEMENTS or v.op == 'phi':
+                continue
+            todo += [real(q) for q in self.parts(v)]
+
+    # ---- shapes the compiler made --------------------------------------------------------------
+    def rewrite(self):
+        """Library code that was folded into the method, as the calls it was."""
+        for b in self.blocks:
+            for q in list(b.stmts):
+                if q.op not in ('load', 'store') or q.a[0] != 'elem':
+                    continue
+                kind, x, i, path = q.a[:4]
+                x = real(x)
+                if x.op != 'load' or not x.a[3]:
+                    continue
+                f, owner = x.a[3][-1]
+                if owner.name != 'System.Collections.Generic.List`1' or self.reach(f) or len(x.a[3]) != 1:
+                    continue
+                name = 'get_Item' if q.op == 'load' else 'set_Item'
+                k = next(k for k in self.x.methods_of(owner) if self.m.string(self.m.methods[k].name) == name)
+                if q.op == 'store':
+                    if path:
+                        raise Unknown('a write into a list')
+                    q.op, q.a, q.w = 'call', (k, owner, (), (x.a[1], i, q.a[4]), False), 0
+                    self.forget(b, owner, x.a[1])
+                    continue
+                t = owner.args[0]
+                w, fl = (0, False) if self.s.struct(t) else self.x.natural(t)
+                c = E('call', (k, owner, (), (x.a[1], i), False), w, fl, t)
+                c.block, c.seq = b, q.seq
+                b.stmts[b.stmts.index(q)] = c
+                q.op, q.a = 'same', E('part', (c, path), q.w, q.f, q.t) if path else c
+        for b in self.blocks:                                             # List.Add: room left, or not
+            t = b.term
+            if t[0] != 'if':
+                continue
+            for n in t[2:4]:
+                c = next((q for q in n.stmts if q.op == 'call'), None)
+                if c is None or self.m.string(self.m.methods[c.a[0]].name) != 'AddWithResize':
+                    continue
+                k, owner, own, args, v = c.a
+                add = next(k for k in self.x.methods_of(owner) if self.m.string(self.m.methods[k].name) == 'Add')
+                c.a = (add, owner, own, args, v)
+                b.term = ('jump', n)
+                self.forget(b, owner, args[0])
+                break
+
+        for b in self.blocks:                                             # List.Clear
+            for q in list(b.stmts):
+                if q.op != 'store' or q.a[0] != 'obj' or len(q.a[3]) != 1 or q.a[3][0][1].name != 'System.Collections.Generic.List`1' or not isc(real(q.a[4]), 0) or self.m.string(self.m.fields[q.a[3][0][0]].name) != '_size' or self.reach(q.a[3][0][0]):
+                    continue
+                owner, obj = q.a[3][0][1], q.a[1]
+                named = lambda s, name: s.op in ('load', 'store') and s.a[0] == 'obj' and len(s.a[3]) == 1 and s.a[3][0][1] == owner and self.x.equal(s.a[1], obj) and self.m.string(self.m.fields[s.a[3][0][0]].name) == name
+                if not any(named(s, '_version') and s.op == 'store' for s in b.stmts):
+                    continue
+                if b.term[0] == 'if':
+                    for n, j in (b.term[2:4], b.term[:1:-1]):
+                        if n.term == ('jump', j) and [s.op for s in n.stmts if s.op != 'load'] == ['call']:
+                            c = next(s for s in n.stmts if s.op == 'call')
+                            if self.m.string(self.m.methods[c.a[0]].name) == 'Clear' and c.a[1].name == 'System.Array' and named(real(c.a[3][0]), '_items'):
+                                b.term = ('jump', j)
+                                for e in self.x.phis:
+                                    if e.op == 'phi' and e.block is j:
+                                        e.a['args'] = [(p, v) for p, v in e.a['args'] if p is not n]
+                                break
+                k = next(k for k in self.x.methods_of(owner) if self.m.string(self.m.methods[k].name) == 'Clear')
+                q.op, q.a, q.w = 'call', (k, owner, (), (obj,), False), 0
+                self.forget(b, owner, obj)
+
+    def forget(self, b, owner, obj):
+        """Drop the list's own bookkeeping, which the call does again."""
+        for q in list(b.stmts):
+            if q.op == 'store' and q.a[0] == 'obj' and q.a[3] and q.a[3][-1][1] == owner and self.m.string(self.m.fields[q.a[3][-1][0]].name) == '_version' and self.x.equal(q.a[1], obj):
+                b.stmts.remove(q)
+
+    def merge_tests(self):
+        """Two branches on one float comparison (it may be unordered) are one."""
+        count = collections.Counter(n.index for b in self.blocks for n in set(self.x.targets(b)))
+        for b in self.blocks:
+            again = True
+            while again and b.term[0] == 'if':
+                again = False
+                c, yes, no = b.term[1:]
+                for flip in (False, True):
+                    c1, out, on = (negate(c), no, yes) if flip else (c, yes, no)
+                    if on.term[0] != 'if' or count[on.index] != 1 or [q for q in on.stmts if q.op != 'load'] or on is b:
+                        continue
+                    d, y2, n2 = on.term[1:]
+                    for flip2 in (False, True):
+                        c2, o2, r2 = (negate(d), n2, y2) if flip2 else (d, y2, n2)
+                        if o2 is out:
+                            both = mc.both('or', real(c1), real(c2))
+                            if both.op == 'cmp':
+                                b.term = ('if', both, out, r2)
+                                for e in self.x.phis:
+                                    if e.op == 'phi' and e.block is r2:
+                                        e.a['args'] = [(b if q is on else q, v) for q, v in e.a['args']]
+                                again = True
+                                break
+                    if again:
+                        break
+
+    def collapse(self):
+        """Branches only the runtime takes notice of (looking up an interface's methods) lead to one place."""
+        def reached():
+            live, todo = set(), [self.blocks[0]]
+            while todo:
+                q = todo.pop()
+                if q not in live:
+                    live.add(q)
+                    todo += self.x.targets(q)
+            return live
+        live = reached()
+        for b in self.blocks:
+            t = b.term
+            if b not in live or t[0] != 'if' or not any(v.op in RUNTIME for v in self.inside(t[1])):
+                continue
+            ways = []
+            for n in t[2:4]:
+                seen, todo = [], [n]
+                while todo:
+                    q = todo.pop(0)
+                    if q not in seen:
+                        seen.append(q)
+                        todo += self.x.targets(q)
+                ways.append(seen)
+            meet = [q for q in ways[0] if q in ways[1]]
+            for j in meet:
+                region, todo, ok = set(), list(t[2:4]), True
+                while todo:
+                    q = todo.pop()
+                    if q is j or q in region:
+                        continue
+                    region.add(q)
+                    if q is b or q.term[0] in ('return', 'throw', 'stop') or any(s.op in EFFECTS for s in q.stmts):
+                        ok = False
+                        break
+                    todo += self.x.targets(q)
+                if ok:
+                    for e in self.x.phis:
+                        if e.op == 'phi' and e.block is j:
+                            vs = [real(v) for q, v in e.a['args'] if q in region or q is b]
+                            if vs and all(self.x.equal(v, vs[0]) for v in vs):
+                                e.a['args'] = [(q, v) for q, v in e.a['args'] if q not in region and q is not b] + [(b, vs[0])]
+                            else:
+                                e.a['args'] = [(q, v) for q, v in e.a['args'] if q not in region and q is not b] + [(b, E('klass', None))]
+                    b.term = ('jump', j)
+                    live = reached()
+                    break
+            else:
+                raise Unknown('a decision about the runtime\'s own data')
+
+    # ---- access --------------------------------------------------------------------------------
+    def nested_in(self, i):
+        me = self.x.d.declaring
+        while me is not None:
+            if me == i:
+                return True
+            me = self.p.outer.get(me)
+        return False
+
+    def reach(self, f):
+        """True when this method may use a field by name; the field is opened up when it belongs to the same assembly."""
+        i = self.p.field_owner(f)
+        flags = self.p.type(self.m.fields[f].type).attrs & 7
+        if flags == 6 or self.nested_in(i):
+            return True
+        same = self.m.image_of[i] is self.m.image_of[self.x.d.declaring]
+        if flags in (3, 5) and same:
+            return True
+        if flags in (4, 5) and self.descends(i) or flags in (3, 5) and self.friend(i):
+            return True
+        if same:
+            self.asm.opened.add(('Field', f))
+            return True
+        return False
+
+    def friend(self, i):
+        """True when the other assembly lets this one in."""
+        there = self.m.image_of[i]
+        if id(there) not in self.rec.friends:
+            rows = self.p.attributes(there).get(0x20000001, ())
+            self.rec.friends[id(there)] = {str(v[0]).split(',')[0].strip() for k, v, *_ in rows if v and self.p.full[self.m.methods[k].declaring].endswith('InternalsVisibleToAttribute')}
+        return self.m.string(self.m.image_of[self.x.d.declaring].name).removesuffix('.dll') in self.rec.friends[id(there)]
+
+    def descends(self, i):
+        t = self.x.me
+        while t is not None:
+            if t.index == i:
+                return True
+            t = self.s.parent(t)
+        return False
+
+    def callable(self, k):
+        d = self.m.methods[k]
+        i, flags = d.declaring, d.flags & 7
+        same = self.m.image_of[i] is self.m.image_of[self.x.d.declaring]
+        if flags == 6 or self.nested_in(i) or flags in (3, 5) and (same or self.friend(i)) or flags in (4, 5) and self.descends(i):
+            return
+        if same:
+            self.asm.opened.add(('MethodDef', k))
+            return
+        raise Unknown(f'a call to {self.p.full[i]}.{self.m.string(d.name)}, which is not public')
+
+    def getter(self, f, owner, static=False):
+        name = self.m.string(self.m.fields[f].name)
+        want = GETTERS.get(owner.name, {}).get(name)
+        for k in self.x.methods_of(owner):
+            d = self.m.methods[k]
+            if d.flags & 7 == 6 and not d.parameterCount and bool(d.flags & 0x10) == static and (self.m.string(d.name) == want or want is None and self.rec.returns_field(k, f)):
+                return k
+        raise Unknown(f'the hidden field {owner.name}.{name}')
+
+    def setter(self, f, owner):
+        """A public method that does nothing but set a field."""
+        for k in self.x.methods_of(owner):
+            d = self.m.methods[k]
+            if d.flags & 7 == 6 and d.parameterCount == 1 and not d.flags & 0x10 and self.rec.sets_field(k, f):
+                return k
+        return None
+
+    def cover(self, f, owner):
+        """[(field, first byte, bytes)] of accessible fields that lie exactly where a hidden one does."""
+        rows = [(o, g, self.s.measure(x)[0], x) for o, g, x in self.s.fields(owner)]
+        o, _, n, _ = next(r for r in rows if r[1] == f)
+        out, at = [], o
+        while at < o + n:
+            r = next((r for r in rows if r[0] == at and r[1] != f and at + r[2] <= o + n and self.s.simple(r[3]) and self.reach(r[1])), None)
+            if r is None:
+                return None
+            out.append((r[1], at - o, r[2]))
+            at += r[2]
+        return out if owner.value else None
+
+    # ---- places --------------------------------------------------------------------------------
+    def walk_to(self, kind, x, y, path):
+        """Push what a load or store starts from; returns the fields still to follow."""
+        if kind in ('obj', 'ref'):
+            self.push(x)
+            if kind == 'obj' and y is not None:
+                self.token(0x74, self.asm.token(y))
+        elif kind == 'unboxed':
+            self.push(x.a[0])
+            self.token(0x79, self.asm.token(y))
+        elif kind == 'elem':
+            self.push(x)
+            self.push(y)
+            if path:
+                self.token(0x8f, self.asm.token(real(x).t.of))
+        elif kind == 'local':
+            if path:
+                self.ldloca(y if isinstance(y, int) else x)
+        for f, owner in path[:-1]:
+            self.step_into(f, owner, True, kind == 'statics' and f == path[0][0])
+
+    def step_into(self, f, owner, address, static=False):
+        if not self.reach(f):
+            k = self.getter(f, owner, static)
+            self.token(0x28 if owner.value or static else 0x6f, self.asm.method_token(k, owner))
+            if address:
+                t = self.x.type_of_path(owner, ((f, owner),))
+                n = self.local(t)
+                self.stloc(n)
+                self.ldloca(n)
+            return
+        self.token((0x7f if address else 0x7e) if static else 0x7c if address else 0x7b, self.asm.field_token(f, owner))
+
+    def write_load(self, e):
+        kind, x, y, path = e.a
+        if path and kind != 'statics' and not self.reach(path[-1][0]):
+            rows = self.cover(*path[-1])
+            for i, (g, o, n) in enumerate(rows or ()):
+                self.write_load(E('load', (kind, x, y, (*path[:-1], (g, path[-1][1]))), 8 * n))
+                if o:
+                    self.number(8 * o)
+                    self.op(0x62)
+                if i:
+                    self.op(0x60)
+            if rows:
+                return
+        self.walk_to(kind, x, y, path)
+        if path:
+            f, owner = path[-1]
+            return self.step_into(f, owner, False, kind == 'statics' and len(path) == 1)
+        if kind == 'elem':
+            self.token(0xa3, self.asm.token(real(x).t.of))
+        elif kind == 'local':
+            self.ldloc(x)
+        else:
+            self.token(0x71, self.asm.token(y))
+
+    def write_store(self, e):
+        kind, x, y, path, v = e.a
+        hidden = path and not self.reach(path[-1][0])
+        rows = self.cover(*path[-1]) if hidden and kind != 'statics' else None
+        if rows:
+            for g, o, n in rows:
+                t = self.x.type_of_path(path[-1][1], ((g, path[-1][1]),))
+                self.write_store(E('store', (kind, x, y, (*path[:-1], (g, path[-1][1])), tr(binary('shr', as_int(v), const(8 * o, 8)), 8 * n)), 0, False, t))
+            return
+        self.walk_to(kind, x, y, path)
+        self.push_as(v, e.t)
+        if path:
+            f, owner = path[-1]
+            if hidden:
+                k = self.setter(f, owner) if kind != 'statics' else None
+                if k is not None:
+                    return self.token(0x28 if owner.value else 0x6f, self.asm.method_token(k, owner))
+                raise Unknown(f'a write to the hidden field {owner.name}.{self.m.string(self.m.fields[f].name)}')
+            self.token(0x80 if kind == 'statics' and len(path) == 1 else 0x7d, self.asm.field_token(f, owner))
+        elif kind == 'elem':
+            self.token(0xa4, self.asm.token(real(x).t.of))
+        elif kind == 'local':
+            self.stloc(x)
+        else:
+            self.token(0x81, self.asm.token(y))
+
+    # ---- values --------------------------------------------------------------------------------
+    def type_for(self, e):
+        """The type of a variable that keeps a value."""
+        t = e.t
+        if e.op == 'boxed' or e.op == 'box':
+            return prim('object')
+        if t is not None and (self.s.struct(t) or self.x.natural(t) == (e.w, e.f)):
+            return t
+        if e.f:
+            return prim('float' if e.w == 32 else 'double')
+        return prim({1: 'bool', 8: 'byte', 16: 'ushort', 32: 'int', 64: 'long'}[e.w])
+
+    def push_as(self, e, t):
+        e = real(e)
+        if e.op == 'undef':
+            raise Unknown('a value nobody set')
+        if self.s.struct(t):
+            if e.op == 'const':
+                raise Unknown('a number in place of a struct')
+            return self.push(e)
+        if self.s.reference(t):
+            return self.op(0x14) if isc(e, 0) else self.push(e)
+        if self.s.pointer(t):
+            if isc(e):
+                self.number(0) if not e.a else self.op(0x21, struct.pack('<Q', e.a))
+                return self.op(0xd3 if not t.byref else 0xe0)
+            if e.op == 'usage' and e.a[0] == 'method':
+                k, spec = e.a[1]
+                d, cls, own = self.p.spec(spec) if spec is not None else (k, (), ())
+                self.callable(k)
+                owner = Type('inst' if cls else 'def', self.p.full[self.m.methods[k].declaring], self.m.methods[k].declaring, tuple(cls))
+                return self.token(0xfe06, self.asm.method_token(k, owner, own))
+            return self.push(e)
+        w, f = self.x.natural(t)
+        s = self.s.simple(t)
+        if f:
+            e = mc.as_float(e)
+            if e.w != w:
+                raise Unknown('a number of another size')
+            return self.push(e)
+        e = as_int(e)
+        if e.w > w and not isc(e):
+            e = tr(e, w)
+        if isc(e):
+            v = mc.SIGN(tr(e, w).a, w) if s in SIGNED or w >= 32 else tr(e, w).a
+            return self.op(0x21, struct.pack('<q', mc.SIGN(v & mc.MASK[64], 64))) if w == 64 else self.number(v)
+        if e.w < w and w == 64:
+            raise Unknown('a number of another size')
+        self.whole(e, s in SIGNED)
+
+    def whole(self, e, signed):
+        """Push a small number so that all 32 bits count."""
+        e = real(e)
+        if e.w >= 32 or e.w == 1:
+            return self.push(e)
+        if isc(e):
+            return self.number(mc.SIGN(e.a, e.w) if signed else e.a)
+        self.push(e)
+        s = self.s.simple(e.t) if e.t is not None else None
+        if not signed and (e.op == 'and' and isc(real(e.a[1])) or e.op == 'zx'):
+            return
+        if e.op in ('load', 'param', 'call', 'phi') and s and BYTES[s] * 8 == e.w and (s in SIGNED) == signed:
+            return
+        self.op({(8, True): 0x67, (16, True): 0x68, (8, False): 0xd2, (16, False): 0xd1}[(e.w, signed)])
+
+    def push(self, e):
+        e = real(e)
+        n = self.home.get(id(e))
+        if n is not None:
+            return self.ldloc(n)
+        self.build(e)
+
+    def build(self, e):
+        op, a = e.op, e.a
+        if op == 'const':
+            self.op(0x21, struct.pack('<Q', a)) if e.w == 64 else self.number(mc.SIGN(a, 32) if e.w == 32 else a)
+        elif op == 'fconst':
+            self.op(0x22, struct.pack('<f', a)) if e.w == 32 else self.op(0x23, struct.pack('<d', a))
+        elif op == 'param':
+            self.ldarg(a)
+        elif op == 'text':
+            self.op(0x72, struct.pack('<I', self.asm.user(a)))
+        elif op == 'part':
+            self.push(a[0])
+            for f, owner in a[1]:
+                if self.reach(f):
+                    self.token(0x7b, self.asm.field_token(f, owner))
+                else:
+                    n = self.local(owner)
+                    self.stloc(n)
+                    self.ldloca(n)
+                    self.step_into(f, owner, False)
+        elif op == 'local':
+            self.ldloca(a[0])
+        elif op == 'addr':
+            kind, x, y, path = a
+            self.walk_to(kind, x, y, path or ((None, None),) if kind == 'elem' else path)            # an element's own address, too, is one ldelema
+            if path:
+                f, owner = path[-1]
+                if not self.reach(f):
+                    raise Unknown('the address of a hidden field')
+                self.token(0x7f if kind == 'statics' and len(path) == 1 else 0x7c, self.asm.field_token(f, owner))
+            elif kind == 'local':
+                self.ldloca(x)
+        elif op == 'unbox':
+            self.push(a[0])
+            self.token(0x79, self.asm.token(a[1]))
+        elif op == 'boxed':
+            self.push(a[0])
+        elif op == 'make':
+            self.make(e)
+        elif op == 'is':
+            self.push(a[0])
+            self.token(0x75, self.asm.token(e.t))
+            self.op(0x14)
+            self.op(0xfe03)
+        elif op in ('cmp', 'not') or e.w == 1 and op in ('and', 'or', 'xor'):
+            self.test(e)
+        elif op == 'select':
+            self.choice(e)
+        elif op == 'zx':
+            self.whole(a[0], False)
+            if e.w == 64:
+                self.op(0x6e)
+        elif op == 'sx':
+            x = real(a[0])
+            if x.w == 1:
+                self.push(x)
+                self.op(0x65)
+            else:
+                self.whole(x, True)
+            if e.w == 64:
+                self.op(0x6a)
+        elif op in ('tr', 'lo'):
+            x = as_int(a[0])
+            self.push(x)
+            if x.w == 64 and e.w <= 32:
+                self.op(0x69)
+        elif op == 'hi':
+            self.push(as_int(a[0]))
+            self.number(32)
+            self.op(0x64)
+            self.op(0x69)
+        elif op == 'ins':
+            self.push(binary('or', binary('and', a[0], const(~mc.MASK[a[1].w], e.w)), zx(a[1], e.w)))
+        elif op == 'cat':
+            self.push(binary('or', zx(as_int(a[0]), 64), binary('shl', zx(as_int(a[1]), 64), const(32, 8))))
+        elif op == 'neg':
+            self.push(a[0])
+            self.op(0x65)
+        elif op == 'fneg':
+            self.push(a[0])
+            self.op(0x65)
+        elif op in ('fabs', 'sqrt'):
+            x = real(a[0])
+            self.push(x)
+            single = e.w == 32
+            if op == 'sqrt' and single:
+                self.op(0x6c)
+            code = b'\x0c' if single and op == 'fabs' else b'\x0d'
+            self.token(0x28, self.asm.member(self.asm.named('System.Math'), 'Abs' if op == 'fabs' else 'Sqrt', b'\x00\x01' + code + code))
+            if op == 'sqrt' and single:
+                self.op(0x6b)
+        elif op == 'math':
+            for v in a[1:]:
+                self.push(v)
+                if e.w == 32 and a[0] != '%':
+                    self.op(0x6c)
+            if a[0] == '%':
+                return self.op(0x5d)
+            self.token(0x28, self.asm.member(self.asm.named('System.Math'), a[0], bytes([0, len(a) - 1, 0x0d]) + b'\x0d' * (len(a) - 1)))
+            if e.w == 32:
+                self.op(0x6b)
+        elif op == 'i2f':
+            self.whole(a[0], True)
+            self.op(0x6b if e.w == 32 else 0x6c)
+        elif op == 'f2i':
+            self.push(a[0])
+            self.op(0x69 if e.w == 32 else 0x6a)
+        elif op == 'f2f':
+            self.push(a[0])
+            self.op(0x6b if e.w == 32 else 0x6c)
+        elif op in ('bits', 'float'):
+            x = real(a[0])
+            n = self.local(prim({(32, True): 'float', (64, True): 'double', (32, False): 'int', (64, False): 'long'}[(x.w, x.f)]))
+            self.push(x)
+            self.stloc(n)
+            self.ldloca(n)
+            self.op({(32, True): 0x4e, (64, True): 0x4f, (32, False): 0x4a, (64, False): 0x4c}[(e.w, e.f)])
+        elif op in ('rol', 'ror'):
+            x, n = a
+            n = as_int(n)
+            back = const(e.w - n.a, 8) if isc(n) else E('neg', (n,), n.w)
+            self.push(E('or', (E('shl', (x, n), e.w), E('shr', (x, back), e.w)) if op == 'rol' else (E('shr', (x, n), e.w), E('shl', (x, back), e.w)), e.w))
+        elif op == 'long':
+            self.push(a[3])
+        elif op in BIN:
+            self.arithmetic(e)
+        elif op == 'usage':
+            raise Unknown(f'a {a[0]} of the runtime as a value')
+        elif op == 'undef':
+            raise Unknown('a value nobody set')
+        else:
+            raise Unknown(f'a value of the kind {op}')
+
+    def arithmetic(self, e):
+        op, (x, y) = e.op, e.a[:2]
+        x, y = real(x), real(y)
+        if op in ('shr', 'sar', 'shl'):
+            self.whole(x, op == 'sar') if op != 'shl' else self.push(x)
+            if isc(y):
+                self.number(y.a & (31 if e.w <= 32 else 63))
+            else:
+                self.push(y)
+                self.number(31 if e.w <= 32 else 63)
+                self.op(0x5f)
+        elif op == 'add' and isc(y) and mc.SIGN(y.a, y.w) < 0 and e.w in (32, 64):
+            self.push(x)
+            self.push(const(-y.a, y.w))
+            return self.op(0x59)
+        elif op in ('sdiv', 'srem', 'udiv', 'urem') and e.w < 32:
+            raise Unknown('a division of small numbers')
+        else:
+            if x.t is not None and x.w == 64 and not self.s.simple(x.t):
+                raise Unknown('arithmetic with an address')
+            self.push(x)
+            self.push(y)
+        self.op(BIN[op])
+
+    def sides(self, c):
+        """Push both sides of a comparison."""
+        op, x, y = c.a
+        x, y = real(x), real(y)
+        if any(v.op in RUNTIME for v in (x, y)):
+            raise Unknown('a decision about the runtime\'s own data')
+        if op[0] == 'f':
+            self.push(x)
+            return self.push(y)
+        for v, o in ((x, y), (y, x)):
+            if isc(v, 0) and o.t is not None and self.s.reference(o.t) and v.w == 64:
+                self.op(0x14)
+            elif isc(v, 0) and o.t is not None and self.s.pointer(o.t):
+                self.number(0)
+                self.op(0xd3)
+            elif v.w < 32:
+                self.whole(v, op[0] == 's')
+            else:
+                self.push(v)
+
+    def test(self, c):
+        """Push a condition as 0 or 1."""
+        c = real(c)
+        if id(c) in self.home:
+            return self.ldloc(self.home[id(c)])
+        if c.op == 'not':
+            self.test(c.a[0])
+            self.number(0)
+            return self.op(0xfe01)
+        if c.op in ('and', 'or', 'xor'):
+            self.test(c.a[0])
+            self.test(c.a[1])
+            return self.op(BIN[c.op])
+        if c.op != 'cmp':
+            return self.push(c)
+        op, x, y = c.a
+        if op in ('ford', 'funo'):
+            for v in (x, y):
+                self.push(v)
+                self.push(v)
+                self.op(0xfe01)
+            self.op(0x5f)
+        elif op in ('fone', 'fueq'):
+            self.push(x)
+            self.push(y)
+            self.op(0xfe04)
+            self.push(x)
+            self.push(y)
+            self.op(0xfe02)
+            self.op(0x60)
+        else:
+            self.sides(c)
+            code, flip = TEST[op]
+            self.op(0xfe00 | code)
+            if flip:
+                self.number(0)
+                self.op(0xfe01)
+            return
+        if op in ('funo', 'fueq'):
+            self.number(0)
+            self.op(0xfe01)
+
+    def branch(self, c, label):
+        """Jump when a condition holds."""
+        c = real(c)
+        if id(c) not in self.home:
+            if c.op == 'not':
+                self.test(c.a[0])
+                return self.jump(0x39, label)
+            if c.op == 'is':
+                self.push(c.a[0])
+                self.token(0x75, self.asm.token(c.t))
+                return self.jump(0x3a, label)
+            if c.op == 'cmp' and c.a[0] in ('eq', 'ne') and isc(real(c.a[2]), 0):
+                x = real(c.a[1])
+                if x.op in RUNTIME:
+                    raise Unknown('a decision about the runtime\'s own data')
+                self.whole(x, False) if x.w < 32 else self.push(x)
+                return self.jump(0x39 if c.a[0] == 'eq' else 0x3a, label)
+            if c.op == 'cmp' and c.a[0] in JUMP:
+                self.sides(c)
+                return self.jump(JUMP[c.a[0]], label)
+        self.test(c)
+        self.jump(0x3a, label)
+
+    def choice(self, e):
+        c, x, y = (real(v) for v in e.a)
+        if c.op == 'is' and isc(y, 0) and self.x.equal(x, c.a[0]) and not c.t.value:
+            self.push(x)
+            return self.token(0x75, self.asm.token(c.t))
+        yes, end = self.label(), self.label()
+        self.branch(c, yes)
+        t = self.type_for(e)
+        self.push_as(y, t)
+        self.jump(0x38, end)
+        self.mark(yes)
+        self.push_as(x, t)
+        self.mark(end)
+
+    def make(self, e):
+        t, rows = e.a
+        vals = [real(v) for _, v in rows]
+        if len(vals) == 1 and vals[0].op == 'usage' and t.name in ('System.RuntimeFieldHandle', 'System.RuntimeTypeHandle', 'System.RuntimeMethodHandle'):
+            kind, v = vals[0].a
+            if kind == 'field':
+                return self.token(0xd0, self.asm.field_token(v[1], v[0]) if isinstance(v, tuple) else self.asm.field_token(v))
+            if kind == 'type':
+                return self.token(0xd0, self.asm.token(v))
+            raise Unknown('a handle of the runtime')
+        more = []
+        for path, v in rows:                                            # fields that lie on top of each other: the accessible ones say it all
+            f, owner = path[-1]
+            parts = None if self.reach(f) else self.cover(f, owner)
+            if not parts:
+                more.append((path, v))
+            elif not all(any(p == (*path[:-1], (g, owner)) for p, _ in rows) for g, _, _ in parts):
+                more += [((*path[:-1], (g, owner)), tr(binary('shr', as_int(v), const(8 * o, 8)), 8 * n)) for g, o, n in parts]
+        rows = more
+        k, order = self.rec.maker(t, [p for p, _ in rows])
+        if k is not None:
+            by = dict(rows)
+            for path in order:
+                self.push_as(by[path], self.x.type_of_path(t, path))
+            return self.token(0x73, self.asm.method_token(k, t))
+        n = self.local(t)
+        self.ldloca(n)
+        self.token(0xfe15, self.asm.token(t))
+        for path, v in rows:
+            v = real(v)
+            if v.op == 'undef' or isc(mc.as_c(v), 0):
+                continue
+            self.ldloca(n)
+            for f, owner in path[:-1]:
+                self.step_into(f, owner, True)
+            f, owner = path[-1]
+            if not self.reach(f):
+                raise Unknown(f'a write to the hidden field {owner.name}.{self.m.string(self.m.fields[f].name)}')
+            self.push_as(v, self.x.type_of_path(t, path))
+            self.token(0x7d, self.asm.field_token(f, owner))
+        self.ldloc(n)
+
+    # ---- statements ----------------------------------------------------------------------------
+    def statement(self, e):
+        op, a = e.op, e.a
+        if op in ('helped', 'begin') or op == 'boxed':
+            return
+        if op == 'load':
+            self.write_load(e)
+        elif op == 'store':
+            return self.write_store(e)
+        elif op == 'call':
+            k, owner, own, args, virtual = a
+            self.callable(k)
+            d = self.m.methods[k]
+            _, ts, back = self.x.signature(k, owner.args, own)
+            for i, (v, t) in enumerate(zip(args, ts)):
+                if real(v).op == 'undef':                                   # the compiler saw that the method does not look at it
+                    self.unused(k, i, t, d)
+                else:
+                    self.push_as(v, t)
+            static, name = d.flags & 0x10, self.m.string(d.name)
+            me = real(args[0]) if args and not static else None
+            base = me is not None and me.op == 'param' and me.a == 0 and not self.x.static and d.flags & 0x40 and not virtual and owner.index != self.x.me.index
+            self.token(0x28 if static or owner.value or name == '.ctor' or base else 0x6f, self.asm.method_token(k, owner, own))
+            if e.w == 0 and not self.s.struct(back):
+                return
+        elif op == 'newobj':
+            k, owner, args = a
+            self.callable(k)
+            _, ts, _ = self.x.signature(k, owner.args)
+            for v, t in zip(args, ts[1:]):
+                self.push_as(v, t)
+            self.token(0x73, self.asm.method_token(k, owner))
+        elif op == 'newarr':
+            self.push(a[0])
+            self.token(0x8d, self.asm.token(e.t.of))
+        elif op == 'len':
+            self.push(a[0])
+            self.op(0x8e)
+            self.op(0x69)
+        elif op == 'box':
+            self.push_as(a[0], e.t)
+            self.token(0x8c, self.asm.token(e.t))
+        elif op == 'as':
+            self.push(a[0])
+            self.token(0x75, self.asm.token(a[1] if len(a) > 1 else e.t))
+        elif op == 'cast':
+            self.push(a[0])
+            self.token(0x74, self.asm.token(e.t))
+        elif op == 'throw':
+            self.push(a[0])
+            return self.op(0x7a)
+        else:
+            raise Unknown(f'a function of the runtime at {a[0]:#x}' if op == 'helper' else f'an unfinished {op}')
+        n = self.home.get(id(e))
+        self.stloc(n) if n is not None else self.op(0x26)
+
+    def unused(self, k, i, t, d):
+        if i == 0 and not d.flags & 0x10 and not self.x.static and self.descends(t.index):
+            return self.ldarg(0)
+        if self.s.struct(t) or t.byref or i == 0 and not d.flags & 0x10 or not self.rec.ignores(k, i):
+            raise Unknown('a value nobody set')
+        self.push_as(const(0, 64 if self.s.reference(t) else self.x.natural(t)[0]), t)
+
+    def table(self, e, n):
+        """A lookup in constant data, written out."""
+        index, start, scale = e.a
+        i = real(index)
+        i = real(i.a[0]) if i.op in ('zx', 'sx') and i.a[0].w == 32 else tr(i, 32)
+        size = self.length(e.block, i)
+        end, by = self.label(), {}
+        rows = []
+        for k in range(size):
+            v = int.from_bytes(self.p.l.bytes(start + k * scale, e.w // 8), 'little')
+            rows.append(by.setdefault(v, self.label()))
+        self.push(i)
+        self.items.append(('switch', b'\x45', rows))
+        done = list(by.items())
+        self.push(const(done[0][0], e.w))
+        self.stloc(n)
+        self.jump(0x38, end)
+        for v, l in done:
+            self.mark(l)
+            self.push(const(v, e.w))
+            self.stloc(n)
+            self.jump(0x38, end)
+        self.mark(end)
+
+    def length(self, b, i):
+        """How far an index can go, from the comparison that guards it."""
+        if i.op == 'and' and isc(real(i.a[1])) and real(i.a[1]).a < 1024:
+            return real(i.a[1]).a + 1
+        for _ in range(12):
+            preds = [q for q in b.preds if q.index in self.live and b in self.x.targets(q)]
+            if len(preds) != 1:
+                break
+            q = preds[0]
+            if q.term[0] == 'if' and q.term[2] is not q.term[3]:
+                c = real(q.term[1]) if q.term[2] is b else negate(q.term[1])
+                if c.op == 'cmp' and c.a[0] in ('ult', 'ule') and isc(real(c.a[2])) and (real(c.a[1]) is i or repr(real(c.a[1])) == repr(i)):
+                    n = real(c.a[2]).a + (c.a[0] == 'ule')
+                    if n <= 1024:
+                        return n
+            b = q
+        raise Unknown('a table of unknown length')
+
+    # ---- the method ----------------------------------------------------------------------------
+    def write(self):
+        self.plan()
+        x = self.x
+        for t in x.vars:
+            self.local(t)
+        keep = collections.defaultdict(list)
+        for e in self.need.values():
+            if e.op == 'phi':
+                if e.w == 0:
+                    raise Unknown('structs that merge')
+                self.home[id(e)] = self.local(self.type_for(e))
+            elif e.op in STATEMENTS:
+                if self.uses[id(e)] and e.op not in ('store', 'throw', 'begin', 'boxed', 'helped'):
+                    self.home[id(e)] = self.local(self.type_for(e))
+            elif e.block is not None and e.op not in RUNTIME and e.op not in ('local', 'sp', 'usage', 'text', 'unbox', 'addr', 'undef'):
+                if e.op == 'table' or self.uses[id(e)] > 1 and e.op not in ('part', 'zx', 'sx', 'tr', 'lo', 'hi') and not (e.op == 'select' and mc_mask(e)):
+                    keep[e.block.index].append(e)
+        order = {b.index: i for i, b in enumerate(self.blocks)}
+        marks = {b.index: self.label() for b in self.blocks}
+        if self.m.string(x.d.name) == '.ctor' and not x.me.value:
+            self.begin()
+        for i, b in enumerate(self.blocks):
+            self.mark(marks[b.index])
+            after = self.blocks[i + 1] if i + 1 < len(self.blocks) else None
+            rows = keep.get(b.index, [])
+            homes = {id(e): self.local(self.type_for(e)) for e in rows}
+            for e in rows:
+                self.home[id(e)] = homes[id(e)]
+            fresh = {id(e): e for e in rows}
+
+            def ready(e):
+                """Write shared values that e needs and that are not there yet."""
+                for v in self.inside(e):
+                    if id(v) in fresh and v is not e:
+                        settle(v)
+
+            def settle(e):
+                if fresh.pop(id(e), None) is None:
+                    return
+                ready(e)
+                n = self.home.pop(id(e))
+                self.table(e, n) if e.op == 'table' else (self.build(e), self.stloc(n))
+                self.home[id(e)] = n
+            for q in b.stmts:
+                if id(q) not in self.need:
+                    continue
+                for v in self.parts(q):
+                    for w in self.inside(v):
+                        if id(w) in fresh:
+                            settle(w)
+                self.statement(q)
+            for e in rows:
+                settle(e)
+            self.finish(b, after, marks)
+        return self.encode()
+
+    def begin(self):
+        """Constructors call the one of their base class first; an empty one leaves no trace in the machine code."""
+        for b in self.blocks:
+            for q in b.stmts:
+                if q.op == 'call' and self.m.string(self.m.methods[q.a[0]].name) == '.ctor' and real(q.a[3][0]).op == 'param' and real(q.a[3][0]).a == 0:
+                    return
+        up = self.s.parent(self.x.me)
+        if up is None:
+            return
+        i = up.index if up.index >= 0 else self.p.find['System.Object']
+        t = self.m.types[i]
+        k = next((k for k in range(t.methodStart, t.methodStart + t.methodCount) if self.m.string(self.m.methods[k].name) == '.ctor' and not self.m.methods[k].parameterCount), None)
+        if k is None or up.name not in ('object', 'System.Object', 'System.Attribute', 'System.ValueType'):
+            raise Unknown('a constructor without that of its base class')
+        self.ldarg(0)
+        self.token(0x28, self.asm.method_token(k))
+
+    def edge(self, b, n):
+        """Values that merge at n, coming from b."""
+        rows = []
+        for e in self.phis.get(n.index, ()):
+            v = next((v for q, v in e.a['args'] if q is b), None)
+            if v is None:
+                raise Unknown('a way the values do not cover')
+            v = real(v)
+            if v is e or v.op == 'undef':
+                continue
+            if v.op == 'klass' and v.a is None:
+                raise Unknown('a value from the runtime\'s own data')
+            rows.append((e, v))
+        for e, v in rows:
+            self.push_as(v, self.type_for(e))
+        for e, _ in rows[::-1]:
+            self.stloc(self.home[id(e)])
+        return bool(rows)
+
+    def moves(self, b, n):
+        return any(real(v) is not e and real(v).op != 'undef' for e in self.phis.get(n.index, ()) for q, v in e.a['args'] if q is b)
+
+    def finish(self, b, after, marks):
+        t = b.term
+        if t[0] == 'jump':
+            self.edge(b, t[1])
+            if t[1] is not after:
+                self.jump(0x38, marks[t[1].index])
+        elif t[0] == 'if':
+            c, yes, no = t[1:]
+            if yes is after and not self.moves(b, yes):
+                c, yes, no = negate(c), no, yes
+            if self.moves(b, yes):
+                way = self.label()
+                self.branch(c, way)
+                self.edge(b, no)
+                self.jump(0x38, marks[no.index])
+                self.mark(way)
+                self.edge(b, yes)
+                self.jump(0x38, marks[yes.index])
+            else:
+                self.branch(c, marks[yes.index])
+                self.edge(b, no)
+                if no is not after:
+                    self.jump(0x38, marks[no.index])
+        elif t[0] == 'switch':
+            i, rows, last = t[1:]
+            self.push(i)
+            ways = {n.index: self.label() if self.moves(b, n) else marks[n.index] for n in rows}
+            self.items.append(('switch', b'\x45', [ways[n.index] for n in rows]))
+            self.edge(b, rows[0])
+            self.jump(0x38, marks[rows[0].index])
+            for n in dict.fromkeys(rows):
+                if ways[n.index] != marks[n.index]:
+                    self.mark(ways[n.index])
+                    self.edge(b, n)
+                    self.jump(0x38, marks[n.index])
+        elif t[0] == 'return':
+            if t[1] is not None:
+                self.push_as(t[1], self.x.back)
+            self.op(0x2a)
+        elif t[0] == 'stop':
+            if not any(q.op == 'throw' for q in b.stmts):
+                self.op(0x14)
+                self.op(0x7a)
+        elif t[0] != 'throw':
+            raise Unknown('an end that is none')
+
+    def encode(self):
+        at, where = 0, {}
+        for it in self.items:
+            if it[0] == 'mark':
+                where[it[1]] = at
+            else:
+                at += len(it[1]) + (len(it[2]) if it[0] == 'op' else 4 if it[0] == 'jump' else 4 + 4 * len(it[2]))
+        out = bytearray()
+        for it in self.items:
+            if it[0] == 'op':
+                out += it[1] + it[2]
+            elif it[0] == 'jump':
+                out += it[1] + struct.pack('<i', where[it[2]] - len(out) - 5)
+            elif it[0] == 'switch':
+                end = len(out) + 5 + 4 * len(it[2])
+                out += it[1] + struct.pack('<I', len(it[2])) + b''.join(struct.pack('<i', where[l] - end) for l in it[2])
+        sig = b'\x07' + packed(len(self.locals)) + b''.join(self.asm.sig(t) for t in self.locals) if self.locals else b''
+        return bytes(out), 32, sig, ()
+
+
+def mc_mask(e):
+    return isc(real(e.a[1]), 0xffffffff) and isc(real(e.a[2]), 0)
+
+
+class Recovery:
+    """Bodies for the assemblies of one program."""
+    def __init__(self, program):
+        from lift import Runtime
+        from shapes import Shapes
+        self.p, self.m = program, program.m
+        self.s = Shapes(program)
+        self.r = Runtime(program, self.s)
+        if program.l.arch == 'x64':
+            from x64 import X64 as Machine
+        else:
+            raise Unknown(f'code for {program.l.arch} processors')
+        self.machine, self.lifted, self.makers, self.fields = Machine, {}, {}, {}
+        self.friends = {}
+        self.good, self.bad, self.reasons = 0, {}, collections.Counter()
+
+    def lift(self, k):
+        if k not in self.lifted:
+            try:
+                self.lifted[k] = self.machine(self.p, self.s, self.r).lift(k)
+            except Unknown as e:
+                self.lifted[k] = e
+        got = self.lifted[k]
+        if isinstance(got, Unknown):
+            raise got
+        return got
+
+    def __call__(self, asm, k):
+        if k not in self.p.code_of:
+            reason = 'the build has no code for it'
+        else:
+            try:
+                got = Writer(asm, self.machine(self.p, self.s, self.r).lift(k), self).write()
+                self.good += 1
+                return got
+            except Unknown as e:
+                reason = str(e)
+            except RecursionError:
+                reason = 'an expression of extraordinary size'
+        self.bad[k] = reason
+        self.reasons[reason] += 1
+        text = struct.pack('<I', asm.user('Not recovered from Il2Cpp: ' + reason))
+        ref = asm.member(asm.named('System.NotImplementedException'), '.ctor', b'\x20\x01\x01\x0e')
+        return b'\x72' + text + b'\x73' + struct.pack('<I', asm.number(ref)) + b'\x7a', 8, b'', ()
+
+    def returns_field(self, k, f):
+        """True when a method does nothing but return a field of its object."""
+        try:
+            x = self.lift(k)
+        except Unknown:
+            return False
+        e = real(x.blocks[0].term[1]) if len(x.reached) == 1 and x.blocks[0].term[0] == 'return' and x.blocks[0].term[1] is not None else None
+        while e is not None and e.op in ('zx', 'sx', 'tr'):
+            e = real(e.a[0])
+        return e is not None and e.op == 'load' and (e.a[0] in ('obj', 'ref') and real(e.a[1]).op == 'param' or e.a[0] == 'statics') and [p[0] for p in e.a[3]] == [f] and not any(q.op != 'load' for q in x.blocks[0].stmts)
+
+    def sets_field(self, k, f):
+        """True when a method does nothing but keep its argument in a field."""
+        try:
+            x = self.lift(k)
+        except Unknown:
+            return False
+        rows = [q for q in x.blocks[0].stmts if q.op != 'load'] if len(x.reached) == 1 else ()
+        return len(rows) == 1 and rows[0].op == 'store' and rows[0].a[0] in ('obj', 'ref') and real(rows[0].a[1]).op == 'param' and real(rows[0].a[1]).a == 0 and [p[0] for p in rows[0].a[3]] == [f] and real(rows[0].a[4]).op == 'param'
+
+    def ignores(self, k, i):
+        """True when a method does not look at one of its arguments."""
+        try:
+            x = self.lift(k)
+            w = Writer(None, x, self)
+            w.plan()
+        except Unknown:
+            return False
+        return not any(e.op == 'param' and e.a == i for e in w.need.values())
+
+    def maker(self, t, paths):
+        """(constructor, order of the parts) of a struct whose constructor only keeps its arguments."""
+        if t.kind != 'def':
+            return None, None
+        if t not in self.makers:
+            self.makers[t] = []
+            d = self.m.types[t.index]
+            for k in range(d.methodStart, d.methodStart + d.methodCount):
+                q = self.m.methods[k]
+                if self.m.string(q.name) != '.ctor' or not q.parameterCount or q.flags & 7 != 6:
+                    continue
+                try:
+                    x = self.lift(k)
+                except Unknown:
+                    continue
+                table = {}
+                for s in (s for b in x.blocks if b.index in x.reached for s in b.stmts if s.op != 'load'):
+                    v = real(s.a[4]) if s.op == 'store' else None
+                    if v is not None and isc(v, 0) and self.p.type(self.m.fields[s.a[3][-1][0]].type).attrs & 7 == 1:
+                        continue                                            # clears the place of the fields it sets next
+                    if v is None or s.a[0] != 'ref' or real(s.a[1]).op != 'param' or v.op != 'param' or v.a in table:
+                        break
+                    table[v.a] = s.a[3]
+                else:
+                    if len(table) == q.parameterCount and len(x.reached) == 1:
+                        self.makers[t].append((k, [table[i + 1] for i in range(len(table))]))
+        for k, order in self.makers[t]:
+            if set(order) == set(paths):
+                return k, order
+        return None, None

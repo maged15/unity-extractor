@@ -81,7 +81,20 @@ A shader that cannot be decompiled is written with its properties only, so mater
 
 ## Use
 
-    python unity_extractor.py recover --help
-    python unity_extractor.py update --help
+    python unity_extractor.py
+
+opens a window: choose the game's folder, choose an empty folder for the project, press Start. It says which Unity
+version the game was made with, checks which of the tools above are there (and can install the Python packages), shows
+how far the work is, and lists at the end what could not be recovered. Updating a project and exporting assets as a
+`.unitypackage` have their own pages. The window needs Python's `tkinter`; on Ubuntu and Debian that is the package
+`python3-tk`.
+
+The same from a command line, with a few more options:
+
+    python unity_extractor.py recover "<game folder>" "<new project folder>"
+    python unity_extractor.py update "<old game>" "<new game>" "<project>" "<work folder>"
+    python unity_extractor.py package "<project>" out.unitypackage "Assets/Prefab/Tank.prefab"
+
+Add `--help` to any of them for the options. On Windows files are written one at a time, which takes longer.
 
 Use this only on games you own, and don't share what you extract. No game files are included here.

@@ -9,7 +9,7 @@ existing project is needed. Engine data is written as shipped (textures and mesh
 numbers in the shortest form that reads back to the same bits), and whatever could not be recovered
 is listed in recovery-report.json instead of being guessed.
 """
-import argparse, collections, functools, gc, json, multiprocessing, os, re, sys, time, traceback, zlib
+import argparse, collections, contextlib, functools, gc, json, multiprocessing, os, re, sys, time, traceback, zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -77,6 +77,11 @@ class Recover:
     def log(self, text):
         print(f'[{time.time() - self.t0:6.0f}s] {text}', flush=True)
 
+    def step(self, share, text):
+        """How far the work is, for the window (app.py)."""
+        if os.environ.get('UNITY_EXTRACTOR_PROGRESS'):
+            print(f'@{share:.3f} {text}', flush=True)
+
     # ---- planning ------------------------------------------------------------------------------
     def plan(self):
         side, ggm = self.b.side, self.b.side.file('globalgamemanagers')
@@ -114,6 +119,7 @@ class Recover:
                             self.catalog_file.setdefault(k, r)
         self.shared = [side.file(p.name) for p in sorted(self.data.iterdir(), key=lambda p: (p.name != 'resources.assets', len(p.name), p.name)) if p.suffix == '.assets'] + list(side.bundle_files)
         self.log(f'{len(self.scenes)} scenes, {len(self.shared)} asset files, {len(self.given)} assets with a recorded path')
+        self.picked()                                  # a wrong scene number is said now, not after minutes
         for sf in self.shared:
             self.h[sf.name] = Hierarchy(self.b, sf)
             self.names.add(self.h[sf.name])
@@ -210,11 +216,16 @@ class Recover:
         global WORK
         WORK = self
         items = list(items)
+        if 'fork' not in multiprocessing.get_all_start_methods() or self.a.jobs < 2:
+            yield from map(functools.partial(func, self), items)
+            return
         with multiprocessing.get_context('fork').Pool(self.a.jobs, maxtasksperchild=20) as pool:
             yield from pool.imap(call, [(func, i) for i in items])
 
     def picked(self):
-        got = range(len(self.scenes)) if self.a.scenes is None else [int(x) for x in self.a.scenes.split(',') if x]
+        got = range(len(self.scenes)) if self.a.scenes is None else [int(x) for x in self.a.scenes.split(',') if x.strip()]
+        if any(not 0 <= i < len(self.scenes) for i in got):
+            raise SystemExit(f'this game has scenes 0 to {len(self.scenes) - 1}; --scenes asks for {self.a.scenes}')
         return sorted(got, key=lambda i: -(self.data / f'level{i}').stat().st_size)
 
     # ---- a file, GUID and file ID for every object ----------------------------------------------
@@ -275,8 +286,9 @@ class Recover:
                     top[r] = self.new_file(sf, r, 'prefab', '.prefab', r)
                 f = top[r]
                 for q in [g] + [c for c in h.go[g][1] if c in sf.objects]:
-                    self.at[(sf.name, q)] = (q, f.guid, 3)
-                    f.objects.append((sf.name, q, q))
+                    fid = q if not 0 < q < 4 else q + (1 << 40)                     # Unity keeps the first ids of a prefab for itself
+                    self.at[(sf.name, q)] = (fid, f.guid, 3)
+                    f.objects.append((sf.name, q, fid))
             owner = {}                                                        # behaviours of a state machine live in the controller's file
             for p in h.rest:
                 if sf.objects[p].type.name == 'AnimatorController':
@@ -593,6 +605,15 @@ class Recover:
         gc.collect()
         return item[0], item[1] if item[0] == 'scene' else len(item[1]), time.time() - t, self.missing - before[0], self.stats - before[1], dict(self.notes)
 
+    def apart(self, item):
+        """job() in this process, without its counts being taken twice."""
+        kept = self.missing, self.stats, self.notes
+        self.missing, self.stats = collections.Counter(), collections.Counter()
+        try:
+            return self.job(item)
+        finally:
+            self.missing, self.stats, self.notes = kept
+
     def write(self):
         todo = []
         todo += [('scene', i) for i in self.picked()]
@@ -605,9 +626,12 @@ class Recover:
                 todo += [('files', l[i:i + 150]) for i in range(0, len(l), 150)]
         global WORK
         WORK, done, last = self, 0, time.time()
-        with multiprocessing.get_context('fork').Pool(self.a.jobs, maxtasksperchild=40) as pool:
-            for kind, what, took, missing, stats, notes in pool.imap_unordered(work, todo):
+        self.step(0.4, f'Writing files, 0 of {len(todo)} parts')
+        fork = 'fork' in multiprocessing.get_all_start_methods() and self.a.jobs > 1
+        with multiprocessing.get_context('fork').Pool(self.a.jobs, maxtasksperchild=40) if fork else contextlib.nullcontext() as pool:        # Windows cannot share what is read already: one at a time there
+            for kind, what, took, missing, stats, notes in pool.imap_unordered(work, todo) if fork else map(self.apart, todo):
                 done += 1
+                self.step(0.4 + 0.57 * done / len(todo), f'Writing files, {done} of {len(todo)} parts')
                 self.missing.update(missing)
                 self.stats.update(stats)
                 for k, v in notes.items():
@@ -624,7 +648,9 @@ class Recover:
         import scripts
         if self.out.exists() and any(self.out.iterdir()):
             raise SystemExit(f'{self.out} is not empty')
+        self.step(0.01, 'Reading the game')
         self.plan()
+        self.step(0.12, 'Recovering code')
         monos, seen = [], set()
         for sf in self.shared + [self.b.side.file('globalgamemanagers.assets')]:
             for o in sf.objects.values():
@@ -643,6 +669,7 @@ class Recover:
                                         json.loads(Path(self.a.manifest).read_text())['dependencies'] if self.a.manifest else None, self.log)
             self.code.names = game_settings.product(self.b)
             self.code.run(self.version)
+        self.step(0.3, 'Finding prefabs and shaders')
         game_settings.write(self)
         self.lists_roots = tuple(int(x) for x in re.findall(r'\d+', self.version)[:2]) >= (2022, 2)
         self.prefabs = {} if self.a.no_outline else outline.sources(self)
@@ -652,8 +679,10 @@ class Recover:
         gc.collect()
         gc.freeze()
         self.write()
+        self.step(0.97, 'Finishing')
         raw_files.finish(self)
         self.report()
+        self.step(1, 'Done')
 
     def report(self):
         r = {'game': self.data.name[:-5], 'unity': self.version, 'seconds': round(time.time() - self.t0), 'written': dict(sorted(self.stats.items())),

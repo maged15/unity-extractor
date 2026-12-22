@@ -1,0 +1,1099 @@
+"""x86-64 instructions for the lifter."""
+import collections, re
+
+import machine as mc
+from machine import E, Block, as_float, as_int, binary, compare, const, fconst, high, insert, isc, join, low, negate, real, select, sx, tr, zx
+from lift import Lifter, same
+from program import prim
+from shapes import Unknown
+
+WHOLE, PART = {}, {}
+for n, (d, w, b) in {'rax': ('eax', 'ax', 'al'), 'rbx': ('ebx', 'bx', 'bl'), 'rcx': ('ecx', 'cx', 'cl'), 'rdx': ('edx', 'dx', 'dl'), 'rsi': ('esi', 'si', 'sil'), 'rdi': ('edi', 'di', 'dil'), 'rbp': ('ebp', 'bp', 'bpl'), 'rsp': ('esp', 'sp', 'spl'),
+                     **{f'r{i}': (f'r{i}d', f'r{i}w', f'r{i}b') for i in range(8, 16)}}.items():
+    for r, bits in ((n, 64), (d, 32), (w, 16), (b, 8)):
+        PART[r] = n, bits
+HIGH = {'ah': 'rax', 'bh': 'rbx', 'ch': 'rcx', 'dh': 'rdx'}
+SIZE = {'byte': 1, 'word': 2, 'dword': 4, 'qword': 8, 'xmmword': 16, 'ymmword': 32, 'tbyte': 10}
+JUMPS = {'je', 'jne', 'jl', 'jle', 'jg', 'jge', 'jb', 'jbe', 'ja', 'jae', 'js', 'jns', 'jp', 'jnp', 'jo', 'jno'}
+IDLE = {'nop', 'int3', 'endbr64', 'ud2', 'hlt', 'data16'}
+FLOAT = {'add': 'fadd', 'sub': 'fsub', 'mul': 'fmul', 'div': 'fdiv'}
+MEM = re.compile(r'(?:(\w+) ptr )?\[([^\]]+)\]')
+READS = {'cmp', 'test', 'ucomiss', 'ucomisd', 'comiss', 'comisd', 'push', 'bt', 'mul', 'div', 'idiv', 'call', 'jmp', 'nop'}
+
+
+def vector(text):
+    return text[:3] == 'xmm' and text[3:4].isdigit()
+
+
+def operands(text):
+    return text.split(', ') if text else []
+
+
+class X64(Lifter):
+    def __init__(self, *a):
+        super().__init__(*a)
+        windows = self.p.l.windows
+        self.volatile = ['rax', 'rcx', 'rdx', 'r8', 'r9', 'r10', 'r11', *([] if windows else ['rsi', 'rdi']), *(f'xmm{i}' for i in range(6 if windows else 16))]
+
+    # ---- control flow --------------------------------------------------------------------------
+    def graph(self):
+        a, end = self.start, self.p.end_of(self.start)
+        code = self.r.code(a)
+        at = {c[0]: i for i, c in enumerate(code)}
+        self.throws, self.slot_cache, self.quiet, self.tables = {}, {}, set(), {}
+        self.made = {}
+        if self.r.guarded(a):
+            raise Unknown('exception handlers')
+        heads, todo, reached = {a}, [a], set()
+        ends = {}
+        while todo:
+            i = at.get(todo.pop())
+            if i is None:
+                raise Unknown('a jump into the middle of an instruction')
+            while i < len(code) and code[i][0] not in reached:
+                pc, size, op, args = code[i]
+                reached.add(pc)
+                if op in JUMPS or op == 'jmp':
+                    to = int(args, 16) if args.startswith('0x') else None
+                    if op == 'jmp' and to is None:
+                        rows = self.jump_table(code, i)
+                        if rows is None:
+                            ends[pc] = ('tail', args)
+                        else:
+                            heads |= set(rows)
+                            todo += rows
+                            ends[pc] = ('table', rows)
+                    elif op == 'jmp' and to not in at:
+                        ends[pc] = ('tail', args)
+                    elif op == 'jmp':
+                        heads.add(to)
+                        todo.append(to)
+                        ends[pc] = ('jump', to)
+                    else:
+                        if to not in at:                                   # another method in place of the rest
+                            at[to] = len(code)
+                            code = [*code, (to, 0, 'jmp', args)]
+                            ends[to] = ('tail', args)
+                            reached.add(to)
+                        heads |= {to, pc + size}
+                        todo += [to, pc + size]
+                        ends[pc] = ('if', to, pc + size)
+                    break
+                if op == 'ret' or op in ('ud2', 'int3', 'hlt'):
+                    ends[pc] = ('ret',) if op == 'ret' else ('stop',)
+                    break
+                if op == 'call' and args.startswith('0x') and int(args, 16) in self.r.endings:
+                    ends[pc] = ('stop',)
+                    break
+                i += 1
+            else:
+                if i >= len(code):
+                    raise Unknown('code that runs past its end')
+        if any(c[0] not in reached and c[2] not in IDLE for c in code):
+            left = [c for c in code if c[0] not in reached and c[2] not in IDLE]
+            if not all(self.filler(c) for c in left):
+                self.unwinding(left)
+        blocks = {}
+        for h in heads:
+            b = blocks[h] = Block(h)
+            i = at[h]
+            while True:
+                b.code.append(code[i])
+                pc, size = code[i][:2]
+                if pc in ends:
+                    b.end = ends[pc]
+                    break
+                i += 1
+                if code[i][0] in heads:
+                    b.end = ('jump', code[i][0])
+                    break
+        for b in blocks.values():
+            e = b.end
+            b.next = [blocks[x] for x in {'jump': lambda: [e[1]], 'if': lambda: [e[1], e[2]], 'table': lambda: list(dict.fromkeys(e[1]))}.get(e[0], lambda: [])()]
+        self.arrange(blocks[a])
+
+    def unwinding(self, code):
+        """Code only exceptions reach can be left out when it does nothing and passes them on, as after most foreach loops."""
+        for _, _, op, args in code:
+            if op in ('call', 'jmp') and not args.startswith('0x'):
+                raise Unknown('a finally block')
+            if op == 'call':
+                to = int(args, 16)
+                if self.r.what(to) == 'assignable':
+                    raise Unknown('a catch block')
+                if self.candidates(to) and not self.r.empty(to) or self.r.what(to) in ('new', 'newarr', 'box', 'barrier', 'barrier3'):
+                    raise Unknown('a finally block')
+            elif op not in READS and op != 'lea' and '[' in operands(args + ', ')[0] and '[rsp' not in args and '[rbp' not in args and '[rip' not in args:
+                raise Unknown('a finally block')
+
+    @staticmethod
+    def filler(c):
+        return c[2] in ('nop', 'xchg', 'lea') or c[2] in ('mov',) and len(set(operands(c[3]))) == 1
+
+    def arrange(self, first):
+        """Blocks in an order where only loops lead back; loops and what they write."""
+        order, seen, stack = [], set(), [(first, iter(first.next))]
+        seen.add(first)
+        while stack:
+            b, it = stack[-1]
+            n = next(it, None)
+            if n is None:
+                order.append(b)
+                stack.pop()
+            elif n not in seen:
+                seen.add(n)
+                stack.append((n, iter(n.next)))
+        self.blocks = order[::-1]
+        for i, b in enumerate(self.blocks):
+            b.index, b.preds, b.loop, b.writes = i, [], None, self.written(b)
+        for b in self.blocks:
+            for n in dict.fromkeys(b.next):
+                n.preds.append(b)
+        for b in self.blocks:
+            for n in b.next:
+                if n.index <= b.index:                                    # a way back: everything that reaches it without passing n
+                    body, todo = {n}, [b]
+                    while todo:
+                        q = todo.pop()
+                        if q not in body:
+                            body.add(q)
+                            todo += q.preds
+                    n.loop = (n.loop or set()) | body
+        for b in self.blocks:
+            b.up = None
+        first.up = first
+        again = True
+        while again:                                                      # the last block every way to a block goes through
+            again = False
+            for b in self.blocks[1:]:
+                up = None
+                for q in b.preds:
+                    if q.up is not None:
+                        if up is None:
+                            up = q
+                        else:
+                            x = q
+                            while x is not up:
+                                while x.index > up.index:
+                                    x = x.up
+                                while up.index > x.index:
+                                    up = up.up
+                if up is not b.up:
+                    b.up, again = up, True
+        for b in self.blocks:
+            if b.loop is not None and not any(c[2] == 'call' or c[2] == 'lea' and '[rsp' in c[3] for q in b.loop for c in q.code):
+                self.quiet.add(b.index)
+        if len(self.blocks) > 1500:
+            raise Unknown('a method of extraordinary size')
+
+    def written(self, b):
+        out = set()
+        for _, _, op, args in b.code:
+            a = operands(args)
+            if op == 'call':
+                out |= set(self.volatile)
+            elif op in ('push', 'pop', 'leave', 'ret'):
+                out.add('rsp')
+                if op == 'pop':
+                    out.add(PART[a[0]][0])
+                if op == 'leave':
+                    out.add('rbp')
+            elif op in ('cdq', 'cqo'):
+                out.add('rdx')
+            elif op in ('cdqe', 'cwde'):
+                out.add('rax')
+            elif op in ('mul', 'div', 'idiv') or op == 'imul' and len(a) == 1:
+                out |= {'rax', 'rdx'}
+            elif op.startswith('rep'):
+                out |= {'rcx', 'rsi', 'rdi', 'rax'}
+            elif a and op not in READS and op not in JUMPS:
+                for r in a if op in ('xchg', 'xadd') else a[:1]:
+                    if r in PART:
+                        out.add(PART[r][0])
+                    elif r in HIGH:
+                        out.add(HIGH[r])
+                    elif vector(r):
+                        out.add(r)
+        return out
+
+    def stack_stores(self, b):
+        for _, _, op, args in b.code:
+            a = operands(args)
+            if a and '[' in a[0] and op not in READS and op != 'lea':
+                m = MEM.fullmatch(a[0])
+                parts = m[2].replace('- ', '-').replace('+ ', '').split(' ')
+                if parts[0] in PART and len(parts) <= 2 and (len(parts) == 1 or re.fullmatch(r'-?(0x)?[0-9a-f]+', parts[1])):
+                    yield PART[parts[0]][0], int(parts[1], 0) if len(parts) == 2 else 0, SIZE.get(m[1], 8)
+            elif op == 'push':
+                yield 'rsp', -8, 8
+
+    def jump_table(self, code, i):
+        """Targets of a computed jump, read from its table."""
+        r = code[i][3]
+        base = scale = None
+        limit = None
+        lo = max(i - 24, 0)
+        entry = None
+        for j in range(i - 1, lo - 1, -1):
+            _, _, op, args = code[j]
+            a = operands(args)
+            if entry is None and op in ('mov', 'movsxd') and len(a) == 2 and '*' in a[1] and '[' in a[1]:
+                m = re.search(r'\[(\w+) \+ (\w+)\*(4|8)(?: ([+-]) (0x[0-9a-f]+))?\]', a[1])
+                if m:
+                    entry = m[1], int(m[3]), int(m[5], 16) if m[5] else 0
+            elif entry and base is None and op == 'lea' and a[0] == entry[0] and '[rip' in a[1]:
+                m = re.search(r'\[rip ([+-]) (0x[0-9a-f]+)\]', a[1])
+                base = code[j][0] + code[j][1] + (1 if m[1] == '+' else -1) * int(m[2], 16)
+            elif limit is None and op in ('ja', 'jae') and j:
+                q = operands(code[j - 1][3])
+                if code[j - 1][2] == 'cmp' and re.fullmatch(r'(0x)?[0-9a-f]+', q[1]):
+                    limit = int(q[1], 0) + (op == 'ja')
+        if entry is None or base is None or limit is None or limit > 4096:
+            return None
+        start, rows = base + entry[2], []
+        for k in range(limit):
+            try:
+                v = int.from_bytes(self.p.l.bytes(start + k * entry[1], entry[1]), 'little')
+            except KeyError:
+                return None
+            if entry[1] == 4:
+                v = (base + mc.SIGN(v, 32)) & mc.MASK[64]
+            rows.append(v)
+        self.tables[start] = rows
+        return rows
+
+    def checks(self, b):
+        if b.end != ('stop',):
+            return False
+        made, last = False, next((c[0] for c in b.code[::-1] if c[2] not in IDLE), None)
+        for pc, size, op, args in b.code:
+            if op in IDLE:
+                continue
+            if op == 'call':
+                if not args.startswith('0x'):
+                    return False
+                to = int(args, 16)
+                role = self.r.what(to)
+                if self.candidates(to) or role in ('new', 'newarr', 'box', 'metadata') or role != 'raise' and not self.r.ends_here(to) and pc == last:
+                    return False
+                if role == 'raise' and not made:                       # an exception the runtime made itself is a check, too
+                    return False
+                made = True
+            elif op not in ('mov', 'lea', 'xor', 'push', 'pop', 'sub', 'add', 'movaps', 'movups') or op != 'lea' and '[' in operands(args)[0] and '[rsp' not in args:
+                return False
+        return True
+
+    # ---- operands ------------------------------------------------------------------------------
+    def address(self, text):
+        m = MEM.search(text)
+        out, pc, size = const(0), self.insn[0], self.insn[1]
+        sign = 1
+        for part in m[2].split(' '):
+            if part in '+-':
+                sign = 1 if part == '+' else -1
+                continue
+            if '*' in part:
+                r, k = part.split('*')
+                v = binary('mul', self.reg(r), const(int(k)))
+                v = binary('shl', self.reg(r), const({1: 0, 2: 1, 4: 2, 8: 3}[int(k)], 8))
+            elif part == 'rip':
+                v = const(pc + size)
+            elif part in PART:
+                v = self.reg(part)
+            elif re.fullmatch(r'(0x)?[0-9a-f]+', part):
+                v = const(sign * int(part, 0))
+            else:
+                raise Unknown(f'the address {text}')
+            out = binary('add', out, zx(v, 64) if v.w < 64 else v)
+            sign = 1
+        return out
+
+    def reg(self, r):
+        if r in PART:
+            n, bits = PART[r]
+            v = self.get(n)
+            return v if bits == 64 else tr(v, bits)
+        if r in HIGH:
+            return tr(binary('shr', self.get(HIGH[r]), const(8, 8)), 8)
+        raise Unknown(f'the register {r}')
+
+    def put(self, r, v):
+        v = real(v)
+        self.stamp(v)
+        d = self.b.defs
+        if r in HIGH:
+            raise Unknown('a write to the second byte of a register')
+        n, bits = PART[r]
+        if v.w == 1:
+            v = zx(v, 8 if bits == 8 else bits)
+        if bits == 64:
+            d[n] = v if v.w == 64 else zx(v, 64)
+        elif bits == 32:
+            d[n] = zx(tr(as_int(v), 32), 64)
+        else:
+            d[n] = insert(self.get(n), tr(as_int(v), bits))
+        self.stamp(d[n])
+
+    def stamp(self, v):
+        """Note where a value was made, so that it can be kept in a variable there."""
+        if v.block is None and v.op not in ('const', 'fconst', 'param', 'undef', 'sp', 'phi', 'same'):
+            v.block, v.seq = self.b, self.seq
+
+    def bytes_of(self, text):
+        if text in PART:
+            return PART[text][1] // 8
+        if text in HIGH:
+            return 1
+        if vector(text):
+            return 16
+        m = MEM.search(text)
+        return SIZE.get(m[1], 8) if m else None
+
+    def value(self, text, n=None):
+        """An integer operand of n bytes."""
+        if text in PART or text in HIGH:
+            return self.reg(text)
+        if '[' in text:
+            return self.fetch(self.address(text), n or self.bytes_of(text))
+        return const(int(text, 0), 8 * (n or 4))
+
+    def fetch(self, addr, n):
+        """Memory, or a table in the library's constant data."""
+        terms, off = self.split(addr) if addr.op not in ('sp',) else ([], 0)
+        off &= mc.MASK[64]
+        if len(terms) == 1 and terms[0][0].t is None and terms[0][0].op not in ('klass', 'statics', 'sp', 'usage', 'method', 'objklass', 'kfield', 'helper', 'local', 'unbox') and terms[0][1] in (1, 2, 4, 8) and off > 0xfff and self.p.l.inside(off) and not self.p.l.writable(off):
+            return E('table', (terms[0][0], off, terms[0][1]), 8 * n)
+        return self.load(addr, n)
+
+    def assign(self, text, v):
+        if '[' in text:
+            n = self.bytes_of(text)
+            v = real(v)
+            if v.w == 1:
+                v = zx(v, 8 * n)
+            self.store(self.address(text), v if v.w == 8 * n else tr(as_int(v), 8 * n), n)
+        else:
+            self.put(text, v)
+
+    def lanes(self, text, n=16):
+        """Four 32-bit parts of a vector operand."""
+        if vector(text):
+            return [self.get(f'{text}.{i}') for i in range(4)]
+        a = self.address(text)
+        zero = const(0, 32)
+        if n == 4:
+            return [self.fetch(a, 4), zero, zero, zero]
+        v = self.fetch(a, 8)
+        if n == 8:
+            return [low(v), high(v), zero, zero]
+        if addr_const(a) and not self.p.l.writable(a.a):
+            return [self.fetch(binary('add', a, const(4 * i)), 4) for i in range(4)]
+        w = self.fetch(binary('add', a, const(8)), 8)
+        return [low(v), high(v), low(w), high(w)]
+
+    def single(self, text):
+        return as_float(self.get(f'{text}.0') if vector(text) else self.fetch(self.address(text), 4))
+
+    def double(self, text):
+        if vector(text):
+            return as_float(join(self.get(f'{text}.0'), self.get(f'{text}.1')))
+        return as_float(self.fetch(self.address(text), 8))
+
+    def set_lanes(self, r, rows):
+        for i, v in enumerate(rows):
+            if v is not None:
+                v = real(v)
+                self.stamp(v)
+                self.b.defs[f'{r}.{i}'] = v
+
+    def set_single(self, r, v, clear=False):
+        z = const(0, 32) if clear else None
+        self.set_lanes(r, [v, z, z, z])
+
+    def set_double(self, r, v, clear=False):
+        self.stamp(real(v))
+        z = const(0, 32) if clear else None
+        self.set_lanes(r, [low(v), high(v), z, z])
+
+    # ---- flags ---------------------------------------------------------------------------------
+    def flag(self, kind, x, y=None):
+        self.b.defs['flags'] = E('flags', (kind, x, y))
+
+    def cond(self, cc):
+        return self.meaning(self.condition(cc))
+
+    def condition(self, cc):
+        f = self.get('flags')
+        if f.op != 'flags':
+            raise Unknown('flags from more than one place')
+        kind, x, y = f.a
+        cc = {'z': 'e', 'nz': 'ne', 'c': 'b', 'nc': 'ae', 'nae': 'b', 'nb': 'ae', 'na': 'be', 'nbe': 'a', 'nge': 'l', 'nl': 'ge', 'ng': 'le', 'nle': 'g', 'pe': 'p', 'po': 'np'}.get(cc, cc)
+        if kind == 'float':
+            op = {'a': 'fgt', 'ae': 'fge', 'b': 'fnge', 'be': 'fngt', 'e': 'fueq', 'ne': 'fone', 'p': 'funo', 'np': 'ford'}.get(cc)
+            if op is None:
+                raise Unknown('an unusual float comparison')
+            if op in ('fngt', 'fnge') or op in ('fgt', 'fge'):
+                return E('cmp', (op, x, y), 1)
+            return E('cmp', (op, x, y), 1)
+        if kind == 'bit':
+            c = compare('ne', binary('and', binary('shr', x, y), const(1, x.w)), const(0, x.w))
+            if cc in ('b', 'ae'):
+                return c if cc == 'b' else negate(c)
+            raise Unknown('flags of a bit test')
+        if kind == 'carry':
+            if cc in ('b', 'ae'):
+                return y if cc == 'b' else negate(y)
+            kind = 'result'
+        if kind == 'logic':
+            z = const(0, x.w)
+            op = {'e': 'eq', 'ne': 'ne', 's': 'slt', 'ns': 'sge', 'l': 'slt', 'ge': 'sge', 'le': 'sle', 'g': 'sgt', 'a': 'ne', 'be': 'eq'}.get(cc)
+            if cc in ('b', 'o'):
+                return const(0, 1)
+            if cc in ('ae', 'no'):
+                return const(1, 1)
+            if op is None:
+                raise Unknown('the parity of a number')
+            return compare(op, x, z)
+        if kind == 'result':
+            op = {'e': 'eq', 'ne': 'ne', 's': 'slt', 'ns': 'sge'}.get(cc)
+            if op is None:
+                raise Unknown('the overflow of a calculation')
+            return compare(op, x, const(0, x.w))
+        op = {'e': 'eq', 'ne': 'ne', 'l': 'slt', 'ge': 'sge', 'le': 'sle', 'g': 'sgt', 'b': 'ult', 'ae': 'uge', 'be': 'ule', 'a': 'ugt'}.get(cc)
+        if kind == 'step' and cc in ('b', 'ae', 'be', 'a'):
+            raise Unknown('a carry kept across a step')
+        if op is None:
+            if cc in ('s', 'ns'):
+                return compare('slt' if cc == 's' else 'sge', binary('sub', x, y), const(0, x.w))
+            raise Unknown('the overflow of a comparison')
+        if x.w == 64 and y.w == 64 and self.is_place(real(x)) and self.is_place(real(y)):      # two places in one array: compare how far they are in
+            (p, m), (q, n) = self.split(x), self.split(y)
+            both = [(a, i) for a, i in p if any(self.equal(a, c) and i == j for c, j in q)]
+            if any(a.t is not None and a.t.kind == 'array' for a, _ in both):
+                def rest(rows, k):
+                    e = const(k)
+                    for a, i in rows:
+                        if not any(self.equal(a, c) and i == j for c, j in both):
+                            e = binary('add', e, binary('mul', a, const(i)))
+                    return e
+                return compare(op.replace('u', 's', 1) if op[0] == 'u' else op, rest(p, m), rest(q, n))
+        return compare(op, x, y)
+
+    # ---- instructions --------------------------------------------------------------------------
+    def step(self, pc, size, op, args):
+        if op in IDLE and op != 'ud2':
+            return
+        a = operands(args)
+        op = op.removeprefix('lock ').removeprefix('notrack ').removeprefix('bnd ')
+        got = getattr(self, 'do_' + op.replace(' ', '_'), None)
+        if got:
+            return got(*a)
+        for start, f in (('cmov', self.conditional), ('set', self.setcc)):
+            if op.startswith(start):
+                return f(op[len(start):], *a)
+        if op in JUMPS:
+            e = self.b.end
+            self.b.term = ('if', self.cond(op[1:]), self.b.next[0], self.b.next[-1])
+            return
+        if op[-2:] in ('ss', 'sd', 'ps', 'pd') and len(op) >= 5:
+            got = getattr(self, 'float_' + op[:-2], None)
+            if op[:-2] in FLOAT:
+                return self.arithmetic(op[:-2], op[-2:], *a)
+            if op.startswith('cmp'):
+                return self.mask(op[3:-2], op[-2:], *a)
+            if got:
+                return got(op[-2:], *a)
+        raise Unknown(f'the instruction {op}')
+
+    def do_ud2(self):
+        self.b.term = ('stop',)
+
+    def do_mov(self, d, s):
+        self.assign(d, self.value(s, self.bytes_of(d)))
+
+    do_movabs = do_mov
+
+    def do_movzx(self, d, s):
+        self.put(d, zx(as_int(self.value(s)), PART[d][1]))
+
+    def do_movsx(self, d, s):
+        self.put(d, sx(self.value(s), PART[d][1]))
+
+    do_movsxd = do_movsx
+
+    def do_lea(self, d, s):
+        v = self.address(s)
+        self.put(d, v if PART[d][1] == 64 else tr(v, PART[d][1]))
+
+    def do_cdqe(self):
+        self.put('rax', sx(self.reg('eax'), 64))
+
+    def do_cwde(self):
+        self.put('eax', sx(self.reg('ax'), 32))
+
+    def do_cdq(self):
+        self.put('edx', binary('sar', self.reg('eax'), const(31, 8)))
+
+    def do_cqo(self):
+        self.put('rdx', binary('sar', self.reg('rax'), const(63, 8)))
+
+    def do_push(self, s):
+        v = self.value(s, 8)
+        if v.w < 64:
+            v = zx(v, 64)
+        sp = self.b.defs['rsp'] = binary('sub', self.get('rsp'), const(8))
+        self.stack_store(sp.a, v, 8)
+
+    def do_pop(self, d):
+        sp = self.get('rsp')
+        self.put(d, self.stack_load(sp.a, 8))
+        self.b.defs['rsp'] = binary('add', sp, const(8))
+
+    def do_leave(self):
+        self.b.defs['rsp'] = self.get('rbp')
+        self.do_pop('rbp')
+
+    def do_ret(self, *_):
+        self.pushed = 0
+        self.leave()
+
+    def do_call(self, s):
+        self.call(self.value(s, 8))
+        if self.b.term is None and self.b.end == ('stop',) and self.insn is self.b.code[-1]:
+            self.b.term = ('stop',)
+
+    def do_jmp(self, s):
+        kind = self.b.end[0]
+        if kind == 'jump':
+            self.b.term = ('jump', self.b.next[0])
+        elif kind == 'table':
+            v = self.reg(s) if s in PART else self.value(s, 8)
+            t = next((x for x in walk(v) if x.op == 'table'), None)
+            if t is None:
+                raise Unknown('a computed jump')
+            rows = self.tables[t.a[1]]
+            by = {b.at: b for b in self.b.next}
+            i = real(t.a[0])
+            i = real(i.a[0]) if i.op in ('zx', 'sx') and i.a[0].w == 32 else tr(i, 32)
+            self.b.term = ('switch', i, [by[r] for r in rows], by[rows[0]])
+        else:
+            e = self.call(self.value(s, 8), tail=True)
+            self.returned(e)
+
+    def two(self, d, s):
+        n = self.bytes_of(d)
+        x = self.value(d)
+        y = self.value(s, n)
+        return x, as_int(tr(y, x.w) if y.w > x.w else y)
+
+    def do_add(self, d, s):
+        x, y = self.two(d, s)
+        if real(x).op == 'table' and isc(y) or real(y).op == 'table' and isc(x):
+            r = E('add', (x, y), x.w)
+        else:
+            r = self.sum(x, y)
+        self.b.defs['flags'] = E('flags', ('carry', r, None))
+        if not isc(real(r)) and r.op != 'sp' and r.w <= 64 and not self.is_address(x):
+            self.b.defs['flags'] = E('flags', ('carry', r, compare('ult', r, x)))
+        self.assign(d, r)
+
+    def is_address(self, v):
+        v = real(v)
+        return v.t is not None and v.w == 64 and not self.s.simple(v.t) or v.op in ('klass', 'statics', 'local', 'sp', 'usage')
+
+    def sum(self, x, y):
+        return binary('add', x, y)
+
+    def do_sub(self, d, s):
+        x, y = self.two(d, s)
+        self.flag('cmp', x, y)
+        self.assign(d, binary('sub', x, y))
+
+    def do_cmp(self, d, s):
+        x, y = self.two(d, s)
+        self.flag('cmp', x, y)
+
+    def do_test(self, d, s):
+        x, y = self.two(d, s)
+        self.flag('logic', x if x is y or d == s else binary('and', x, y))
+
+    def logic(op):
+        def do(self, d, s):
+            if op == 'xor' and d == s:
+                r = const(0, self.bytes_of(d) * 8)
+            else:
+                r = binary(op, *self.two(d, s))
+            self.flag('logic', r)
+            self.assign(d, r)
+        return do
+
+    do_and, do_or, do_xor = logic('and'), logic('or'), logic('xor')
+
+    def do_not(self, d):
+        x = self.value(d)
+        self.assign(d, binary('xor', x, const(mc.MASK[x.w], x.w)))
+
+    def do_neg(self, d):
+        x = self.value(d)
+        self.flag('cmp', const(0, x.w), x)
+        self.assign(d, E('neg', (as_int(x),), x.w) if not isc(x) else const(-x.a, x.w))
+
+    def do_inc(self, d):
+        x = as_int(self.value(d))
+        self.flag('step', x, const(-1, x.w))
+        self.assign(d, binary('add', x, const(1, x.w)))
+
+    def do_dec(self, d):
+        x = as_int(self.value(d))
+        self.flag('step', x, const(1, x.w))
+        self.assign(d, binary('add', x, const(-1, x.w)))
+
+    def shift(op):
+        def do(self, d, s='1'):
+            x = as_int(self.value(d))
+            y = tr(self.value(s, 1), 8)
+            r = binary(op, x, const(y.a & (x.w - 1), 8) if isc(y) else y)
+            if op in ('shl', 'shr', 'sar') and isc(y):
+                self.flag('result', r)
+            else:
+                self.b.defs['flags'] = E('undef', 'flags')
+            self.assign(d, r)
+        return do
+
+    do_shl, do_shr, do_sar, do_rol, do_ror = shift('shl'), shift('shr'), shift('sar'), shift('rol'), shift('ror')
+    do_sal = do_shl
+
+    def do_bt(self, d, s):
+        x = as_int(self.value(d))
+        n = self.value(s, 1) if s not in PART else tr(self.reg(s), 8)
+        self.flag('bit', x, binary('and', n, const(x.w - 1, 8)))
+
+    def do_imul(self, d, s=None, n=None):
+        if s is None:
+            return self.wide('sx', d)
+        w = PART[d][1]
+        x = self.value(s, w // 8) if n is not None else self.reg(d)
+        y = const(int(n, 0), w) if n is not None else self.value(s, w // 8)
+        r = binary('mul', x, y)
+        self.b.defs['flags'] = E('undef', 'flags')
+        self.assign(d, r)
+
+    def wide(self, ext, s):
+        x = as_int(self.value(s))
+        y = as_int(self.reg({64: 'rax', 32: 'eax'}.get(x.w) or 'ah'))
+        if x.w == 32:
+            r = binary('mul', (sx if ext == 'sx' else zx)(y, 64), (sx if ext == 'sx' else zx)(x, 64))
+            self.put('eax', tr(r, 32))
+            self.put('edx', tr(binary('shr', r, const(32, 8)), 32))
+        else:
+            self.put('rax', binary('mul', y, x))
+            self.b.defs['rdx'] = E('smulh' if ext == 'sx' else 'umulh', (y, x), 64)
+        self.b.defs['flags'] = E('undef', 'flags')
+
+    def do_mul(self, s):
+        self.wide('zx', s)
+
+    def divide(kind):
+        def do(self, s):
+            y = as_int(self.value(s))
+            if y.w not in (32, 64):
+                raise Unknown('a division of small numbers')
+            lo, hi = ('eax', 'edx') if y.w == 32 else ('rax', 'rdx')
+            x, h = as_int(self.reg(lo)), as_int(self.reg(hi))
+            if kind == 'u' and not isc(h, 0) or kind == 's' and not (h.op == 'sar' and isc(h.a[1], y.w - 1) and same(h.a[0], x) or isc(h) and isc(x)):
+                raise Unknown('a division of a wider number')
+            self.put(lo, E(kind + 'div', (x, y), y.w))
+            self.put(hi, E(kind + 'rem', (x, y), y.w))
+            self.b.defs['flags'] = E('undef', 'flags')
+        return do
+
+    do_idiv, do_div = divide('s'), divide('u')
+
+    def do_sbb(self, d, s):
+        c = self.cond('b')
+        x = self.value(d)
+        if d == s:
+            r = select(c, const(-1, x.w), const(0, x.w))
+        else:
+            r = binary('sub', binary('sub', x, self.value(s, x.w // 8)), zx(c, x.w))
+        self.flag('logic' if d == s else 'result', r)
+        self.assign(d, r)
+
+    def do_adc(self, d, s):
+        c = self.cond('b')
+        x = self.value(d)
+        r = binary('add', binary('add', x, self.value(s, x.w // 8)), zx(c, x.w))
+        self.flag('result', r)
+        self.assign(d, r)
+
+    def do_xchg(self, d, s):
+        if '[' in d or '[' in s:
+            raise Unknown('an atomic exchange')
+        x, y = self.reg(d), self.reg(s)
+        self.put(d, y)
+        self.put(s, x)
+
+    def do_bswap(self, d):
+        x = self.reg(d)
+        r = const(0, x.w)
+        for i in range(0, x.w, 8):
+            part = binary('and', binary('shr', x, const(i, 8)), const(0xff, x.w))
+            r = binary('or', r, binary('shl', part, const(x.w - 8 - i, 8)))
+        self.put(d, r)
+
+    def conditional(self, cc, d, s):
+        w = PART[d][1]
+        x, y = self.value(s, w // 8), self.reg(d)
+        self.put(d, self.choose_value(self.cond(cc), x, y))
+
+    def choose_value(self, c, x, y):
+        x, y = real(x), real(y)
+        e = select(c, x, y)
+        if e.op == 'select' and e.t is None:
+            ts = [v.t for v in (x, y) if v.t is not None and not isc(v)]
+            if ts and e.w == 64 and all(self.s.reference(t) for t in ts):
+                e.t = c.t if real(c).op == 'is' and isc(y, 0) and self.equal(x, c.a[0]) and not c.t.value else ts[0] if len(ts) == 1 else self.s.common(*ts)
+        return e
+
+    def setcc(self, cc, d):
+        self.assign(d, zx(self.cond(cc), 8))
+
+    # ---- floats and vectors --------------------------------------------------------------------
+    def arithmetic(self, op, kind, d, s):
+        op = FLOAT[op]
+        if kind == 'ss':
+            self.set_single(d, E(op, (self.single(d), self.single(s)), 32, True))
+        elif kind == 'sd':
+            self.set_double(d, E(op, (self.double(d), self.double(s)), 64, True))
+        elif kind == 'ps':
+            x, y = self.lanes(d), self.lanes(s)
+            self.set_lanes(d, [E(op, (as_float(p), as_float(q)), 32, True) if p.op != 'undef' and q.op != 'undef' else E('undef', 'lane', 32) for p, q in zip(x, y)])
+        else:
+            x, y = self.lanes(d), self.lanes(s)
+            rows = []
+            for i in (0, 2):
+                v = E(op, (as_float(join(x[i], x[i + 1])), as_float(join(y[i], y[i + 1]))), 64, True)
+                self.stamp(v)
+                rows += [low(v), high(v)]
+            self.set_lanes(d, rows)
+
+    def do_movss(self, d, s):
+        if '[' in d:
+            self.store(self.address(d), self.get(f'{s}.0'), 4)
+        elif '[' in s:
+            self.set_lanes(d, self.lanes(s, 4))
+        else:
+            self.set_lanes(d, [self.get(f'{s}.0'), None, None, None])
+
+    def do_pextrw(self, d, s, i):
+        i = int(i, 0)
+        self.put(d if d in PART else 'eax', zx(tr(binary('shr', as_int(self.get(f'{s}.{i // 2}')), const(16 * (i % 2), 8)), 16), 32))
+
+    def do_movsd(self, d, s, *_):
+        if '[' in d and 'rdi' in d and 'rsi' in s:
+            raise Unknown('a block copy')
+        if '[' in d:
+            self.store(self.address(d), join(self.get(f'{s}.0'), self.get(f'{s}.1')), 8)
+        elif '[' in s:
+            self.set_lanes(d, self.lanes(s, 8))
+        else:
+            self.set_lanes(d, [self.get(f'{s}.0'), self.get(f'{s}.1'), None, None])
+
+    def do_movaps(self, d, s):
+        if '[' in d:
+            v = self.lanes(s)
+            a = self.address(d)
+            self.store(a, join(v[0], v[1]), 8)
+            self.store(binary('add', a, const(8)), join(v[2], v[3]), 8)
+        else:
+            self.set_lanes(d, self.lanes(s))
+
+    do_movups = do_movapd = do_movupd = do_movdqa = do_movdqu = do_lddqu = do_movaps
+
+    def do_movd(self, d, s):
+        if vector(d):
+            v = self.value(s, 4)
+            z = const(0, 32)
+            self.set_lanes(d, [v if v.w == 32 else tr(v, 32), z, z, z] if v.w == 32 else [low(v), high(v), z, z])
+        else:
+            self.assign(d, as_int(self.get(f'{s}.0')))
+
+    def do_movq(self, d, s):
+        v = join(self.get(f'{s}.0'), self.get(f'{s}.1')) if vector(s) else self.value(s, 8)
+        if vector(d):
+            self.set_double(d, v, True)
+        elif '[' in d:
+            self.store(self.address(d), v, 8)
+        else:
+            self.put(d, as_int(v))
+
+    def do_movlps(self, d, s):
+        if '[' in d:
+            self.store(self.address(d), join(self.get(f'{s}.0'), self.get(f'{s}.1')), 8)
+        else:
+            v = self.lanes(s, 8)
+            self.set_lanes(d, [v[0], v[1], None, None])
+
+    do_movlpd = do_movlps
+
+    def do_movhps(self, d, s):
+        if '[' in d:
+            self.store(self.address(d), join(self.get(f'{s}.2'), self.get(f'{s}.3')), 8)
+        else:
+            v = self.lanes(s, 8)
+            self.set_lanes(d, [None, None, v[0], v[1]])
+
+    do_movhpd = do_movhps
+
+    def do_movlhps(self, d, s):
+        v = self.lanes(s)
+        self.set_lanes(d, [None, None, v[0], v[1]])
+
+    def do_movhlps(self, d, s):
+        v = self.lanes(s)
+        self.set_lanes(d, [v[2], v[3], None, None])
+
+    def do_movshdup(self, d, s):
+        v = self.lanes(s)
+        self.set_lanes(d, [v[1], v[1], v[3], v[3]])
+
+    def do_movsldup(self, d, s):
+        v = self.lanes(s)
+        self.set_lanes(d, [v[0], v[0], v[2], v[2]])
+
+    def do_unpcklps(self, d, s):
+        x, y = self.lanes(d), self.lanes(s)
+        self.set_lanes(d, [x[0], y[0], x[1], y[1]])
+
+    do_punpckldq = do_unpcklps
+
+    def do_unpckhps(self, d, s):
+        x, y = self.lanes(d), self.lanes(s)
+        self.set_lanes(d, [x[2], y[2], x[3], y[3]])
+
+    do_punpckhdq = do_unpckhps
+
+    def do_unpcklpd(self, d, s):
+        x, y = self.lanes(d), self.lanes(s)
+        self.set_lanes(d, [x[0], x[1], y[0], y[1]])
+
+    do_punpcklqdq = do_unpcklpd
+
+    def do_unpckhpd(self, d, s):
+        x, y = self.lanes(d), self.lanes(s)
+        self.set_lanes(d, [x[2], x[3], y[2], y[3]])
+
+    do_punpckhqdq = do_unpckhpd
+
+    def do_shufps(self, d, s, n):
+        x, y, n = self.lanes(d), self.lanes(s), int(n, 0)
+        self.set_lanes(d, [x[n & 3], x[n >> 2 & 3], y[n >> 4 & 3], y[n >> 6 & 3]])
+
+    def do_shufpd(self, d, s, n):
+        x, y, n = self.lanes(d), self.lanes(s), int(n, 0)
+        i, j = 2 * (n & 1), 2 * (n >> 1 & 1)
+        self.set_lanes(d, [x[i], x[i + 1], y[j], y[j + 1]])
+
+    def do_pshufd(self, d, s, n):
+        x, n = self.lanes(s), int(n, 0)
+        self.set_lanes(d, [x[n >> 2 * i & 3] for i in range(4)])
+
+    def do_insertps(self, d, s, n):
+        n = int(n, 0)
+        x = self.lanes(d)
+        y = self.lanes(s) if vector(s) else self.lanes(s, 4)
+        x[n >> 4 & 3] = y[n >> 6 & 3] if vector(s) else y[0]
+        self.set_lanes(d, [const(0, 32) if n >> i & 1 else v for i, v in enumerate(x)])
+
+    def do_blendps(self, d, s, n):
+        x, y, n = self.lanes(d), self.lanes(s), int(n, 0)
+        self.set_lanes(d, [y[i] if n >> i & 1 else x[i] for i in range(4)])
+
+    def do_ucomiss(self, d, s):
+        self.flag('float', self.single(d), self.single(s))
+
+    def do_ucomisd(self, d, s):
+        self.flag('float', self.double(d), self.double(s))
+
+    do_comiss, do_comisd = do_ucomiss, do_ucomisd
+
+    def do_cvtsi2ss(self, d, s):
+        self.set_single(d, E('i2f', (as_int(self.value(s)),), 32, True))
+
+    def do_cvtsi2sd(self, d, s):
+        self.set_double(d, E('i2f', (as_int(self.value(s)),), 64, True))
+
+    def do_cvttss2si(self, d, s):
+        self.put(d, E('f2i', (self.single(s),), PART[d][1]))
+
+    def do_cvttsd2si(self, d, s):
+        self.put(d, E('f2i', (self.double(s),), PART[d][1]))
+
+    def do_cvtss2sd(self, d, s):
+        self.set_double(d, E('f2f', (self.single(s),), 64, True))
+
+    def do_cvtsd2ss(self, d, s):
+        self.set_single(d, E('f2f', (self.double(s),), 32, True))
+
+    def do_cvtdq2ps(self, d, s):
+        self.set_lanes(d, [E('i2f', (as_int(v),), 32, True) for v in self.lanes(s)])
+
+    def do_cvttps2dq(self, d, s):
+        self.set_lanes(d, [E('f2i', (as_float(v),), 32) for v in self.lanes(s)])
+
+    def do_cvtdq2pd(self, d, s):
+        v = self.lanes(s, 8)
+        rows = []
+        for i in range(2):
+            e = E('i2f', (as_int(v[i]),), 64, True)
+            rows += [low(e), high(e)]
+        self.set_lanes(d, rows)
+
+    def do_cvtps2pd(self, d, s):
+        v = self.lanes(s, 8)
+        rows = []
+        for i in range(2):
+            e = E('f2f', (as_float(v[i]),), 64, True)
+            rows += [low(e), high(e)]
+        self.set_lanes(d, rows)
+
+    def do_cvtpd2ps(self, d, s):
+        v = self.lanes(s)
+        self.set_lanes(d, [*(E('f2f', (as_float(join(v[2 * i], v[2 * i + 1])),), 32, True) for i in range(2)), const(0, 32), const(0, 32)])
+
+    def float_sqrt(self, kind, d, s):
+        if kind == 'ss':
+            self.set_single(d, E('sqrt', (self.single(s),), 32, True))
+        elif kind == 'sd':
+            self.set_double(d, E('sqrt', (self.double(s),), 64, True))
+        else:
+            raise Unknown('several roots at once')
+
+    def extreme(self, op, kind, d, s):
+        if kind in ('ss', 'sd'):
+            get, put, w = (self.single, self.set_single, 32) if kind == 'ss' else (self.double, self.set_double, 64)
+            x, y = get(d), get(s)
+            put(d, E('select', (E('cmp', (op, x, y), 1), x, y), w, True))
+        elif kind == 'ps':
+            self.set_lanes(d, [E('select', (E('cmp', (op, as_float(x), as_float(y)), 1), as_float(x), as_float(y)), 32, True) for x, y in zip(self.lanes(d), self.lanes(s))])
+        else:
+            raise Unknown('several comparisons at once')
+
+    def float_max(self, kind, d, s):
+        self.extreme('fgt', kind, d, s)
+
+    def float_min(self, kind, d, s):
+        self.extreme('flt', kind, d, s)
+
+    def mask(self, op, kind, d, s, *n):
+        if not op:
+            op, = (['eq', 'lt', 'le', 'unord', 'neq', 'nlt', 'nle', 'ord'][int(n[0], 0)],)
+        op = {'eq': 'feq', 'lt': 'flt', 'le': 'fle', 'unord': 'funo', 'neq': 'fne', 'nlt': 'fnlt', 'nle': 'fnle', 'ord': 'ford'}.get(op)
+        if op is None:
+            raise Unknown('an unusual float comparison')
+        one = lambda x, y, w: E('select', (E('cmp', (op, x, y), 1), const(-1, w), const(0, w)), w)
+        if kind == 'ss':
+            self.set_single(d, one(self.single(d), self.single(s), 32))
+        elif kind == 'sd':
+            m = E('cmp', (op, self.double(d), self.double(s)), 1)
+            self.set_lanes(d, [E('select', (m, const(-1, 32), const(0, 32)), 32)] * 2 + [None, None])
+        elif kind == 'ps':
+            self.set_lanes(d, [one(as_float(x), as_float(y), 32) for x, y in zip(self.lanes(d), self.lanes(s))])
+        else:
+            raise Unknown('several comparisons at once')
+
+    def bitwise(op):
+        def do(self, d, s):
+            if op == 'xor' and d == s:
+                return self.set_lanes(d, [const(0, 32)] * 4)
+            x, y = self.lanes(d), self.lanes(s)
+            out = [None] * 4
+            for i in (0, 2):
+                pair = self.sign(op, join(x[i], x[i + 1]) if whole(x[i], x[i + 1]) else None, y[i], y[i + 1])
+                if pair is None and op != 'andn':
+                    pair = self.sign(op, join(y[i], y[i + 1]) if whole(y[i], y[i + 1]) else None, x[i], x[i + 1])
+                if pair is not None:
+                    self.stamp(pair)
+                    out[i], out[i + 1] = low(pair), high(pair)
+                else:
+                    for j in (i, i + 1):
+                        out[j] = self.lane(op, x[j], y[j])
+            self.set_lanes(d, out)
+        return do
+
+    @staticmethod
+    def sign(op, v, lo, hi):
+        """Changing the sign of a double: a constant that touches only its top bit."""
+        if v is None or not v.f:
+            return None
+        lo, hi = mc.as_c(real(lo)), mc.as_c(real(hi))
+        if op == 'xor' and isc(lo, 0) and isc(hi, 1 << 31):
+            return E('fneg', (v,), 64, True)
+        if op == 'and' and isc(lo, 0xffffffff) and isc(hi, 0x7fffffff):
+            return E('fabs', (v,), 64, True)
+        return None
+
+    def lane(self, op, x, y):
+        x, y = real(x), real(y)
+        if op == 'andn':
+            if is_mask(x):
+                c = x.a[0]
+                return select(c, const(0, 32), y)
+            return self.lane('and', binary('xor', as_int(x), const(-1, 32)), y)
+        for p, q in ((x, y), (y, x)):
+            c = mc.as_c(q)
+            if isc(c) and p.f:
+                if op == 'xor' and c.a == 1 << 31:
+                    return E('fneg', (p,), 32, True)
+                if op == 'and' and c.a == 0x7fffffff:
+                    return E('fabs', (p,), 32, True)
+            if op == 'and' and is_mask(p):
+                return select(p.a[0], q, const(0, 32))
+            if isc(c, 0):
+                return const(0, 32) if op == 'and' else p
+        if op == 'or' and x.op == y.op == 'select' and same(x.a[0], y.a[0]):
+            if isc(mc.as_c(real(x.a[2])), 0) and isc(mc.as_c(real(y.a[1])), 0):
+                return select(x.a[0], x.a[1], y.a[2])
+            if isc(mc.as_c(real(x.a[1])), 0) and isc(mc.as_c(real(y.a[2])), 0):
+                return select(x.a[0], y.a[1], x.a[2])
+        if x.op == 'undef' or y.op == 'undef':
+            return E('undef', 'lane', 32)
+        return binary(op, as_int(x), as_int(y))
+
+    do_andps, do_orps, do_xorps, do_andnps = bitwise('and'), bitwise('or'), bitwise('xor'), bitwise('andn')
+    do_andpd, do_orpd, do_xorpd, do_andnpd = do_andps, do_orps, do_xorps, do_andnps
+    do_pand, do_por, do_pxor, do_pandn = do_andps, do_orps, do_xorps, do_andnps
+
+    def lanewise(op):
+        def do(self, d, s):
+            self.set_lanes(d, [E('undef', 'lane', 32) if 'undef' in (x.op, y.op) else binary(op, as_int(x), as_int(y)) for x, y in zip(self.lanes(d), self.lanes(s))])
+        return do
+
+    do_paddd, do_psubd = lanewise('add'), lanewise('sub')
+
+
+def walk(e, seen=None):
+    seen = set() if seen is None else seen
+    e = real(e)
+    if id(e) in seen:
+        return
+    seen.add(id(e))
+    yield e
+    if e.op != 'phi' and isinstance(e.a, tuple):
+        for x in e.a:
+            if isinstance(x, E):
+                yield from walk(x, seen)
+
+
+def addr_const(a):
+    return a.op == 'const'
+
+
+def whole(lo, hi):
+    """Two parts that are one value."""
+    lo, hi = real(lo), real(hi)
+    return hi.op == 'hi' and lo.op in ('lo', 'tr') and same(lo.a[0], hi.a[0])
+
+
+def is_mask(e):
+    return e.op == 'select' and isc(real(e.a[1]), 0xffffffff) and isc(real(e.a[2]), 0)
