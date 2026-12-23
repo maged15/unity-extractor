@@ -156,6 +156,19 @@ class Variants(unittest.TestCase):
         for (name, p), v in g.at.items():
             self.assertEqual(v, g.at[('resources.assets', p)])
 
+    def test_an_object_that_cannot_be_read_only_costs_its_own_copy(self):
+        g = Game()
+        for guid, name in (('a', 'Cart'), ('b', 'Cart Red'), ('c', 'Wagon'), ('d', 'Wagon Red')):
+            g.prefab(guid, name, *CART)
+        broken, plain = next(p for p, o in g.sf.objects.items() if p in dict.fromkeys(q for _, q, _ in g.files['b'].objects) and o.type.name == 'Collider'), g.plain
+
+        def read(sf, pid):
+            if pid == broken:
+                raise ValueError('Expected to read 88 bytes')
+            return plain(sf, pid)
+        g.plain = read
+        self.assertEqual(g.nest(), {'d': ['c']})
+
     def test_older_versions_cannot_list_what_was_added(self):
         g = Game('2021.3.1f1')
         g.prefab('a', 'Cart', *CART)

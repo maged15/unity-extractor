@@ -336,7 +336,10 @@ def compare(r, sf, tree, top, s, read, loose=False):
             if (p in sf.objects) != s.has(q):
                 raise Unlike('missing component')
             continue
-        a, b, node = read(p), s.read(r, q), r.b.node(sf, p)
+        try:
+            a, b, node = read(p), s.read(r, q), r.b.node(sf, p)
+        except Exception:  # noqa: BLE001 -- whatever is wrong with one object, the rest of the game still comes back; it is reported when written
+            raise Unlike('an object cannot be read') from None
         found = []
         for c in node.children:
             if c.name in STRUCTURE:
