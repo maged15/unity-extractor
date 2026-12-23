@@ -1,0 +1,55 @@
+# Changelog
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). There is no release yet, so everything is
+under "Unreleased". What is proven and what is not is in the [README](README.md#what-has-been-tested).
+
+## Unreleased
+
+### Added
+
+**Recovery and modes**
+
+- A complete Unity project from a built game: scenes, prefabs, assets, code, packages and project settings.
+- Updating a recovered project to a newer build: a three-way merge for projects made by this tool, editing in place for
+  others. Changed texts, sounds, fonts, videos and shaders are part of it.
+- Exporting chosen assets, with everything they need, as a `.unitypackage`.
+- A window for all three, and an MIT licence.
+
+**Scenes, prefabs and assets**
+
+- Copies in scenes turned back into prefab instances, prefabs inside prefabs and prefab variants, with added and removed
+  objects and components.
+- Static batching undone.
+- Copies of one asset that a build put into several files joined again.
+- Sprite atlases with a source texture for every packed sprite.
+- Addressables catalog, groups and the developers' GUIDs.
+- Sounds, audio mixers, animator controllers and animation clips, including legacy clips and additive reference poses.
+
+**Shaders and code**
+
+- Shaders from Direct3D 11, Vulkan, Metal, OpenGL and OpenGL ES; compute shaders from Direct3D 11, Vulkan and OpenGL.
+- `--originals`: a third-party library's original release is used where it proves to be the version in the game.
+- Il2Cpp games (experimental): assemblies rebuilt from the metadata and the x64 machine code of libraries built by Clang
+  or by Microsoft's compiler, with `try` and `finally` blocks, generic methods and extern methods.
+
+**Unity versions and packaging**
+
+- Unity 2020.3, 2023.2 and 6000.6 files, and builds packed into `data.unity3d`.
+- Build of release archives for Windows and Linux that need no Python (no release has been made from it yet).
+- Tests on invented data, run on every push on Linux and Windows.
+
+### Changed
+
+- Shader programs are kept in folders that Unity does not import, which makes the first import of a project much shorter.
+- Recovering code as source no longer needs the editor the game was made with: any C# compiler does.
+- Projects record the version of the tool, and an update says when it differs.
+
+### Fixed
+
+- Sounds keep the shipped quality when a project is built again.
+- Assets keep their file names when a name is taken; fonts keep their fallbacks; terrain probe hashes are kept.
+- Shaders that the build adds by itself are not listed; a subshader without passes is valid source.
+- An object that cannot be read costs only its own copy, not the whole recovery.
+- Text is read and written as UTF-8 on every system.
+- A game with Vorbis sounds no longer stops the recovery when `ffmpeg` is missing.
+- Work folders that hold other files are refused.
