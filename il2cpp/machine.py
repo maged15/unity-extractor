@@ -154,7 +154,7 @@ def bits(e, at, n, depth=0):
         return const(e.a >> at, n)
     if depth > 12 or e.f or at + n > e.w:
         return None
-    x = real(e.a[0]) if e.op in ('zx', 'tr', 'shl', 'shr', 'or', 'cat') else None
+    x = real(e.a[0]) if e.op in ('zx', 'tr', 'shl', 'shr', 'or', 'and', 'cat') else None
     if e.op == 'zx':
         return const(0, n) if at >= x.w else bits(x, at, n, depth + 1) if at + n <= x.w else None
     if e.op == 'tr':
@@ -166,6 +166,11 @@ def bits(e, at, n, depth=0):
         return const(0, n) if at + n <= c else bits(x, at - c, n, depth + 1) if at >= c else None
     if e.op == 'cat':
         return bits(e.a[at // 32], at % 32, n, depth + 1) if at // 32 == (at + n - 1) // 32 else None
+    if e.op == 'and':
+        y, whole = real(e.a[1]), MASK[n] if n in MASK else (1 << n) - 1
+        if y.op != 'const':
+            return None
+        return const(0, n) if not y.a >> at & whole else bits(x, at, n, depth + 1) if y.a >> at & whole == whole else None
     if e.op == 'or':
         a = bits(x, at, n, depth + 1)
         b = bits(e.a[1], at, n, depth + 1) if a is not None else None
@@ -178,7 +183,7 @@ def tr(e, w):
     e = real(e)
     if e.w == w:
         return e
-    if e.op in ('or', 'shr') and w < e.w and not e.f:
+    if e.op in ('or', 'and', 'shr') and w < e.w and not e.f:
         part = bits(e, 0, w)
         if part is not None:
             return part
@@ -238,6 +243,8 @@ def join(lo, hi):
     """Two halves as one value."""
     lo, hi = real(lo), real(hi)
     if hi.op == 'hi' and lo.op in ('lo', 'tr') and real(lo.a[0]) is real(hi.a[0]):
+        return real(hi.a[0])
+    if hi.op == 'hi' and not real(hi.a[0]).f and not lo.f and alike(tr(hi.a[0], 32), lo):
         return real(hi.a[0])
     if isc(as_c(lo)) and isc(as_c(hi)):
         return const(as_c(hi).a << 32 | as_c(lo).a, 64)
@@ -514,6 +521,8 @@ def compare(op, x, y):
         return compare(op, x.a[0], const(y.a, x.a[0].w))
     if x.op == y.op == 'zx' and x.a[0].w == y.a[0].w >= 8 and op in ('eq', 'ne', 'ult', 'ule', 'ugt', 'uge'):
         return compare(op, x.a[0], y.a[0])
+    if op in ('eq', 'ne') and x.op == 'sub' and isc(y, 0):
+        return compare(op, x.a[0], x.a[1])
     if x is y:
         return const(op in ('eq', 'sle', 'sge', 'ule', 'uge'), 1)
     if op in ('eq', 'ne') and (x.op == 'sp' and y.op == 'const' or x.op == 'native' and isc(y, 0)):

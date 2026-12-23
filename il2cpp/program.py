@@ -37,6 +37,15 @@ def prim(name):
     return Type('prim', name, value=name not in ('string', 'object', 'void'))
 
 
+def characters(data, at, n):
+    """Where n characters of UTF-8 end, counted as C# does: those outside the basic plane are two."""
+    while n > 0 and at < len(data):
+        c = data[at]
+        at += 1 if c < 0xc0 else 2 if c < 0xe0 else 3 if c < 0xf0 else 4
+        n -= 2 if c >= 0xf0 else 1
+    return at
+
+
 class Program:
     def __init__(self, metadata, library):
         self.m = metadata if isinstance(metadata, md.Metadata) else md.Metadata(Path(metadata).read_bytes())
@@ -440,6 +449,23 @@ class Program:
             return f"{n}, {a['name']}"
         return name(t)
 
+    @functools.cached_property
+    def in_characters(self):
+        """Older metadata can note the length of a constant string in characters, though it is stored as UTF-8 (Unity 2020.3 does). Which it is shows in where the next constant starts."""
+        m, base, votes = self.m, self.m.at['defaultValueData'][0], [0, 0]
+        rows = [v for t in (m.field_defaults, m.param_defaults) for v in t.values() if v.data >= 0]
+        starts = {v.data for v in rows}
+        for v in rows:
+            if self.type(v.type).name == 'string':
+                at = base + v.data + 4
+                n = struct.unpack_from('<i', m.data, at - 4)[0]
+                if n > 0:
+                    ends = at + n - base, characters(m.data, at, n) - base
+                    if ends[0] != ends[1]:
+                        for i in 0, 1:
+                            votes[i] += ends[i] in starts
+        return votes[1] > votes[0]
+
     def default(self, v):
         """(element code, bytes) of a constant."""
         if v.data < 0:
@@ -463,6 +489,8 @@ class Program:
                 n = signed(n)
             else:
                 n, at = struct.unpack_from('<i', d, at)[0], at + 4
+                if n > 0 and self.in_characters:
+                    n = characters(d, at, n) - at
             return (0x12, bytes(4)) if n < 0 else (14, bytes(d[at:at + n]).decode('utf-8', 'surrogatepass').encode('utf-16-le', 'surrogatepass'))
         return 0, b''
 

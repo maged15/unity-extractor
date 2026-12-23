@@ -6,10 +6,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'il2cpp'))
 import guards  # noqa: E402
 import il  # noqa: E402
+import lift  # noqa: E402
 import native  # noqa: E402
+import program  # noqa: E402
 import x64  # noqa: E402
 from machine import E, Block, binary, const  # noqa: E402
-from shapes import Unknown  # noqa: E402
+from shapes import Shapes, Type, Unknown  # noqa: E402
 
 BASE = 0x10000
 
@@ -81,7 +83,7 @@ class Windows(unittest.TestCase):
 
     def check(self, l):
         parts = {a: [(a, 1, 'push', 'rbp'), (a + 1, 1, 'ret', '')] for a in (self.outer, self.inner)}
-        g = guards.of(l, Runner(parts), self.start)
+        g = guards.of(l, Runner({self.start: [], **dict(parts)}), self.start)
         outer, inner = g.tries
         self.assertIs(inner.up, outer)
         self.assertIsNone(outer.up)
@@ -434,6 +436,184 @@ class Generic(unittest.TestCase):
     def test_the_first_reason_is_given(self):
         with self.assertRaisesRegex(Unknown, 'unclear'):
             self.body(self.recovery((None, {1}, ()), (None, {2}, ())))
+
+
+def lines(text, at=0x1000):
+    """Instructions as the disassembler gives them, eight bytes each."""
+    rows = []
+    for k, line in enumerate(text.strip().splitlines()):
+        op, _, args = line.strip().partition(' ')
+        rows.append((at + 8 * k, 8, op, args))
+    return rows
+
+
+class Beginnings(unittest.TestCase):
+    """Where a try block begins that starts with setting up its own bookkeeping."""
+    def starts(self, text, states=((0x1000, 0), (0x1040, -1))):
+        g = object.__new__(guards.Microsoft)
+        g.tries, g.parts, g.starts = [guards.Try([0], 0, 0)], {}, []
+        g.at, g.states = [a for a, _ in states], [s for _, s in states]
+        g.later(lines(text))
+        return g.starts
+
+    def test_constants_on_the_stack_come_before_it(self):
+        self.assertEqual(self.starts('mov dword ptr [rsp + 0x48], 0\nmov qword ptr [rsp + 0x20], 0xfffffffffffffffe\nmov rbx, qword ptr [rdi + 0x10]'), [0x1010])
+
+    def test_what_can_fail_does_not(self):
+        self.assertEqual(self.starts('mov dword ptr [rdi + 0x48], 0\nret '), [0x1000])
+        self.assertEqual(self.starts('mov dword ptr [rsp + 0x48], eax\nret '), [0x1000])
+
+    def test_a_loop_back_to_it_keeps_it_inside(self):
+        self.assertEqual(self.starts('mov dword ptr [rsp + 0x48], 0\ncall 0x5000\njmp 0x1000'), [0x1000])
+
+
+class Helpers(unittest.TestCase):
+    """Functions of the runtime that are known by what they do."""
+    UNBOX = '''push rbx
+        mov eax, dword ptr [rdx + 0xf8]
+        mov r9, r8
+        sub eax, 0x10
+        mov r8d, eax
+        lea rbx, [rax + r9]
+        test rcx, rcx
+        jne 0x1068
+        mov rcx, r9
+        call 0x7000
+        mov byte ptr [rbx], 0
+        pop rbx
+        ret 
+        lea rdx, [rcx + 0x10]
+        mov rcx, r9
+        call 0x7100
+        mov byte ptr [rbx], 1
+        ret '''
+    BOX = '''movsxd rdi, dword ptr [rbx + 0xf8]
+        call 0x6000
+        lea r8, [rdi - 0x10]
+        ret '''
+
+    def runtime(self, box):
+        r = object.__new__(lift.Runtime)
+        rows = lines(box, 0x9000)
+        r.p = SimpleNamespace(l=SimpleNamespace(arch='x64', windows=True, bytes=lambda a, n: a))
+        r.role, r.thunk, r.dis = {0x9000: 'box'}, lambda a: a, lambda data, a: rows
+        return r
+
+    def test_where_a_class_keeps_its_size(self):
+        self.assertEqual(self.runtime(self.BOX).size_at, 0xf8)
+        self.assertIsNone(self.runtime(self.BOX.replace('- 0x10', '- 8')).size_at)
+
+    def test_unboxing_to_a_nullable_value(self):
+        code = {c[0]: c for c in lines(self.UNBOX)}
+        self.assertTrue(self.runtime(self.BOX).unboxes(code, set(code)))
+        for old, new in (('[rbx], 1', '[rbx], 0'), ('[rdx + 0xf8]', '[rdx + 0xf0]'), ('test rcx, rcx', 'test rdx, rdx'), ('[rbx], 1', '[rcx], 1')):
+            code = {c[0]: c for c in lines(self.UNBOX.replace(old, new))}
+            self.assertFalse(self.runtime(self.BOX).unboxes(code, set(code)), new)
+
+    def test_the_copy_of_the_c_library(self):
+        text = 'mov rax, rcx\nlea r10, [rip - 0x1008]\ncmp r8, 0xf\nja 0x2000'
+        r = self.runtime(self.BOX)
+        self.assertTrue(r.copies(0x1000, {c[0]: c for c in lines(text)}))
+        self.assertFalse(r.copies(0x1000, {c[0]: c for c in lines(text.replace('0xf', '0x1f'))}))
+
+
+class Layout(unittest.TestCase):
+    """Where the fields of generic classes lie: the compilers do not agree about the room a parent leaves."""
+    def offsets(self, windows):
+        parent, child = Type('def', 'Parent', 0), Type('inst', 'Child', 1, (Type('prim', 'int'),))
+        types = [SimpleNamespace(fieldStart=0, fieldCount=2, container=-1), SimpleNamespace(fieldStart=2, fieldCount=2, container=0)]
+        kinds = [SimpleNamespace(attrs=0, size=n) for n in (8, 1, 1, 4)]
+        x = object.__new__(Shapes)
+        x.w = 8
+        x.m = SimpleNamespace(types=types, fields=[SimpleNamespace(type=k) for k in range(4)])
+        x.p = SimpleNamespace(type=lambda k: kinds[k], offsets=lambda i: {0: 0x10, 1: 0x18}, l=SimpleNamespace(windows=windows))
+        x.put, x.parent, x.measure = lambda t, args: t, lambda t: parent if t is child else None, lambda t: (t.size, t.size)
+        return [o for o, _, _ in x.fields(child)]
+
+    def test_microsoft_starts_behind_the_whole_parent(self):
+        self.assertEqual(self.offsets(True), [0x10, 0x18, 0x20, 0x24])
+
+    def test_others_fill_the_room_it_leaves(self):
+        self.assertEqual(self.offsets(False), [0x10, 0x18, 0x19, 0x1c])
+
+
+class Folded(unittest.TestCase):
+    """Constructors that the compiler wrote into the method that calls them."""
+    NAME, TEXT = ((5, 'Thing'),), Type('prim', 'string')
+
+    def lifter(self, between=(), field=None):
+        """Thing(Other o) { name = o.name; } and a method that does the same to a new Thing."""
+        me, other = E('param', 0, 64, False, Type('def', 'Thing', 0)), E('param', 1, 64, False, Type('def', 'Other', 1))
+        read = E('load', ('obj', other, None, ((7, 'Other'),)), 64, False, self.TEXT)
+        write = E('store', ('obj', me, None, self.NAME, read), 0, False, self.TEXT)
+        new, given = E('new', (), 64, False, me.t), E('param', 3, 64, False, other.t)
+        mine = E('load', ('obj', given, None, ((field or 7, 'Other'),)), 64, False, self.TEXT)
+        put = E('store', ('obj', new, None, self.NAME, mine), 0, False, self.TEXT)
+        b = Block(0)
+        b.index, b.term, b.stmts = 0, ('return', None), [new, mine, *between, put]
+        for i, q in enumerate(b.stmts):
+            q.block, q.seq = b, i
+        x = object.__new__(x64.X64)
+        x.contents, x.blocks = lambda k: [write], [b]
+        x.r = SimpleNamespace(flow={9: {id(read): 0, id(write): 1}}, looked={9: {0, 1}})
+        x.m = SimpleNamespace(methods={9: SimpleNamespace(parameterCount=1)})
+        x.s = SimpleNamespace(struct=lambda t: False)
+        x.types = [me.t]
+        return x.matched(new, 9), given, put
+
+    def test_it_is_found_by_what_it_does(self):
+        got, given, put = self.lifter()
+        self.assertIs(got[0][0], given)
+        self.assertEqual(got[1], [put])
+
+    def test_something_else_in_between(self):
+        self.assertIsNone(self.lifter([E('call', (4, None, (), (), False), 64)])[0])
+
+    def test_another_field(self):
+        self.assertIsNone(self.lifter(field=8)[0])
+
+
+class Bits(unittest.TestCase):
+    """Single bits that are set, cleared or turned over."""
+    def changed(self, op, value, bit):
+        x = object.__new__(x64.X64)
+        x.value = lambda a, n=0: const(value, 32) if a == 'eax' else const(bit, 8)
+        x.reg, x.flag, out = lambda r: const(bit, 32), lambda *a: None, []
+        x.assign = lambda d, v: out.append(v)
+        x.bit_changed(op, 'eax', 'ecx')
+        return out[0].a
+
+    def test_all_three(self):
+        self.assertEqual([self.changed(op, 0b1010, 1) for op in ('or', 'and', 'xor')], [0b1010, 0b1000, 0b1000])
+        self.assertEqual([self.changed(op, 0b1010, 34) for op in ('or', 'and', 'xor')], [0b1110, 0b1010, 0b1110])
+
+    def test_a_bit_of_memory_is_refused(self):
+        x = object.__new__(x64.X64)
+        x.value = lambda a, n=0: const(0, 32)
+        with self.assertRaises(Unknown):
+            x.bit_changed('or', 'dword ptr [rax]', 'ecx')
+
+
+class Constants(unittest.TestCase):
+    """Strings among the constants: older versions note their length in characters."""
+    TEXTS = 'year', '\u5e74', '\ub144\ub3c4', '\U0001f600!', 'end'
+
+    def read(self, length, version=27):
+        data, rows = b'', []
+        for text in self.TEXTS:
+            rows.append(SimpleNamespace(type=0, data=len(data)))
+            data += struct.pack('<i', length(text)) + text.encode()
+        rows.append(SimpleNamespace(type=1, data=len(data)))
+        x = object.__new__(program.Program)
+        x.m = SimpleNamespace(version=version, data=data + bytes(4), at={'defaultValueData': (0, len(data) + 4)}, field_defaults=dict(enumerate(rows)), param_defaults={})
+        x.type = lambda i: SimpleNamespace(kind='prim', name=('string', 'int')[i])
+        return tuple(x.default(v)[1].decode('utf-16-le') for v in rows[:-1])
+
+    def test_length_in_characters(self):
+        self.assertEqual(self.read(lambda t: len(t.encode('utf-16-le')) // 2), self.TEXTS)
+
+    def test_length_in_bytes(self):
+        self.assertEqual(self.read(lambda t: len(t.encode())), self.TEXTS)
 
 
 if __name__ == '__main__':

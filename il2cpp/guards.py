@@ -1,5 +1,5 @@
 """Try blocks: what a library notes down about exceptions, and which pieces of a method's code they guard."""
-import bisect, struct
+import bisect, re, struct
 
 from shapes import Unknown
 
@@ -150,6 +150,27 @@ class Microsoft(Guard):
             body = runner.code(t.entries[0])
             self.code = [*self.code, *body]
             self.parts.update((c[0], t) for c in body)
+        self.starts = []                                                 # where try blocks begin
+        self.later(runner.code(a))
+
+    def later(self, code):
+        """Constants put on the stack cannot fail: where a try block begins with one, it might as well begin behind it."""
+        at = {c[0]: c for c in code}
+        jumps = {}
+        for c in code:
+            if c[2][0] == 'j' and c[3].startswith('0x'):
+                jumps.setdefault(int(c[3], 16), []).append(c[0])
+        for k in range(len(self.at)):
+            before = self.states[k - 1] if k else -1
+            if self.states[k] <= before or not any(t.low <= self.states[k] <= t.high and not t.low <= before <= t.high for t in self.tries):
+                continue
+            stop = self.at[k + 1] if k + 1 < len(self.at) else 1 << 64
+            while self.at[k] in at:
+                a, size, op, args = at[self.at[k]][:4]
+                if op != 'mov' or not re.fullmatch(r'[dq]word ptr \[rsp( \+ (0x)?[0-9a-f]+)?\], (0x)?[0-9a-f]+', args) or a + size >= stop or any(self.inner(j) for j in jumps.get(a, ())):
+                    break
+                self.at[k] = a + size
+            self.starts.append(self.at[k])
 
     def newer(self, table, a):
         d = Data(self.l, table)

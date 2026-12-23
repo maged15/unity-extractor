@@ -7,7 +7,7 @@ from assembly import packed
 from machine import E, as_int, binary, compare, const, isc, negate, real, tr, zx
 from program import Type, prim
 from native import Border
-from shapes import BYTES, NULL, RANGE, SIGNED, Unknown
+from shapes import BYTES, NULL, RANGE, SIGNED, TooLong, Unknown
 
 RUNTIME = {'kfield', 'rgctx', 'objklass', 'ancestor', 'klass', 'helper', 'helped', 'code', 'statics'}
 STATEMENTS = {'caught', 'check', 'load', 'store', 'call', 'either', 'newobj', 'newarr', 'len', 'box', 'boxed', 'as', 'cast', 'throw', 'new', 'begin', 'helper', 'helped'}
@@ -797,6 +797,8 @@ class Writer:
                 k = next((k for k in self.x.methods_of(Type('def', self.p.full[up], up)) if self.m.string(self.m.methods[k].name) == name and not self.m.methods[k].parameterCount and self.m.methods[k].container >= 0), None)
                 if k is not None:
                     return self.token(0x28, self.asm.method_token(k, None, owner.args))
+            if owner.name == 'Unity.Collections.NativeArray`1' and self.m.string(self.m.fields[f].name) == 'm_Buffer' and not static and not address:
+                return self.buffer(owner)
             try:
                 k = self.getter(f, owner, static)
             except Unknown:
@@ -816,6 +818,16 @@ class Writer:
                 self.ldloca(n)
             return
         self.token((0x7f if address else 0x7e) if static else 0x7c if address else 0x7b, self.asm.field_token(f, owner))
+
+    def buffer(self, owner, value=False):
+        """The memory of a native array whose address (or itself) is pushed."""
+        i = self.p.find.get('Unity.Collections.LowLevel.Unsafe.NativeArrayUnsafeUtility')
+        k = next((k for k in self.x.methods_of(Type('def', '', i)) if self.m.string(self.m.methods[k].name) == 'GetUnsafeBufferPointerWithoutChecks'), None) if i is not None else None
+        if k is None:
+            raise Unknown('the memory of a native array')
+        if not value:
+            self.token(0x71, self.asm.token(owner))
+        self.token(0x28, self.asm.method_token(k, None, owner.args))
 
     def write_load(self, e):
         kind, x, y, path = e.a
@@ -1007,6 +1019,13 @@ class Writer:
 
     def build(self, e):
         op, a = e.op, e.a
+        if op == 'at':                                                  # an element of memory without bounds
+            self.push(a[0])
+            self.push(a[1])
+            self.op(0xd3)
+            self.token(0xfe1c, self.asm.token(a[2]))
+            self.op(0x5a)
+            return self.op(0x58)
         if op == 'const':
             self.op(0x21, struct.pack('<Q', a)) if e.w == 64 else self.number(mc.SIGN(a, 32) if e.w == 32 else a)
         elif op == 'fconst':
@@ -1497,7 +1516,7 @@ class Writer:
             self.token(0x75, self.asm.token(a[1] if len(a) > 1 else e.t))
         elif op == 'cast':
             self.push(a[0])
-            self.token(0xa5 if e.t.kind == 'var' else 0x74, self.asm.token(e.t))
+            self.token(0xa5 if e.t.kind == 'var' or e.t.value else 0x74, self.asm.token(e.t))
         elif op == 'throw':
             if real(a[0]).op == 'caught' and self.inmost(e.block) is real(a[0]).a[0]:
                 return self.op(0xfe1a)
@@ -2082,22 +2101,24 @@ class Recovery:
         raise Unknown('code that differs from type to type')
 
     def version(self, asm, k, i):
-        x = self.last = self.machine(self.p, self.s, self.r)
-        try:
-            x.lift(k, i)
-            asm.banned = {t.name for t in x.solid}
-            w = Writer(asm, x, self)
-            got, x.numbers = w.write(), w.numbers
-            return got
-        except Unknown as e:
-            if not x.homes:
-                raise
-            try:                                                    # a place on the stack that is only sometimes a struct
-                w = Writer(asm, self.machine(self.p, self.s, self.r).lift(k, i, plain=True), self)
+        first, homes, opaque = None, False, False
+        for plain, opening in ((False, False), (True, False), (False, True), (True, True)):
+            if plain and not homes or opening and not opaque:
+                continue
+            x = self.last = self.machine(self.p, self.s, self.r)
+            try:
+                x.lift(k, i, plain, opening)                            # plain: a place on the stack is only sometimes a struct; opening: helpers without a name are read in place
+                asm.banned = {t.name for t in x.solid}
+                w = Writer(asm, x, self)
                 got, x.numbers = w.write(), w.numbers
                 return got
-            except Unknown:
-                raise e from None
+            except TooLong:
+                raise
+            except Unknown as e:
+                if first is None or str(first).startswith('a function of the runtime') and opening and 'of the runtime' not in str(e):
+                    first = e
+                homes, opaque = bool(x.homes) if not plain else homes, opaque or bool(x.opaque)
+        raise first
 
     def give_up(self, asm, k, reason):
         self.bad[k] = reason
@@ -2132,14 +2153,21 @@ class Recovery:
     @staticmethod
     def result(x):
         """What a method returns that goes straight to its end and changes nothing on the way."""
-        b = x.blocks[0]
+        b, kept = x.blocks[0], {}
         for _ in range(8):
-            if any(q.op != 'load' for q in b.stmts):
-                return None
+            for q in b.stmts:
+                if q.op == 'store' and q.a[0] == 'local' and not q.a[3] and q.a[1] not in kept:      # a large struct is returned in a variable of the caller
+                    kept[q.a[1]] = q.a[4]
+                elif q.op != 'load':
+                    return None
             if b.term[0] != 'jump':
                 break
             b = b.term[1]
         e = real(b.term[1]) if b.term[0] == 'return' and b.term[1] is not None else None
+        if e is not None and e.op == 'load' and e.a[0] == 'local' and not e.a[3]:
+            e = real(kept[e.a[1]]) if e.a[1] in kept else None
+        elif kept:
+            return None
         while e is not None and e.op in ('zx', 'sx', 'tr'):
             e = real(e.a[0])
         return e
@@ -2188,6 +2216,8 @@ class Recovery:
                     continue
                 for s in (s for b in x.blocks if b.index in x.reached for s in b.stmts if s.op != 'load'):
                     v = real(s.a[4]) if s.op == 'store' else None
+                    if v is not None and not s.a[3]:
+                        break
                     if v is not None and isc(v, 0) and self.p.type(self.m.fields[s.a[3][-1][0]].type).attrs & 7 == 1:
                         continue                                            # clears the place of the fields it sets next
                     if v is None or s.a[0] != 'ref' or real(s.a[1]).op != 'param' or v.op != 'param' or v.a in table:

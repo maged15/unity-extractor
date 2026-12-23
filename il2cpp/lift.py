@@ -13,7 +13,7 @@ from machine import alike as same
 from machine import E, Block, as_float, as_int, binary, compare, const, fconst, high, insert, isc, join, low, negate, real, select, sx, tr, zx
 from program import Type, prim
 from assembly import FULL
-from shapes import BYTES, CAST, NULL, RANGE, SIGNED, Unknown
+from shapes import BYTES, CAST, NULL, RANGE, SIGNED, TooLong, Unknown
 
 sys.setrecursionlimit(20000)
 BOOL, INT = prim('bool'), prim('int')
@@ -471,6 +471,14 @@ class Runtime:
                 at += c[1]
         if tested and first == 'assignable':
             return 'isinst'
+        if self.fills(a, code):
+            return 'fill'
+        if self.rounds(a):
+            return 'round'
+        if self.copies(a, code):
+            return 'copy'
+        if self.unboxes(code, seen):
+            return 'nullable'
         words = {code[x][2] for x in seen if x in code}
         if not inner and len(seen) < 24 and {'bts', 'shr', 'lock cmpxchg'} <= words and any(code[x][2] == 'lea' and '[rip' in code[x][3] for x in seen if x in code):
             return 'barrier'                                       # a bit in the garbage collector's own table for a place that was written to
@@ -486,8 +494,71 @@ class Runtime:
         return inner.pop() if len(inner) == 1 else None
 
 
-class TooLong(Unknown):
-    pass
+    def fills(self, a, code):
+        """The C library's memset: one byte spread over eight, then written up to a length."""
+        rows = [code[x] for x in sorted(code) if x < a + 0x40][:8]
+        text = [f'{c[2]} {c[3]}' for c in rows]
+        return self.p.l.arch == 'x64' and text[:2] == ['mov r11, rcx', 'movzx edx, dl'] and text[2].startswith('movabs r9, 0x101010101010101') and text[3] == 'imul r9, rdx' and text[4] == 'cmp r8, 0x10'
+
+    def copies(self, a, code):
+        """The C library's memcpy and memmove: a table of moves for up to 15 bytes comes first."""
+        rows = [code[x] for x in sorted(code) if x < a + 0x20][:4]
+        text = [f'{c[2]} {c[3]}' for c in rows]
+        return self.p.l.arch == 'x64' and self.p.l.windows and len(text) == 4 and text[0] == 'mov rax, rcx' and text[1].startswith('lea r10, [rip - ') and text[2] == 'cmp r8, 0xf' and text[3].startswith('ja ')
+
+    @functools.cached_property
+    def size_at(self):
+        """Where a class keeps the size of its instances: boxing takes the object's header off it."""
+        if self.p.l.arch != 'x64':
+            return None
+        for a in [a for a, role in self.role.items() if role == 'box']:
+            try:
+                rows = [c for _, c in sorted((c[0], c) for c in self.dis(self.p.l.bytes(self.thunk(a), 0x140), self.thunk(a)))]
+            except KeyError:
+                continue
+            for i, c in enumerate(rows):
+                m = re.fullmatch(r'(\w+), dword ptr \[\w+ \+ (0x[0-9a-f]+)\]', c[3])
+                if c[2] in ('mov', 'movsxd') and m and int(m[2], 16) >= 0xc0:
+                    r = 'r' + m[1][1:] if m[1][0] == 'e' else m[1].rstrip('d')
+                    if any(q[2] == 'lea' and re.search(rf'\[{r} - 0x10\]', q[3]) or q[2] in ('sub', 'add') and q[3] in (f'{r}, 0x10', f'{r}, -0x10', f'{m[1]}, 0x10', f'{m[1]}, -0x10') for q in rows[i + 1:i + 14]):
+                        return int(m[2], 16)
+        return None
+
+    def unboxes(self, code, seen):
+        """Unboxing to a nullable value: the value and a flag behind it, or nothing at all."""
+        if self.p.l.arch != 'x64' or not self.p.l.windows or not 14 <= len(seen) <= 34 or self.size_at is None:
+            return False
+        text = [f'{code[x][2]} {code[x][3]}' for x in sorted(seen) if x in code]
+        ends = [m for m in (re.fullmatch(r'mov byte ptr \[(\w+)\], ([01])', x) for x in text) if m]
+        return (any(re.fullmatch(rf'mov(sxd)? \w+, dword ptr \[rdx \+ {self.size_at:#x}\]', x) for x in text) and len(ends) == 2 and ends[0][1] == ends[1][1] and {ends[0][2], ends[1][2]} == {'0', '1'}
+                and 'test rcx, rcx' in text and any(re.fullmatch(r'lea rdx, \[rcx \+ 0x10\]', x) for x in text) and sum(x.startswith('call ') for x in text) == 2)
+
+    def rounds(self, a):
+        """Rounding to the nearest even number, as the runtime writes it out: the part behind the point is compared with a half, then floor or ceil."""
+        try:
+            code = [c for c in self.code(a) if c[2] not in ('nop', 'int3')] if self.p.l.arch == 'x64' and self.p.l.inside(a) else []
+        except KeyError:
+            return False
+        if not 40 <= len(code) <= 60 or [c[2] for c in code].count('cvttsd2si') != 2 or sum(f'{c[2]} {c[3]}' == 'test al, 1' for c in code) != 2:
+            return False
+        values, calls = [], []
+        for c in code:
+            m = re.search(r'\[rip ([+-]) (0x[0-9a-f]+)\]', c[3])
+            if m:
+                n = 8 if 'qword' in c[3] else 4
+                values.append((c[2], struct.unpack('<d' if n == 8 else '<f', self.p.l.bytes(c[0] + c[1] + (1 if m[1] == '+' else -1) * int(m[2], 16), n))[0]))
+            elif c[2] in ('call', 'jmp') and c[3].startswith('0x') and not code[0][0] <= int(c[3], 16) <= code[-1][0]:
+                calls.append(int(c[3], 16))
+        return (values == [('ucomisd', .5), ('addss', 1.), ('addss', .5), ('ucomisd', -.5), ('subss', 1.), ('subss', .5)]
+                and len(calls) == 4 and calls[0] == calls[2] and len(set(calls)) == 3 and not any(x in self.p.at_code for x in calls)
+                and (self.name(calls[1]) or 'floorf') == 'floorf' and (self.name(calls[3]) or 'ceilf') == 'ceilf')
+
+
+class Open(Unknown):
+    """A helper without a name is called here: its code is to be read in place."""
+    def __init__(self, reason, block, step, at, tail):
+        super().__init__(reason)
+        self.block, self.step, self.at, self.tail = block, step, at, tail
 
 
 class Ways(Unknown):
@@ -504,8 +575,10 @@ class Lifter:
         self.at = runtime.at
 
     # ---- one method ----------------------------------------------------------------------------
-    def lift(self, k, variant=0, plain=False):
+    def lift(self, k, variant=0, plain=False, opening=False):
         self.k, d = k, self.m.methods[k]
+        self.opening, self.opaque, self.shut, self.nested = opening, set(), set(), {}
+        self.raw, self.rounded = getattr(self, 'raw', False), False
         self.homes, self.homeless, self.vacated = {}, {None} if plain else set(), {}
         self.d, self.k = d, k
         t = self.m.types[d.declaring]
@@ -529,7 +602,7 @@ class Lifter:
         self.graph()
         self.hints, self.banned, self.moved = {}, set(), set()
         self.late = time.monotonic() + 30
-        again = copies = 0
+        again = copies = opened = 0
         while again < 16:
             again += 1
             self.changed, stopped = False, None
@@ -543,6 +616,16 @@ class Lifter:
                 copies, again = copies + 1, 0
                 self.homes, self.homeless, self.vacated = {}, {None} if plain else set(), {}
                 self.hints, self.banned, self.moved, self.made = {}, set(), set(), {}
+                continue
+            except Open as e:
+                opened += 1
+                if opened <= 40 and self.open_up(e.block, e.step, e.at, e.tail):
+                    again = 0
+                    self.homes, self.homeless, self.vacated = {}, {None} if plain else set(), {}
+                    self.hints, self.banned, self.moved, self.made = {}, set(), set(), {}
+                else:
+                    self.shut.add(e.at)
+                    again -= 1
                 continue
             except Unknown as e:                                    # a value from a loop may still be without a type: what was seen so far helps the next pass
                 stopped = e
@@ -562,6 +645,7 @@ class Lifter:
         else:
             raise Unknown('types of a loop did not settle')
         self.settle()
+        self.placed = True                                              # what is read where is decided now
         return self
 
     def pair(self, k, cls, own, depth):
@@ -577,7 +661,7 @@ class Lifter:
                     continue
                 key = self.key_of(plain)
                 if key in self.twins:
-                    if self.key_of(self.twins[key]) != self.key_of(open_one):
+                    if self.twins[key] is not None and self.key_of(self.twins[key]) != self.key_of(open_one):
                         self.twins[key] = None                               # two things that look the same here
                     continue
                 self.twins[key] = open_one
@@ -632,7 +716,7 @@ class Lifter:
         self.seq, self.vars, self.unboxed, self.news, self.phis = 0, [], {}, [], []
         self.same_code, self.based = 0, False
         self.finished, self.promises, self.refs = False, [], {}
-        self.kept, self.stores = [], []
+        self.kept, self.stores, self.placed = [], [], False
         for b in self.blocks:
             b.reset()
         first = self.blocks[0]
@@ -677,9 +761,10 @@ class Lifter:
                 self.fill(b, v, phi)
             b.waiting = {}
         for t, v in self.kept:
-            if (id(t), v) not in self.moved and any(b in t.body and off < v[1] + 4 and v[1] < off + n for b, off, n in self.stores):
+            if (id(t), v) not in self.moved and any(b in t.body and off < v[1] + 4 and v[1] < off + n for b, off, n, _ in self.stores):
                 self.moved.add((id(t), v))
                 self.changed = True
+                self.settle_down(v[1])
         for b, v, value in self.promises:
             for q in b.preds:
                 if q.done and b.index in q.live and q in b.loop and not self.equal(self.get(v, q), value):
@@ -688,7 +773,26 @@ class Lifter:
                     self.changed = True
                     break
 
-    def by_ways(self, terms, reason):
+    def goes_round(self, terms):
+        """A loop's number that an address on the stack depends on can only be one that is the same each time around: from the next pass on it is taken for that, and checked in the end."""
+        todo, seen = [real(x) for x, _ in terms], set()
+        while todo:
+            x = todo.pop()
+            if id(x) in seen:
+                continue
+            seen.add(id(x))
+            if x.op == 'phi':
+                b, v = x.block, x.a['at'][1]
+                if x.a['kind'] in ('whole', 'narrow') and b.loop is not None and b.waiting.get(v) is x and (b.index, v, 'through') not in self.banned:
+                    hint = self.hints.setdefault((b.index, v), {})
+                    if not hint.get('through'):
+                        hint['through'] = self.changed = self.rounded = True
+            elif x.op in ('zx', 'sx', 'tr', 'lo'):
+                todo.append(real(x.a[0]))
+            elif x.op in ('add', 'sub', 'shl', 'mul', 'ins', 'and', 'or'):
+                todo += [real(x.a[0]), real(x.a[1])]
+
+    def by_ways(self, terms, reason, codes=False):
         """Give up on a number that depends on the way to an earlier block, so that the code from there on is taken once for each way."""
         for x, _ in terms:
             todo, seen = [real(x)], set()
@@ -703,11 +807,11 @@ class Lifter:
                     groups = {}
                     for q, v in x.a['args']:
                         v = real(v)
-                        groups.setdefault(v.a if isc(v) else None, []).append(q)
+                        groups.setdefault(v.a if isc(v) else id(v) if codes else None, []).append(q)
                     if len(groups) > 1:
                         raise Ways(reason, x.block, list(groups.values()), self.b)
                     todo += [real(v) for _, v in x.a['args']]
-                elif x.op in ('zx', 'sx', 'tr', 'lo'):
+                elif x.op in ('zx', 'sx', 'tr', 'lo') or x.op in ('kfield', 'code') and codes:
                     todo.append(real(x.a[0]))
                 elif x.op in ('add', 'sub', 'shl', 'mul', 'ins', 'and', 'or'):
                     todo += [real(x.a[0]), real(x.a[1])]
@@ -806,6 +910,17 @@ class Lifter:
 
     def facts(self, b=None):
         """[(object, type)] that hold in a block."""
+        return [(c.a[0], c.t) if isinstance(c, E) else c for c in self.known(b) if not isinstance(c, E) or c.op == 'is']
+
+    def nil(self, x, b=None, to=None):
+        """True for a value that was compared with zero on the way here (or at the end of a block, on the way to another)."""
+        rows = self.known(b)
+        if to is not None and b.term[0] == 'if' and b.term[2] is not b.term[3]:
+            rows = [*rows, real(b.term[1]) if b.term[2] is to else negate(real(b.term[1]))]
+        return any(isinstance(c, E) and c.op == 'cmp' and c.a[0] == 'eq' and isc(real(c.a[2]), 0) and self.equal(c.a[1], x) for c in rows)
+
+    def known(self, b=None):
+        """Conditions that hold in a block, and (object, type) of what was checked."""
         b, out = b or self.b, []
         out += b.sure
         while b.up is not None and b.up is not b:
@@ -817,10 +932,10 @@ class Lifter:
                 todo = [c if q.term[2] is b else negate(c)]
                 while todo:
                     c = real(todo.pop())
-                    if c.op == 'is':
-                        out.append((real(c.a[0]), c.t))
-                    elif c.op == 'and' and c.w == 1:
+                    if c.op == 'and' and c.w == 1:
                         todo += c.a
+                    else:
+                        out.append(c)
             b = q
         return out
 
@@ -875,6 +990,12 @@ class Lifter:
         if t[0] == 'if':
             c = self.meaning(t[1])
             t = b.term = ('if', c, *t[2:])
+            if self.rounded and c.op == 'cmp' and isc(real(c.a[2])):          # which way a try block was left, noted as a number: the code behind it is needed once for each
+                x = real(c.a[1])
+                while x.op in ('zx', 'sx', 'tr', 'lo'):
+                    x = real(x.a[0])
+                if x.op == 'phi' and x.a['at'][1] not in x.block.waiting and all(isc(real(v)) for _, v in x.a['args']):
+                    self.by_ways([(x, 1)], 'a try block that is left in several ways')
             if isc(c):
                 b.term = ('jump', t[2] if c.a else t[3])
             elif self.only_throws(t[2]):                          # null, range and cast checks: the managed instruction makes them itself
@@ -1024,7 +1145,15 @@ class Lifter:
                         self.changed = True
                         off -= off % size
                     off -= rest
-                    if off % size or any(k % size for _, k in terms):
+                    inner = [y for y, k in terms if k % size and y.op == 'phi' and y.w == 64 and k == 1 and isinstance(y.a, dict) and y.a['kind'] == 'whole' and y.a.get('at')]
+                    if len(inner) == len([k for _, k in terms if k % size]) == 1 and (*inner[0].a['at'], 'scaled') not in self.banned:
+                        hint = self.hints.setdefault(inner[0].a['at'], {})       # it comes from a loop inside, which counts bytes as well
+                        if hint.get('scaled') != size:
+                            hint['scaled'], self.changed = size, True
+                            if rest:
+                                hint['rest'] = rest
+                        x = const(0, 32)
+                    elif off % size or any(k % size for _, k in terms):
                         self.ban(e, 'scaled')
                         x = const(0, 32)
                     else:
@@ -1281,30 +1410,122 @@ class Lifter:
         e = real(e)
         return as_float(tr(e, w) if not e.f else e) if f else tr(as_int(e), w) if not self.s.reference(t) else e
 
+    def same_place(self, a, b):
+        return len(a) == len(b) and all(x is y or (self.equal(x, y) if isinstance(x, E) and isinstance(y, E) else x == y) for x, y in zip(a, b))
+
+    def merged(self):
+        """Structs whose pieces come together from several ways: kept in a variable, which each way fills as a whole."""
+        seen, done = set(), {}
+
+        def inside(v, b, q, depth=0):
+            """What a value is on the way from q to b."""
+            v = real(v)
+            if v.op == 'phi' and v.block is b:
+                return next((x for w, x in v.a['args'] if w is q), None) if v.a['kind'] in ('whole', 'low', 'narrow', 'pair') else None
+            if v.op in ('const', 'fconst', 'param'):
+                return v
+            if v.op in ('zx', 'sx', 'tr') and depth < 4:
+                x = inside(v.a[0], b, q, depth + 1)
+                return x and {'zx': zx, 'sx': sx, 'tr': tr}[v.op](x, v.w)
+            return None
+
+        def meets(v, depth=0):
+            v = real(v)
+            return v.block if v.op == 'phi' else meets(v.a[0], depth + 1) if v.op in ('zx', 'sx', 'tr') and depth < 4 else None
+
+        def join_up(e, depth=0):
+            t, rows = e.a
+            b = next((x for x in (meets(v) for _, v in rows) if x is not None), None)
+            if b is None or depth > 6 or b.index not in self.reached:
+                return
+            key = b.index, self.s.regular(t), tuple(id(real(v)) for _, v in rows)
+            if key in done:
+                if done[key] is not None:
+                    e.op, e.a = 'same', done[key]
+                return
+            done[key] = None
+            ways, got = [q for q in b.preds if q.done and b.index in q.live], []
+            here = self.b, self.seq
+            for q in ways:
+                parts = [(p, inside(v, b, q)) for p, v in rows]
+                if any(v is None for _, v in parts):
+                    return
+                self.b, self.seq = q, max([x.seq for x in q.stmts], default=0)
+                v = self.build(t, [(p, self.typed(v, self.type_of_path(t, p))) for p, v in parts])
+                self.b, self.seq = here
+                if v.op == 'make':
+                    join_up(v, depth + 1)
+                got.append((q, real(v)))
+            if all(v.op == 'make' for _, v in got):
+                return
+            self.vars.append(t)
+            n = len(self.vars) - 1
+            for q, v in got:
+                w = E('store', ('local', n, t, (), v), 0, False, t)
+                w.block, w.seq = q, max([x.seq for x in q.stmts], default=0) + .5
+                q.stmts.append(w)
+            out = E('load', ('local', n, t, ()), 0, False, t)
+            out.block, out.seq = b, min([x.seq for x in b.stmts], default=1) - .5
+            b.stmts.insert(0, out)
+            e.op, e.a, done[key] = 'same', out, out
+
+        def look(x):
+            todo = [x]
+            while todo:
+                y = todo.pop()
+                if isinstance(y, E):
+                    y = real(y)
+                    if id(y) in seen:
+                        continue
+                    seen.add(id(y))
+                    if y.op == 'make' and isinstance(y.a[0], Type) and y.a[1]:
+                        join_up(y)
+                        y = real(y)
+                    todo.append(y.a)
+                elif isinstance(y, (tuple, list)):
+                    todo += y
+                elif isinstance(y, dict):
+                    todo += [v for _, v in y.get('args', ())]
+        for b in list(self.blocks):
+            if b.index in self.reached:
+                for q in list(b.stmts):
+                    look(q)
+                if not b.term:
+                    raise Unknown('code without an end')
+                look([x for x in b.term[1:] if isinstance(x, E)])
+
     def build(self, t, rows):
         """A struct value from its parts; the whole it was taken from, if it was."""
         first = real(rows[0][1]) if rows else None
         if first is not None and first.op in ('part', 'load'):
             path = first.a[-1]
             cut = len(path) - len(rows[0][0])
-            if cut >= 0 and all(real(v).op == first.op and real(v).a[:-1] == first.a[:-1] and real(v).a[-1] == path[:cut] + p for p, v in rows):
+            if cut >= 0 and all(real(v).op == first.op and self.same_place(real(v).a[:-1], first.a[:-1]) and real(v).a[-1] == path[:cut] + p for p, v in rows):
                 vs = [real(v) for _, v in rows]
                 if first.op == 'part':
                     if cut == 0 and first.a[0].t == t:
                         return first.a[0]
                     if self.type_of_path(first.a[0].t, path[:cut]) == t:
                         return E('part', (first.a[0], path[:cut]), 0, False, t)
-                elif self.steady(min(v.seq for v in vs), self.seq + 1, vs[0].block) and self.type_of_path(self.root_type(first.a), path[:cut]) == t:
-                    e = E('load', (*first.a[:-1], path[:cut]), 0, False, t)
-                    e.block, e.seq = self.b, min(v.seq for v in vs)
-                    k = next((n for n, q in enumerate(self.b.stmts) if q.seq >= e.seq), len(self.b.stmts))
-                    self.b.stmts.insert(k, e)
-                    return e
+                elif self.type_of_path(self.root_type(first.a), path[:cut]) == t:
+                    at, start = None, min(v.seq for v in vs)
+                    if self.placed:
+                        pass
+                    elif self.steady(start, self.seq + 1, vs[0].block):
+                        at = self.b
+                    elif all(v.block is vs[0].block for v in vs) and not any(start < q.seq < max(v.seq for v in vs) and q.op not in ('load', 'len') for q in vs[0].block.stmts):
+                        at = vs[0].block                                   # something happened since: it is what was there then
+                    if at is not None:
+                        e = E('load', (*first.a[:-1], path[:cut]), 0, False, t)
+                        e.block, e.seq = at, start
+                        k = next((n for n, q in enumerate(at.stmts) if q.seq >= start), len(at.stmts))
+                        at.stmts.insert(k, e)
+                        return e
         return E('make', (t, tuple(rows)), 0, False, t)
 
     def root_type(self, a):
         kind, x, y, _ = a
-        return y if kind in ('ref', 'local') else x.t.of if kind == 'elem' and x.t else None
+        return y if kind in ('ref', 'local', 'unboxed') else x.t.of if kind == 'elem' and x.t else None
 
     def type_of_path(self, t, path):
         if path:
@@ -1360,6 +1581,7 @@ class Lifter:
         rest = [(x, k) for x, k in terms if x is not base]
         if base.op == 'sp':
             if rest:
+                self.goes_round(rest)
                 self.by_ways(rest, 'a computed place on the stack')
                 raise Unknown('a computed place on the stack')
             return 'stack', None, None, base.a + off
@@ -1372,10 +1594,24 @@ class Lifter:
         t = base.t
         if self.s.pointer(t):
             of = t.plain() if t.byref else t.of if t.kind == 'ptr' else None
+            if of is not None and not t.byref and of.name == 'void' and base.op in ('load', 'part') and base.a[-1]:
+                f, owner = base.a[-1][-1]                                 # a native array's: what lies there, its type says
+                if owner.name == 'Unity.Collections.NativeArray`1' and self.m.string(self.m.fields[f].name) == 'm_Buffer':
+                    of = owner.args[0]
             if of is None or rest and t.byref:
                 raise Unknown('arithmetic on a pointer')
-            if rest:
-                raise Unknown('arithmetic on a pointer')
+            size = 0 if t.byref or of.name == 'void' or of.kind == 'var' else self.s.measure(of)[0]
+            if rest or size and not 0 <= off < size:
+                for x, k in rest if size else ():
+                    if k % size:
+                        self.count_bytes(x, k, size)
+                if not size or any(k % size for _, k in rest):
+                    raise Unknown('arithmetic on a pointer')
+                at, off = divmod(off, size)
+                index = const(at, 64)
+                for x, k in rest:
+                    index = binary('add', binary('mul', as_int(x), const(k // size, 64)), index)
+                base = E('at', (base, index, of), 64, False, Type('ptr', of=of))
             return 'ref', base, of, off
         if t.kind == 'array' and (off >= 4 * self.p.w or rest):
             size = self.s.measure(t.of)[0]
@@ -1383,10 +1619,7 @@ class Lifter:
             index = const(at, 32)
             for x, k in rest:
                 if k % size:
-                    at = x.a.get('at') if x.op == 'phi' and isinstance(x.a, dict) else None
-                    if at and x.w == 64 and k > 0 and size % k == 0 and (*at, 'scaled') not in self.banned and self.hints.setdefault(at, {}).get('scaled') != size // k:
-                        self.hints[at]['scaled'] = size // k              # a loop that counts bytes, not elements
-                        self.changed = True
+                    self.count_bytes(x, k, size)
                     raise Unknown('an array index of another size')
                 i = as_int(x)
                 i = real(i.a[0]) if i.op in ('zx', 'sx') and i.a[0].w == 32 else tr(i, 32)
@@ -1405,6 +1638,13 @@ class Lifter:
             if not k.value:
                 return 'obj', base, k, off
         return 'obj', base, None, off
+
+    def count_bytes(self, x, k, size):
+        """A loop that counts bytes, not elements: the next pass knows."""
+        at = x.a.get('at') if x.op == 'phi' and isinstance(x.a, dict) else None
+        if at and x.w == 64 and k > 0 and size % k == 0 and (*at, 'scaled') not in self.banned and self.hints.setdefault(at, {}).get('scaled') != size // k:
+            self.hints[at]['scaled'] = size // k
+            self.changed = True
 
     def cells(self, kind, x, y):
         """[(offset, size, path, type)] of what can be read at a place."""
@@ -1453,6 +1693,8 @@ class Lifter:
                 return const(2, 8)
             if off == self.at['statics'] + w and n == w and x.t.kind == 'inst':
                 return E('rgctx', (self.m.image_of[x.t.index], self.m.types[x.t.index].token, x.t.args, ()), 64)
+            if n == 4 and off == self.r.size_at and x.t.value and x.t.kind in ('prim', 'def', 'inst') and not self.open_type(x.t):
+                return const(2 * w + self.s.measure(x.t)[0], 32)
             if n <= 4 and off == self.at['ready'] or off >= self.at['ready'] and n <= 4 and off < self.at['ready'] + 12:
                 return const(1, 8 * n)
             return E('kfield', (x, off), 8 * n)
@@ -1492,6 +1734,10 @@ class Lifter:
                 raise Unknown('the head of an array')
         if kind == 'obj' and x.t == prim('string') and off == 2 * w and n == 4:
             return self.emit(E('call', (self.library('System.String', 'get_Length'), Type('def', 'System.String', self.p.find['System.String']), (), (x,), False), 32, False, INT))
+        if kind == 'obj' and x.op == 'boxed' and off == 2 * w:                       # a number that was boxed for a call and is taken out again
+            box = real(x.a[0])
+            if box.op == 'box' and self.s.simple(box.t) and 8 * n <= self.natural(box.t)[0]:
+                return tr(as_int(box.a[0]), 8 * n)
         if kind == 'obj' and off >= 2 * w and self.unboxed.get(self.key(x)) is not None:
             t = self.unboxed[self.key(x)]
             kind, x, y, off = 'unboxed', E('unbox', (x, t), 64), t, off - 2 * w
@@ -1584,10 +1830,43 @@ class Lifter:
             got = got and {real(binary(x.op, const(v, x.w), x.a[1])).a for v in got}
         return got if got and len(got) <= 6 else None
 
+    def stack_choice(self, e, off, n):
+        """What lies at one of several places on the stack, one for each way that led here, when nothing was written to them since."""
+        got = []
+        for q, x in e.a['args']:
+            at, parts = real(x).a + off, []
+            if self.housed and any(self.home(at + o, 4) for o in range(0, n, 4)) or at % 4 or n not in (4, 8):
+                return None
+            for o in range(0, n, 4):
+                now, then = self.get(('s', at + o)), self.get(('s', at + o), q)
+                if now is not then and not (now.op == 'phi' and now.block is e.block and isinstance(now.a, dict) and now.a['at'][1] == ('s', at + o)
+                                            and now.a['kind'] == 'whole' and any(w is q and real(v) is then for w, v in now.a['args'])):
+                    return None
+                parts.append(then)
+            v = parts[0] if n == 4 else join(*parts)
+            if v.op == 'undef':
+                return None
+            got.append((q, v))
+        if len({v.f for _, v in got if v.op != 'const'}) > 1:
+            return None
+        if any(v.f for _, v in got):
+            got = [(q, as_float(v)) for q, v in got]
+        ts = [v.t for _, v in got]
+        r = E('phi', {'at': (e.block.index, ('at', *e.a['at'], off)), 'of': (), 'kind': 'whole', 'args': got}, 8 * n, any(v.f for _, v in got))
+        if all(t is not None for t in ts):
+            r.t = functools.reduce(self.s.common, ts) if all(self.s.reference(t) for t in ts) else ts[0] if len(set(ts)) == 1 else None
+        r.block = e.block
+        self.phis.append(r)
+        return r
+
     def spread(self, e, off, n):
         """Memory at an address that was chosen before: the choice of what is there."""
         rows = e.a['args']
-        if not rows or not all(real(x).op == 'const' for _, x in rows) or e.block.waiting.get(e.a['at'][1]) is e:
+        if not rows or e.block.waiting.get(e.a['at'][1]) is e:
+            return None
+        if all(real(x).op == 'sp' and isinstance(real(x).a, int) for _, x in rows):
+            return self.stack_choice(e, off, n)
+        if not all(real(x).op == 'const' for _, x in rows):
             return None
         got = [(q, self.fixed_load(real(x).a + off & mc.MASK[64], n)) for q, x in rows]
         ts = [v.t for _, v in got]
@@ -1749,6 +2028,27 @@ class Lifter:
             return self.slice(self.home_read(home, big), at - big[0], n, big[1])
         return E('undef', ('s', off), 8 * n)
 
+    def settle_down(self, at):
+        """A number or object on the stack that changes while a try block runs: a variable, so that its handler sees the last value."""
+        rows = [(off, n, v) for _, off, n, v in self.stores if off < at + 4 and at < off + n]
+        if len({(off, n) for off, n, _ in rows}) != 1:
+            return
+        off, n, ts = rows[0][0], rows[0][1], [v.t for _, _, v in rows if v.t is not None and not isc(v, 0)]
+        if off in self.homes or off in self.homeless or any(off < o + self.s.measure(u)[0] and o < off + n for o, u in self.homes.items()):
+            return
+        if n == self.p.w and ts and all(self.s.reference(t) and not t.byref for t in ts):
+            if any(v.t is None and not isc(v, 0) for _, _, v in rows):
+                return
+            t = functools.reduce(self.s.common, ts)
+        elif any(self.s.reference(t) or self.s.pointer(t) or t.byref or self.s.struct(t) for t in ts):
+            return
+        else:
+            t = next((x for x in ts if self.s.measure(x)[0] == n), None)
+            if t is None:
+                floats = all(v.f or v.op in ('const', 'fconst') for _, _, v in rows) and any(v.f for _, _, v in rows)
+                t = prim({(8, True): 'double', (4, True): 'float', (8, False): 'long', (4, False): 'int', (2, False): 'short', (1, False): 'byte'}.get((n, floats), 'int'))
+        self.homes[off] = t
+
     def home_store(self, home, off, v, n):
         o, t, var = home
         at, size = off - o, self.s.measure(t)[0]
@@ -1776,7 +2076,7 @@ class Lifter:
 
     def join_stores(self):
         """Fields of a struct written one after the other out of one value: the struct as a whole."""
-        kind, x, y, path, _ = self.b.stmts[-1].a
+        kind, x, y, path, _ = next(q for q in reversed(self.b.stmts) if q.op == 'store').a
         for cut in range(len(path)):
             t = path[cut][1]
             leaves = self.s.leaves(t) if t.value else ()
@@ -1854,7 +2154,7 @@ class Lifter:
             return self.home_store(home, off, v, n)
         d = self.b.defs
         if self.trys:
-            self.stores.append((self.b, off, n))
+            self.stores.append((self.b, off, n, real(v)))
         if n == 8 and off % 4 == 0:
             d[('s', off)], d[('s', off + 4)] = low(v), high(v)
         elif n == 4 and off % 4 == 0:
@@ -2020,6 +2320,8 @@ class Lifter:
                 return None
             while slot.op in ('zx', 'tr'):
                 slot = real(slot.a[0])
+            if slot.op != 'const' and self.nil(slot):                          # the register was just compared with zero
+                slot = const(0)
             if slot.op != 'const' or slot.a > 0xfff:
                 continue
             if x.op == 'klass' and x.t.kind in ('def', 'inst') and self.m.types[x.t.index].flags & 0x20 and hex(self.at['interfaces']) in text:
@@ -2069,7 +2371,7 @@ class Lifter:
         while i is not None and shown:
             shown = self.m.types[i].flags & 7 in (1, 2)
             i = self.p.outer.get(i)
-        return not shown, old, k
+        return 0 if shown else 1 if image is self.m.image_of[self.d.declaring] else 2, old, k
 
     def told(self, k):
         """The forms of a generic method that the lookup tables of this one mention."""
@@ -2083,6 +2385,50 @@ class Lifter:
                 if u is not None and u[0] == 'method' and u[1][0] == k:
                     out[self.key_of(u)] = (k, *self.p.spec(u[1][1])[1:])
         return list(out.values())
+
+    def kinds_at(self, ptr):
+        """The structs that begin at an address, or None when what lies there does not say."""
+        try:
+            kind, x, y, off = self.place(ptr)
+            if kind == 'stack':
+                if not isinstance(off, int) or off % 4 or self.housed and self.home(off, 4):
+                    h = self.housed and self.home(off, 4)
+                    return {h[1]} if h and h[0] == off else None
+                v = real(self.get(('s', off)))
+                while v.op in ('lo', 'tr', 'zx', 'float', 'bits'):
+                    v = real(v.a[0])
+                if v.op not in ('part', 'load') or v.op == 'load' and v.a[0] == 'elem' and not v.a[3]:
+                    return None
+                path, root, at = v.a[-1], v.a[0].t if v.op == 'part' else self.root_type(v.a), 0
+            elif kind not in ('obj', 'ref', 'statics', 'elem', 'local', 'unboxed') or kind == 'ref' and y is None:
+                return None
+            else:
+                got = next(((o, path) for o, _, path, _ in self.cells(kind, x, y) if o == off), None)
+                if got is None:
+                    return None
+                path, root, at = got[1], self.root_type((kind, x, y, got[1])), 0
+        except Unknown:
+            return None
+        out = set()
+        for i in range(len(path) + 1):                                   # the struct that field i lies in, if nothing lies before the field
+            t = path[i][1] if i < len(path) else None
+            if t is not None and self.s.struct(t) and next((o for o, _, p, _ in self.s.leaves(t) if p == path[i:]), 1) == 0:
+                out.add(t)
+        return out or None
+
+    def given(self, k):
+        """True when a struct that a method takes by address is one of that very type."""
+        _, ts, back = self.signature(k)
+        places, _ = self.conv.arguments(ts, back)
+        for t, at in zip(ts, places):
+            if self.s.struct(t) and at[0][0] == 'by':
+                try:
+                    there = self.kinds_at(self.read(at[0][2]))
+                except Unknown:
+                    continue
+                if there and t in there:
+                    return True
+        return False
 
     def looks(self, k):
         """False when an argument is plainly of another type than the method takes."""
@@ -2110,6 +2456,21 @@ class Lifter:
                 return False
         return True
 
+    def misfit(self, t, at):
+        """An argument that cannot be of this type: the address of something on the stack where an object or a number belongs."""
+        if self.s.struct(t) or self.s.pointer(t) or t.byref or at[0][2][0] != 'r' or t.name in ('System.IntPtr', 'System.UIntPtr') or t.kind == 'var':
+            return False
+        try:
+            v = self.read(at[0][2])
+            if v.op != 'sp' or not isinstance(v.a, int):
+                return False
+            if self.s.reference(t):                                        # a value boxed on the stack is an object too
+                k = real(self.stack_load(v.a, 8))
+                return not (k.op == 'klass' and k.t is not None and k.t.value and (t.name in ('object', 'System.Object') or self.s.derives(k.t, t)))
+        except Unknown:
+            return False
+        return self.s.simple(t) is not None
+
     def choose(self, rows):
         """Which of the methods that share this code is meant: the last argument says so, or the object it is called on."""
         fits, hidden = [], []
@@ -2122,6 +2483,8 @@ class Lifter:
             d, cls, own = self.p.spec(spec) if spec is not None else (k, (), ())
             owner, ts, back = self.signature(k, cls, own)
             places, _ = self.conv.arguments([*ts, prim('System.IntPtr')], back)
+            if self.conv.stack == 'rsp' and any(self.misfit(t, at) for t, at in zip(ts, places)):
+                continue
             try:
                 mark = self.read(places[-1][0][2])
             except Unknown:
@@ -2138,22 +2501,39 @@ class Lifter:
             else:
                 hidden.append((k, cls, own))
         if len(fits) > 1:
-            better = []
+            better, maybe = [], []
             for k, cls, own in fits:
                 owner, ts, _ = self.signature(k)
                 if self.m.methods[k].flags & 0x10:
                     continue
                 o = self.read(self.conv.arguments(ts, self.signature(k)[2])[0][0][0][2])
+                t = real(o.a[0]).t if o.op == 'boxed' and real(o.a[0]).op == 'box' else o.t
+                there = self.kinds_at(o) if owner.value and (o.t is None or self.s.pointer(o.t)) else None
+                if there is not None:
+                    if owner in there:
+                        better.append((k, cls, own))
+                    continue
+                if not owner.value and t is not None and (t.name in ('object', 'System.Object') or self.s.reference(t) and self.s.derives(owner, t)):
+                    maybe.append((k, cls, own))                          # nothing speaks against it
+                if o.op == 'boxed' and t is not None and self.s.derives(t, owner):
+                    better.append((k, cls, own))
+                    continue
                 if o.op == 'sp' and isinstance(o.a, int) and self.housed:
                     h = self.home(o.a, 1)
                     if h and h[0] == o.a and h[1] == owner:
                         better.append((k, cls, own))
                 elif o.t is not None and (o.t.plain() == owner or self.s.reference(o.t) and self.s.derives(o.t, owner)):
                     better.append((k, cls, own))
-            fits = better or [f for f in fits if self.m.methods[f[0]].flags & 0x10]
+            fits = better or maybe or [f for f in fits if self.m.methods[f[0]].flags & 0x10]
             if len(fits) > 1:                                              # the linker keeps one copy of equal code: any of these does the same
                 fits = sorted((f for f in fits if self.looks(f[0])), key=lambda f: self.rank(f[0]))
                 kinds = {self.signature(f[0])[2] for f in fits}
+                if len(kinds) > 1:                                         # structs of the same shape: what the argument is taken from tells them apart
+                    sure = [f for f in fits if self.given(f[0])]
+                    fits = sure or fits
+                    kinds = {self.signature(f[0])[2] for f in fits}
+                    if all(self.s.struct(t) for t in kinds) and len({tuple((o, n, self.natural(x)) for o, n, _, x in self.s.leaves(t)) for t in kinds}) == 1:
+                        kinds = {self.signature(fits[0][0])[2]}              # the same numbers in the same places
                 if len(kinds) > 1 and (not all(self.s.simple(t) for t in kinds) or len({self.natural(t) for t in kinds}) > 1):
                     raise Unknown(f'code shared by {len(rows)} methods')
                 self.same_code += len(fits) > 1
@@ -2209,8 +2589,9 @@ class Lifter:
                 return self.invoke(*k, False)
             try:
                 k = self.choose(rows)
-            except Unknown:
+            except Unknown as e:
                 if not self.follow(target.a):
+                    self.look_into(target.a, str(e))
                     raise
                 return self.b.defs.get(self.conv.result[0])
             return self.invoke(*k, False)
@@ -2234,9 +2615,13 @@ class Lifter:
                 raise Unknown('a call through a delegate of unknown type')
             self.delegate = o
             return self.invoke(k, o.t.args, (), True, this=o)
+        if target.op == 'kfield' and self.generic_virtual(target):
+            return None
         if target.op in ('kfield', 'phi'):
             if self.interface(target):
                 return None
+        if target.op in ('kfield', 'phi', 'code') and self.conv.stack == 'rsp':
+            self.by_ways([(target, 1)], 'a call to a computed address', True)
         raise Unknown(f'a call to a computed address ({target.op})')
 
     def either(self, t, slot, terms):
@@ -2314,6 +2699,24 @@ class Lifter:
             cls = t.args
         return k, cls, ()
 
+    def generic_virtual(self, target):
+        """A virtual call of a generic method: the runtime is asked for the one that belongs to the object."""
+        found = real(target.a[0])
+        if found.op != 'helper' or target.a[1] != 0 or any(target.a[2:]):
+            return False
+        x, y = (real(v) for v in found.a[1][:2])
+        for mark, o in ((y, x), (x, y)):                                       # through the method table, through an interface
+            if mark.op == 'usage' and mark.a[0] == 'method' and mark.a[1][1] is not None:
+                k, cls, own = self.p.spec(mark.a[1][1])
+                d = self.m.methods[k]
+                through = bool(self.m.types[d.declaring].flags & 0x20)
+                if not own or not d.flags & 0x40 or through != (mark is x) or not through and not (o.op == 'kfield' and real(o.a[0]).op == 'objklass'):
+                    return False
+                found.op = 'helped'
+                self.invoke(k, cls, own, True)
+                return True
+        return False
+
     def interface(self, target):
         """A call through an interface: the slow way to find the method names object, interface and slot."""
         seen, todo, found = set(), [target], None
@@ -2383,6 +2786,14 @@ class Lifter:
             self.emit(E('begin', (first, k, owner, own, tuple(args[1:])), 0))
             self.clobber()
             return None
+        if name == 'CreateString' and owner.name in ('System.String', 'string') and len(args) > 1:    # what `new string(…)` is made of
+            want = [self.s.regular(t) for t in ts[1:]]
+            for q in self.methods_of(owner):
+                if self.m.string(self.m.methods[q].name) == '.ctor' and [self.s.regular(t) for t in self.signature(q, (), ())[1][1:]] == want:
+                    e = self.emit(E('newobj', (q, owner, tuple(args[1:])), 64, False, back))
+                    self.clobber()
+                    self.deliver(e, back)
+                    return e
         w, f = self.natural(back) if not self.s.struct(back) else (0, False)
         e = self.emit(E('call', (k, owner, own, tuple(args), virtual), 0 if back.name == 'void' and back.kind == 'prim' else w, f, back))
         self.clobber()
@@ -2453,9 +2864,9 @@ class Lifter:
         if kind in ('obj', 'statics'):
             i = y or x.t
             rows = self.s.fields(i) if kind == 'obj' else [(o, path[0][0], None) for o, _, path, _ in self.s.statics(i)]
-            nodes = [n for o, f, _ in rows for n in self.nodes(self.x_type(f, i), ((f, self.s.owner(i, f)),), o)]
+            nodes = [n for o, f, _ in rows if o <= off for n in self.nodes(self.x_type(f, i), ((f, self.s.owner(i, f)),), o, off)]
         else:
-            nodes = list(self.nodes(x.t.of if kind == 'elem' else y, (), 0))
+            nodes = self.nodes(x.t.of if kind == 'elem' else y, (), 0, off)
         for o, path, u in nodes:
             if o == off and self.s.regular(u) == self.s.regular(t):
                 return E('addr', (kind, x, y, path), 64, False, t)
@@ -2476,9 +2887,9 @@ class Lifter:
             if kind in ('obj', 'statics'):
                 i = y or x.t
                 rows = self.s.fields(i) if kind == 'obj' else [(o, path[0][0], None) for o, _, path, _ in self.s.statics(i)]
-                nodes = [n for o, f, _ in rows for n in self.nodes(self.x_type(f, i), ((f, self.s.owner(i, f)),), o)]
+                nodes = [n for o, f, _ in rows if o <= off for n in self.nodes(self.x_type(f, i), ((f, self.s.owner(i, f)),), o, off)]
             else:
-                nodes = self.nodes(x.t.of if kind == 'elem' else y, (), 0)
+                nodes = self.nodes(x.t.of if kind == 'elem' else y, (), 0, off)
             out = [(self.s.measure(u)[0], u, off - o) for o, _, u in nodes if o <= off and off + n <= o + self.s.measure(u)[0]]
         except Unknown:
             return []
@@ -2535,12 +2946,14 @@ class Lifter:
         owner = self.s.owner(i, f)
         return self.s.put(self.p.type(self.m.fields[f].type), owner.args)
 
-    def nodes(self, t, path, at):
-        """Everything that lies in a value: itself, its parts, their parts."""
-        yield at, path, t
-        if self.s.struct(t):
-            for o, f, x in self.s.fields(t):
-                yield from self.nodes(x, (*path, (f, t)), at + o)
+    def nodes(self, t, path, at, off):
+        """What covers one offset in a value: itself, its parts, their parts."""
+        if at == off or at < off < at + self.s.measure(t)[0]:
+            yield at, path, t
+            if self.s.struct(t):
+                for o, f, x in self.s.fields(t):
+                    if at + o <= off:
+                        yield from self.nodes(x, (*path, (f, t)), at + o, off)
 
     def deliver(self, e, back):
         """Put a call's result where the caller finds it."""
@@ -2575,6 +2988,18 @@ class Lifter:
                 self.b.defs[r] = E('undef', r)
         self.b.defs['flags'] = E('undef', 'flags')
 
+    def look_into(self, a, reason):
+        """Raises Open when a function is to be read in place of its call."""
+        a = self.r.thunk(a)
+        if a not in self.shut:
+            self.opaque.add(a)
+            if self.opening:
+                raise Open(reason, self.b, self.step_no, a, self.pushed == 0)
+
+    def open_up(self, b, i, a, tail):
+        """Only where a call is the same as a jump there and back."""
+        return False
+
     def helper(self, a):
         """A function of the runtime whose meaning is not known (yet)."""
         args = [self.get(r) for r in self.conv.ints[:4]]
@@ -2583,7 +3008,32 @@ class Lifter:
             self.r.role[a] = 'barrier'                                   # it follows a write and is given its address and value: the garbage collector's note
             self.clobber()
             return None
+        got = self.type_by_name(args)
+        if got is not None:
+            return got
+        self.look_into(a, f'a function of the runtime at {a:#x}')
         e = self.emit(E('helper', (a, tuple(args)), 64))
+        self.clobber()
+        self.b.defs[self.conv.result[0]] = e
+        return e
+
+    def type_by_name(self, args):
+        """Type.GetType(name): the runtime calls it itself, to look in the calling assembly first."""
+        f = real(args[0])
+        if f.op != 'usage' or f.a[0] != 'method' or f.a[1][1] is not None:
+            return None
+        k = f.a[1][0]
+        d = self.m.methods[k]
+        n = d.parameterCount
+        if self.p.full[d.declaring] != 'System.Type' or self.m.string(d.name) != 'GetType' or not 1 <= n <= 2 or not d.flags & 0x10:
+            return None
+        me = real(args[n + 1])
+        if me.op != 'usage' or me.a[0] != 'method' or self.m.methods[me.a[1][0]].declaring < 0:
+            return None
+        owner, ts, back = self.signature(k)
+        if any(t != u for t, u in zip(ts, (prim('string'), prim('bool')))):
+            return None
+        e = self.emit(E('call', (k, owner, (), tuple(self.typed(tr(v, 8) if t == prim('bool') else v, t) for v, t in zip(args[1:], ts)), False), 64, False, back))
         self.clobber()
         self.b.defs[self.conv.result[0]] = e
         return e
@@ -2603,6 +3053,35 @@ class Lifter:
             self.clobber()
             if role == 'metadata' and arg[0].op == 'const' and arg[0].a in self.p.usages:      # some callers use what it returns
                 self.b.defs[self.conv.result[0]] = self.fixed_load(arg[0].a, 8)
+            return None
+        if role == 'fill':
+            to, n = real(arg[0]), real(arg[2])
+            if to.op != 'sp' or not isinstance(to.a, int) or not isc(n) or not 0 < n.a <= 4096 or not isc(tr(real(arg[1]), 8), 0) or n.a % 4 or to.a % 4:
+                raise Unknown('memory filled with one value')
+            for o in range(0, n.a, 4):
+                self.stack_store(to.a + o, const(0, 32), 4)
+            self.clobber()
+            self.b.defs[self.conv.result[0]] = to
+            return None
+        if role == 'copy':
+            self.copied(real(arg[0]), real(arg[1]), real(arg[2]))
+            self.clobber()
+            self.b.defs[self.conv.result[0]] = arg[0]
+            return None
+        if role == 'nullable' and arg[1].op == 'klass' and arg[1].t.value:
+            t = Type('inst', 'System.Nullable`1', self.p.find['System.Nullable`1'], (arg[1].t,), value=True)
+            e = self.emit(E('cast', (arg[0],), 0, False, t))
+            for o, n, path, x in self.s.leaves(t):
+                w, f = self.natural(x)
+                self.store(binary('add', arg[2], const(o)), E('part', (e, path), w, f, x), n)
+            self.clobber()
+            return None
+        if role == 'box' and arg[0].op == 'phi' and self.conv.stack == 'rsp':
+            self.by_ways([(arg[0], 1)], 'boxing of one of several types', True)
+        if role == 'round':
+            v = self.single('xmm0')
+            self.clobber()
+            self.set_single('xmm0', E('f2f', (E('math', ('Round', E('f2f', (v,), 64, True)), 64, True),), 32, True), True)
             return None
         if role == 'new' and arg[0].op == 'klass':
             e = self.emit(E('new', (arg[0].t,), 64, False, arg[0].t))
@@ -2652,6 +3131,35 @@ class Lifter:
         self.clobber()
         self.b.defs[self.conv.result[0]] = e
         return e
+
+    def open_type(self, t):
+        return t.kind == 'var' or any(map(self.open_type, t.args)) or t.of is not None and self.open_type(t.of)
+
+    def copied(self, to, of, n):
+        """A struct copied by the C library."""
+        if not isc(n) or not 0 < n.a <= 1 << 14:
+            raise Unknown('a copy of unknown size')
+        t = None
+        for ptr in (of, to):
+            kind, x, y, off = self.place(ptr)
+            if kind == 'stack' or t is not None:
+                continue
+            for o, _, path, _ in self.cells(kind, x, y):
+                if o == off:
+                    root = [self.root_type((kind, x, y, ()))] if off == 0 and kind in ('local', 'elem', 'ref') else []
+                    t = next((u for u in [*root, *(p[1] for p in path)] if u is not None and self.s.struct(u) and self.s.measure(u)[0] == n.a), None)
+                    break
+        if t is None:
+            if n.a % 4:
+                raise Unknown('a copy of something unknown')
+            rows = [(o, self.load(binary('add', of, const(o)), 4)) for o in range(0, n.a, 4)]
+            for o, v in rows:
+                self.store(binary('add', to, const(o)), v, 4)
+            return
+        v = self.struct_at(of, t)
+        for o, size, path, x in self.s.leaves(t):
+            w, f = self.natural(x)
+            self.store(binary('add', to, const(o)), self.inner(v, path) if v.op == 'make' else E('part', (v, path), w, f, x), size)
 
     def exchange(self, arg, a):
         """Interlocked.CompareExchange: the runtime's own function is called in its place."""
@@ -2793,6 +3301,8 @@ class Lifter:
             else:
                 w, f = self.natural(t)
                 e = E('param', n, w, f, t)
+                if n == 0:
+                    self.it = e
                 self.arrive(b, at[0][2], sx(e, 32) if w < 32 and self.s.simple(t) in SIGNED else e)
 
     def arrive(self, b, where, v):
@@ -2832,6 +3342,112 @@ class Lifter:
         for b in self.blocks:
             for q in [q for q in b.stmts if q.op == 'newobj'] if b.index in self.reached else ():
                 self.iterator(b, q)
+            for q in b.stmts if b.index in self.reached else ():
+                if q.op == 'call' and self.m.methods[q.a[0]].flags & 0x2000:
+                    ts = self.signature(q.a[0], q.a[1].args, q.a[2])[1]
+                    q.a = (*q.a[:3], tuple(self.managed_form(v, t) for v, t in zip(q.a[3], ts)), *q.a[4:])
+        self.merged()
+        if not self.raw and not self.static and not self.me.value and self.m.string(self.d.name) == '.ctor':
+            self.base()
+        here, seen = (self.b, self.seq), set()
+        for b in self.blocks:
+            if b.index in self.reached:
+                rows = [(q, q.seq) for q in b.stmts] + [(e, max((q.seq for q in b.stmts), default=0) + 1) for e in b.term[1:2] if isinstance(e, E)]
+                for q, at in rows:
+                    for e in list(self.values_in(q, seen)):
+                        if e.op == 'make':
+                            self.b, self.seq = b, at
+                            e.a = e.a[0], tuple(self.whole_fields(*e.a))
+        self.b, self.seq = here
+
+    def values_in(self, e, seen):
+        """A value and what it is made of, the parts first."""
+        todo = [(real(e), False)]
+        while todo:
+            x, ready = todo.pop()
+            if ready:
+                yield x
+                continue
+            if id(x) in seen:
+                continue
+            seen.add(id(x))
+            todo.append((x, True))
+            if x.op == 'make':
+                more = [v for _, v in x.a[1]]
+            elif x.op == 'phi':
+                more = [v for _, v in x.a['args']] if isinstance(x.a, dict) else []
+            else:
+                more = [w for v in (x.a if isinstance(x.a, tuple) else ()) for w in (v if isinstance(v, tuple) else (v,))]
+            todo += [(real(v), False) for v in more if isinstance(v, E)]
+
+    def whole_fields(self, t, rows):
+        """The parts of a struct, with those structs in it as one part that were taken over whole."""
+        by = {}
+        for path, v in rows:
+            by.setdefault(path[:1], []).append((path[1:], v))
+        for p, below in by.items():
+            if len(below) > 1 and all(q for q, _ in below):
+                x = self.type_of_path(t, p)
+                e = self.build(x, below)
+                if e.op != 'make':
+                    yield p, e
+                    continue
+                below = self.whole_fields(x, below)
+            for q, v in below:
+                yield (*p, *q), v
+
+    def managed_form(self, v, t):
+        """What C# passes to native code where the machine code passes the place of its contents: null, or the first element."""
+        e = real(v)
+        off = 4 * self.p.w if t.kind == 'array' else 2 * self.p.w + 4 if t == prim('string') else None
+        if off is None or e.op not in ('select', 'phi'):
+            return v
+        if e.op == 'select':
+            c, rows = real(e.a[0]), [(None, real(x)) for x in e.a[1:3]]
+        else:
+            rows = [(b, real(x)) for b, x in e.a['args']]
+        inner = [x for _, x in rows if not isc(x, 0)]
+        if len(inner) not in (1, len(rows) - 1) or any(x.op != 'add' or not isc(real(x.a[1]), off) for x in inner) or not inner:
+            return v
+        whole = real(inner[0].a[0])
+        if whole.t is None or whole.t.kind != t.kind or any(not self.equal(x.a[0], whole) for x in inner):
+            return v
+        if e.op == 'select':
+            fits = c.op == 'cmp' and self.equal(c.a[1], whole) and isc(real(c.a[2]), 0) and c.a[0] == ('eq' if isc(rows[0][1], 0) else 'ne')
+        else:
+            fits = all(not isc(x, 0) or self.nil(whole, b, e.block) for b, x in rows)
+        return whole if fits else v
+
+    def base(self):
+        """The constructor of the base class, when it was folded into this one."""
+        up, first = self.s.parent(self.me), self.blocks[0]
+        named = lambda q: q.op == 'call' and self.m.string(self.m.methods[q.a[0]].name) == '.ctor' and real(q.a[3][0]).op == 'param' and real(q.a[3][0]).a == 0
+        if up is None or up.name in ('object', 'System.Object') or any(named(q) for b in self.blocks if b.index in self.reached for q in b.stmts):
+            return
+        rows, best = self.onwards(first), None
+        for k in self.methods_of(up):
+            if self.m.string(self.m.methods[k].name) == '.ctor':
+                got = self.matched(self.it, k)
+                if got and (best is None or (len(got[1]), -len(got[0])) > (len(best[2]), -len(best[1]))):
+                    best = (k, *got)
+        if best is None:
+            return
+        k, args, used = best
+        n = E('call', (k, up, (), (self.it, *args), False), 0, False, prim('void'))
+        if not used:
+            n.block, n.seq = first, 0
+            first.stmts.insert(0, n)
+            return
+        at = max(i for i, (_, q) in enumerate(rows) if any(q is u for u in used))
+        paths = [u.a[3] for u in used if u.op == 'store']
+        if any(q.op == 'load' and q.a[0] == 'obj' and real(q.a[1]) is self.it and any(p[:len(q.a[3])] == q.a[3][:len(p)] for p in paths) for _, q in rows[:at]):
+            return                                                        # something looked at them before all was done
+        b, last = rows[at]
+        n.block, n.seq = b, last.seq
+        b.stmts[b.stmts.index(last)] = n
+        for b, q in rows:
+            if q is not last and any(q is u for u in used):
+                b.stmts.remove(q)
 
     def iterator(self, b, n):
         """A method that only makes its iterator, folded into its caller: turn it back into the call."""
@@ -2945,12 +3561,16 @@ class Lifter:
         if k not in table:
             table[k] = None
             try:
-                x = type(self)(self.p, self.s, self.r).lift(k)
+                x = type(self)(self.p, self.s, self.r)
+                x.raw = True
+                x.lift(k)
                 blocks = [b for b in x.blocks if b.index in x.reached]
                 if all(b.term[0] in ('jump', 'return') for b in blocks):
-                    out, b = [], x.blocks[0]
+                    out, b, flow = [], x.blocks[0], self.r.__dict__.setdefault('flow', {}).setdefault(k, {})
                     while len(out) < 400:
                         out += [q for q in b.stmts if q.op not in ('load', 'same')]
+                        for q in b.stmts:
+                            flow[id(q)] = len(flow)
                         if b.term[0] != 'jump':
                             break
                         b = b.term[1]
@@ -2983,20 +3603,59 @@ class Lifter:
 
     def matched(self, e, k):
         """(arguments, statements it stands for) when this constructor explains what was done to a new object."""
-        body, b = self.contents(k), e.block
+        body, b = self.contents(k), self.blocks[0] if e.op == 'param' else e.block
         if body is None:
             return None
-        bound, made, used = {}, {}, []
-        final = {q.a[3]: q for q in body if q.op == 'store' and q.a[0] == 'obj'}
+        bound, made, used, looked = {}, {}, [], []
+        flow = self.r.flow[k]
+        on_it = lambda q: q.a[0] == 'obj' and real(q.a[1]).op == 'param' and real(q.a[1]).a == 0
+        final = {q.a[3]: q for q in body if q.op == 'store' and on_it(q)}
         stmts = [q for _, q in self.onwards(b)]
-        start = at = stmts.index(e) + 1
+        place = {id(q): i for i, q in enumerate(stmts)}
+        start = at = stmts.index(e) + 1 if e.op != 'param' else 0
         mine = {}
         for q in stmts[start:]:
             if q.op == 'store' and q.a[0] == 'obj' and real(q.a[1]) is e:
                 mine.setdefault(q.a[3], []).append(q)
 
+        def kept(p):
+            """What the constructor itself put where it reads now."""
+            if p.op != 'load' or not (p.a[0] == 'local' or on_it(p)):
+                return None
+            rows = [q for q in body if q.op == 'store' and q.a[0] == p.a[0] and (q.a[1] == p.a[1] if p.a[0] == 'local' else on_it(q)) and (
+                q.a[3] == p.a[3][:len(q.a[3])] or p.a[3] == q.a[3][:len(p.a[3])])]
+            if len(rows) != 1 or rows[0].a[3] != p.a[3] or not flow.get(id(rows[0]), 1 << 30) < flow.get(id(p), -1):
+                return None
+            return real(rows[0].a[4])
+
+        def number(p, depth=0):
+            p = real(p)
+            if p.op == 'const':
+                return p.a
+            if p.op == 'load':
+                v = kept(p)
+                return None if v is None else number(v, depth + 1)
+            if p.op in ('add', 'sub', 'mul') and depth < 8:
+                x, y = (number(q, depth + 1) for q in p.a)
+                if x is not None and y is not None:
+                    return (x + y if p.op == 'add' else x - y if p.op == 'sub' else x * y) & (1 << p.w) - 1
+            return None
+
         def same(p, v, depth=0):
             p, v = real(p), real(v)
+            if p.op == 'load':
+                keep = dict(bound)
+                if v.op == 'load' and p.t == v.t and p.w == v.w and p.f == v.f and place.get(id(v), -1) >= start and depth < 9 and p.a[0] != 'local' and parts(p.a, v.a, depth):
+                    looked.append(v)
+                    return True
+                bound.clear()
+                bound.update(keep)
+                p = kept(p)
+                return p is not None and depth < 9 and same(p, v, depth + 1)
+            if v.op == 'const' and p.op in ('add', 'sub', 'mul') and p.w == v.w:
+                return number(p) == v.a
+            if p.op == 'len' and v.op == 'len':
+                return parts(p.a, v.a, depth + 1)
             if p.op == 'param':
                 if p.a == 0:
                     return v is e
@@ -3018,9 +3677,11 @@ class Lifter:
             return p == v
 
         for q in body:
-            if q.op == 'store':
-                if q.a[0] != 'obj' or not (real(q.a[1]).op == 'param' and real(q.a[1]).a == 0):
-                    return None
+            if q.op == 'len':
+                continue
+            if q.op == 'store' and q.a[0] == 'local' and not q.a[3]:
+                continue                                                # whoever reads it finds the value itself
+            if q.op == 'store' and on_it(q):
                 path, v = q.a[3], real(q.a[4])
                 if final[path] is not q:
                     continue
@@ -3036,19 +3697,19 @@ class Lifter:
                             continue
                 if hit is not None:
                     used.append(hit)
-                elif v.op not in ('const', 'fconst'):                  # an initial value may have been written over at once, an argument is needed
+                elif v.op not in ('const', 'fconst') or not any(p[:len(path)] == path[:len(p)] for p in mine):      # an initial value may have been written over at once, an argument is needed
                     return None
                 continue
-            if q.op not in ('call', 'newobj'):
+            if q.op not in ('call', 'newobj', 'newarr', 'box', 'boxed', 'store') or q.op == 'store' and q.a[0] == 'local':
                 return None
             base = q.op == 'call' and self.m.string(self.m.methods[q.a[0]].name) == '.ctor' and real(q.a[3][0]).op == 'param' and real(q.a[3][0]).a == 0
             if base and q.a[1].name == 'System.Object':
                 continue
-            want = ('begin', (q.a[0], q.a[1], q.a[2], q.a[3][1:])) if base else (q.op, q.a)
+            want = ('begin', (q.a[0], q.a[1], q.a[2], q.a[3][1:])) if base and e.op != 'param' else (q.op, q.a)
             for i in range(at, len(stmts)):
                 r, keep = stmts[i], dict(bound)
                 have = r.a[1:] if r.op == 'begin' else r.a
-                if r.op == want[0] and len(have) == len(want[1]) and (not base or real(r.a[0]) is e) and parts(want[1], have, 0):
+                if r.op == want[0] and (r.t == q.t or r.op not in ('newarr', 'box', 'store')) and len(have) == len(want[1]) and (not base or e.op == 'param' or real(r.a[0]) is e) and parts(want[1], have, 0):
                     made[id(q)] = r
                     used.append(r)
                     at = i + 1
@@ -3068,7 +3729,11 @@ class Lifter:
                 w, f = self.natural(t)                                  # it does not look at this one, so nobody knows what it was given
                 bound[i] = fconst(0.0, w) if f else const(0, w)
         if used:
-            stop = max(stmts.index(q) for q in used)
+            stop = max(place[id(q)] for q in used)
+            mine_too = {id(q) for q in used}
+            if looked and any(id(q) not in mine_too and (q.op in ('call', 'newobj', 'throw', 'helper') or q.op == 'store' and not (isinstance(q.a[1], E) and real(q.a[1]) is e) and (
+                    any(q.a[3][:len(v.a[3])] == v.a[3][:len(q.a[3])] for v in looked if v.a[0] == q.a[0]))) for q in stmts[min(place[id(v)] for v in looked):stop]):
+                return None                                             # something else happens between a value it reads and its end
             if any(q not in used and q.op not in ('load', 'begin') and self.mentions(q, e) and not (q.op == 'store' and real(q.a[1]) is e) for q in stmts[start:stop]):
                 return None
         return [bound[i + 1] for i in range(n)], used

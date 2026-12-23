@@ -15,6 +15,10 @@ class Unknown(Exception):
     """Something the reconstruction does not understand: the method keeps no body rather than a wrong one."""
 
 
+class TooLong(Unknown):
+    pass
+
+
 class Native(Exception):
     """What the runtime is told when it has to find a function of another library."""
     def __init__(self, library, name, form, chars, size, exact):
@@ -143,6 +147,9 @@ class Shapes:
             at = self.p.offsets(t.index)
             return rows + [(at.get(f, 0), f, x) for f, x in mine]
         end = 0 if t.value else max([o + self.measure(x)[0] for o, _, x in rows], default=2 * self.w)
+        if self.p.l.windows and rows:                              # there a class starts after the whole of its parent, not in the room that one leaves
+            wide = max([self.w, *(self.measure(x)[1] for _, _, x in rows)])
+            end = -(-end // wide) * wide
         for f, x in mine:                                         # generic types are laid out when they are first used, in order of declaration
             size, align = self.measure(x)
             end = -(-end // align) * align

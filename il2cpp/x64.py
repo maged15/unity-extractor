@@ -1,5 +1,5 @@
 """x86-64 instructions for the lifter."""
-import collections, re
+import collections, re, types
 
 import guards
 import machine as mc
@@ -153,6 +153,136 @@ class X64(Lifter):
             return blocks
         blocks = cut()
         self.arrange(self.enclose(cut, blocks, heads, a) if guard else blocks[a])
+        self.unroll()
+
+    def open_up(self, b, i, a, tail):
+        """Put the code of a small function in place of a call to it."""
+        code = self.r.code(a)
+        depth = self.nested.get(b, 0) + 1
+        if not code or len(code) > 200 or depth > 6 or len(self.blocks) > 700 or b.kind or b.end == ('stop',) or guards.of(self.p.l, self.r, a):
+            return False
+        at = {c[0]: j for j, c in enumerate(code)}
+        heads, ends, todo, reached = {a}, {}, [a], set()
+        while todo:
+            j = at.get(todo.pop())
+            if j is None:
+                return False
+            while code[j][0] not in reached:
+                pc, size, op, args = code[j]
+                reached.add(pc)
+                to = int(args, 16) if args.startswith('0x') else None
+                if op in JUMPS:
+                    if to not in at or pc + size not in at:
+                        return False
+                    ends[pc] = ('if', to, pc + size)
+                elif op == 'jmp':
+                    ends[pc] = ('jump', to) if to in at else ('away',)
+                elif op in ('ret', 'ud2', 'int3', 'hlt'):
+                    ends[pc] = ('back',) if op == 'ret' else ('stop',)
+                elif op == 'call' and to is not None and (to in self.r.endings or self.r.gone(to) or self.r.thrower(to)):
+                    ends[pc] = ('stop',)
+                if pc in ends:
+                    heads |= set(ends[pc][1:])
+                    todo += ends[pc][1:]
+                    break
+                j += 1
+                if j >= len(code):
+                    return False
+        new = {h: Block(h) for h in heads}
+        call = b.code[i]
+        rest = None
+        if not tail:
+            rest = Block(call[0] + call[1])
+            rest.code = b.code[i + 1:] or [(call[0] + call[1], 0, 'nop', '')]
+            rest.end, rest.next, rest.part = b.end, b.next, b.part
+        for h, q in new.items():
+            q.part, j = b.part, at[h]
+            while True:
+                c = code[j]
+                end = ends.get(c[0])
+                if end is None:
+                    q.code.append(c)
+                    j += 1
+                    if code[j][0] in heads:
+                        q.end, q.next = ('jump', code[j][0]), [new[code[j][0]]]
+                        break
+                    continue
+                q.end, q.next = end, [new[x] for x in end[1:]]
+                if end[0] in ('back', 'away') and not tail:
+                    q.code.append((c[0], 0, 'rise', ''))
+                    if end[0] == 'away':
+                        q.code.append((c[0], c[1], 'call', c[3]))
+                    q.end, q.next = ('jump', rest.at), [rest]
+                else:
+                    q.code.append(c)
+                    if tail and end[0] in ('back', 'away'):
+                        q.end = ('ret',) if end[0] == 'back' else ('tail', c[3])
+                break
+        b.code = [*b.code[:i], (call[0], 0, 'nop' if tail else 'dive', '')]
+        b.end, b.next = ('jump', a), [new[a]]
+        for q in (*new.values(), *([rest] if rest else ())):
+            self.nested[q] = depth if q is not rest else depth - 1
+            for t in self.trys:
+                if b in t.body:
+                    t.body.add(q)
+        self.throws, self.quiet, self.slot_cache = {}, set(), {}
+        self.arrange(self.blocks[0])
+        self.unroll()
+        return True
+
+    def unroll(self):
+        """Loops that copy a large struct piece by piece, a known number of times: one copy after the other."""
+        def sets(c, r):
+            return r in self.written(types.SimpleNamespace(code=[c]))
+
+        def rounds(b):
+            if b.end[0] != 'if' or len(b.next) != 2 or b not in b.next or b.kind or b.code[-1][2] != 'jne':
+                return None
+            i = next((i for i in range(len(b.code) - 2, -1, -1) if not b.code[i][2].startswith(('mov', 'lea', 'nop'))), None)
+            if i is None or not (b.code[i][2] == 'dec' or b.code[i][2] == 'sub' and operands(b.code[i][3])[1] == '1'):
+                return None
+            r = PART.get(operands(b.code[i][3])[0], (None,))[0]
+            rest = [c for j, c in enumerate(b.code[:-1]) if j != i]
+            if r is None or any(sets(c, r) or not c[2].startswith(('mov', 'lea', 'nop', 'add', 'sub')) for c in rest) or not any(vector(operands(c[3])[0]) for c in rest if c[3]):
+                return None
+            q = b
+            for _ in range(8):
+                before = [x for x in q.preds if x is not b]
+                if len(before) != 1:
+                    return None
+                q = before[0]
+                for c in reversed(q.code):
+                    if sets(c, r):
+                        a = operands(c[3])
+                        return int(a[1], 0) if c[2] == 'mov' and re.fullmatch(r'(0x)?[0-9a-f]+', a[1]) else None
+            return None
+        again = False
+        for b in self.blocks:
+            n = rounds(b)
+            if n is None or not 0 < n <= 64:
+                continue
+            out, last = next(x for x in b.next if x is not b), b
+            b.code, again = b.code[:-1], True
+            for _ in range(n - 1):
+                x = Block(b.at)
+                x.code, x.part = b.code, b.part
+                last.end, last.next = ('jump', b.at), [x]
+                if b in self.nested:
+                    self.nested[x] = self.nested[b]
+                for t in self.trys:
+                    if b in t.body:
+                        t.body.add(x)
+                last = x
+            last.end, last.next = ('jump', out.at), [out]
+        if again:
+            self.throws, self.quiet, self.slot_cache = {}, set(), {}
+            self.arrange(self.blocks[0])
+
+    def do_dive(self):
+        self.b.defs['rsp'] = binary('sub', self.get('rsp'), const(8))
+
+    def do_rise(self):
+        self.b.defs['rsp'] = binary('add', self.get('rsp'), const(8))
 
     def enclose(self, cut, blocks, heads, a):
         """Put the try blocks into the control flow: a block before each, which goes on to its code and to its handler."""
@@ -204,6 +334,8 @@ class X64(Lifter):
                 last = i
             if last is not None and last + 1 < len(b.code) and not b.part:
                 heads.add(b.code[last + 1][0])
+        there = {c[0] for b in blocks.values() for c in b.code}
+        heads.update(x for x in getattr(guard, 'starts', ()) if x in there)
         blocks = cut()
         first, chains, checks = checked(), {}, set()
         for b in blocks.values():
@@ -366,7 +498,7 @@ class X64(Lifter):
             a = operands(args)
             if op == 'call':
                 out |= set(self.volatile)
-            elif op in ('push', 'pop', 'leave', 'ret'):
+            elif op in ('push', 'pop', 'leave', 'ret', 'dive', 'rise'):
                 out.add('rsp')
                 if op == 'pop':
                     out.add(PART[a[0]][0])
@@ -422,6 +554,13 @@ class X64(Lifter):
                 q = operands(code[j - 1][3])
                 if code[j - 1][2] == 'cmp' and re.fullmatch(r'(0x)?[0-9a-f]+', q[1]):
                     limit = int(q[1], 0) + (op == 'ja')
+        if entry is not None and base is None:                             # set long before, for several tables; the jump itself is checked later
+            places = set()
+            for at, size, op, args in code:
+                m = re.fullmatch(rf'{entry[0]}, (?:qword ptr )?\[rip ([+-]) (0x[0-9a-f]+)\]', args) if op == 'lea' else None
+                if m:
+                    places.add(at + size + (1 if m[1] == '+' else -1) * int(m[2], 16))
+            base = places.pop() if len(places) == 1 else None
         if entry is None or base is None or limit is None or limit > 4096:
             return None
         start, rows = base + entry[2], []
@@ -614,9 +753,19 @@ class X64(Lifter):
 
     def condition(self, cc):
         f = self.get('flags')
+        if f.op == 'phi' and f.block.waiting.get('flags') is not f and f.a['args'] and all(real(v).op == 'flags' for _, v in f.a['args']):
+            rows = [(q, zx(self.meaning(self.came_of(cc, *real(v).a)), 8)) for q, v in f.a['args']]      # each way compared something else: what came of it
+            if all(isc(v) for _, v in rows) and len({v.a for _, v in rows}) == 1:
+                return const(rows[0][1].a, 1)
+            e = E('phi', {'at': (f.block.index, ('flags', cc)), 'of': (), 'kind': 'whole', 'args': rows}, 8, False, prim('bool'))
+            e.block = f.block
+            self.phis.append(e)
+            return E('cmp', ('ne', e, const(0, 8)), 1)
         if f.op != 'flags':
             raise Unknown('flags from more than one place')
-        kind, x, y = f.a
+        return self.came_of(cc, *f.a)
+
+    def came_of(self, cc, kind, x, y):
         cc = {'z': 'e', 'nz': 'ne', 'c': 'b', 'nc': 'ae', 'nae': 'b', 'nb': 'ae', 'na': 'be', 'nbe': 'a', 'nge': 'l', 'nl': 'ge', 'ng': 'le', 'nle': 'g', 'pe': 'p', 'po': 'np'}.get(cc, cc)
         if kind == 'float':
             op = {'a': 'fgt', 'ae': 'fge', 'b': 'fnge', 'be': 'fngt', 'e': 'fueq', 'ne': 'fone', 'p': 'funo', 'np': 'ford'}.get(cc)
@@ -713,6 +862,10 @@ class X64(Lifter):
 
     def do_lea(self, d, s):
         v = self.address(s)
+        if PART[d][1] == 32 and real(v).op == 'add' and isc(real(real(v).a[1])):             # an object that is null here, used as the number it is
+            x = real(real(v).a[0])
+            if x.t is not None and self.s.reference(x.t) and self.nil(x):
+                v = real(v).a[1]
         self.put(d, v if PART[d][1] == 64 else tr(v, PART[d][1]))
 
     def do_cdqe(self):
@@ -763,7 +916,7 @@ class X64(Lifter):
         elif kind == 'table':
             v = self.reg(s) if s in PART else self.value(s, 8)
             t = next((x for x in walk(v) if x.op == 'table'), None)
-            if t is None:
+            if t is None or t.a[1] not in self.tables:
                 raise Unknown('a computed jump')
             rows = self.tables[t.a[1]]
             by = {b.at: b for b in self.b.next}
@@ -861,6 +1014,24 @@ class X64(Lifter):
         x = as_int(self.value(d))
         n = self.value(s, 1) if s not in PART else tr(self.reg(s), 8)
         self.flag('bit', x, binary('and', n, const(x.w - 1, 8)))
+
+    def bit_changed(self, op, d, s):
+        x = as_int(self.value(d))
+        if '[' in d and s in PART:                                        # it may lie far beyond the place that is named
+            raise Unknown('a bit of a place in memory')
+        n = binary('and', self.value(s, 1) if s not in PART else tr(self.reg(s), 8), const(x.w - 1, 8))
+        one = binary('shl', const(1, x.w), n)
+        self.flag('bit', x, n)
+        self.assign(d, binary('and', x, binary('xor', one, const(-1, x.w))) if op == 'and' else binary(op, x, one))
+
+    def do_bts(self, d, s):
+        self.bit_changed('or', d, s)
+
+    def do_btr(self, d, s):
+        self.bit_changed('and', d, s)
+
+    def do_btc(self, d, s):
+        self.bit_changed('xor', d, s)
 
     def do_imul(self, d, s=None, n=None):
         if s is None:
