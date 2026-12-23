@@ -1,14 +1,73 @@
 # unity-extractor
 
-Turns a built Unity game back into a Unity project you can open, edit and build. Free, and written in Python.
+[![tests](https://github.com/maged15/unity-extractor/actions/workflows/tests.yml/badge.svg)](https://github.com/maged15/unity-extractor/actions/workflows/tests.yml)
+[![licence: MIT](https://img.shields.io/badge/licence-MIT-blue)](LICENSE)
+![Python 3.11 or newer](https://img.shields.io/badge/python-3.11%2B-blue)
+
+**Turns a built Unity game back into a Unity project you can open, edit and build.** Free, and written in Python.
+
+![Before: the folder of a built game with its .assets and level files. Then the tool runs and prints what it finds. After: the folders of the recovered Unity project, and its scene "Main" rendered by Unity.](docs/images/before-after.gif)
+
+*Real output for a small game made for testing. The camera was moved for the last picture.*
+
+**98.5 % of 2,387,157 scene objects were identical** to the shipped game after the recovered project of a large released
+game (166 scenes) was built again in Unity and compared. That was measured once, on one game. It has not been measured
+again since the fixes that followed, and nobody has played that build. Il2Cpp games are experimental. See
+[what has been tested](#what-has-been-tested) and [what is not there yet](#not-there-yet).
+
+## Install and run
+
+Python 3.11 or newer:
+
+    git clone https://github.com/maged15/unity-extractor
+    cd unity-extractor
+    pip install -r requirements.txt
+    python unity_extractor.py
+
+The last command opens a window: choose the game's folder, choose an empty folder for the project, press Start. Or do
+the same in one command:
 
     python unity_extractor.py recover "<game folder>" "<new project folder>"
 
-You get scenes, prefabs, materials, meshes, textures, animations, sounds, shaders, code, packages and project
-settings. No existing project is needed. Anything that could not be recovered is listed in
-`recovery-report.json` instead of being guessed.
+Code as source, Vorbis sounds and Direct3D 11 shaders need other programs too: see [Setup](#setup). Without one of them
+the rest still works, and the report says what is missing.
 
-There is a second mode for a project you already have:
+Use this only on games you own, and don't share what you extract. No game files are included here.
+
+If it helped you, please give the repository a star.
+
+## What it recovers
+
+No existing project is needed. Anything that could not be recovered is listed in `recovery-report.json` instead of being
+guessed. The [detailed list](docs/recovery.md) says how each part is done.
+
+| | What you get | Limits |
+|---|---|---|
+| **Scenes and prefabs** | Scenes, prefabs, prefabs inside prefabs, variants | Which prefab a variant was made from is judged, not read. Added and removed objects and components are kept from Unity 2022.2 on |
+| **Meshes and textures** | The shipped bytes, not compressed a second time. Objects merged by static batching get a mesh again | Where the game no longer ships the original mesh, it is cut out of the merged one |
+| **Sprite atlases** | Settings, list of packed sprites, a source texture for each | Sprites packed turned by 90 degrees, scaled down or with alpha in a second texture are reported instead |
+| **Shaders** | HLSL inside ShaderLab files, from Direct3D 11, Vulkan, Metal, OpenGL or OpenGL ES | No Direct3D 12, no compute shaders from Metal. Direct3D 11 needs `d3dasm`. See [Not there yet](#not-there-yet) |
+| **Code** | C# source that is compiled as a check; Unity packages go into `Packages/manifest.json` | An assembly that fails stays a DLL, with its source beside it for reading |
+| **Animation** | Clips with the exact shipped keys, controllers with layers, masks, blend trees | |
+| **Sound** | Vorbis back into `.ogg` without encoding again; audio mixers | Needs `ffmpeg` |
+| **The rest** | Materials, fonts, texts, videos, Addressables groups and addresses, project settings, streaming files | |
+
+The programs of `Tank.shader` are in `Tank_programs~` beside it, a folder that Unity skips. If you use Git, check that no
+ignore rule like `*~` leaves these folders out.
+
+## The window
+
+<p>
+<img src="docs/images/app-ready.png" width="49%" alt="The window before a run: the game folder, the new project folder, a list of the tools that were found, and a Start button.">
+<img src="docs/images/app-done.png" width="49%" alt="The window after a run: the test game is recovered, with counts of scenes, prefabs, asset files and shader programs, and the log below.">
+</p>
+<p>
+<img src="docs/images/app-options.png" width="49%" alt="The window in its dark theme with the options open: how to recover code, shaders, meshes, prefabs, and which scenes.">
+</p>
+
+## Updating and exporting
+
+There is a second mode, for a project you already have:
 
     python unity_extractor.py update "<old game>" "<new game>" "<project>" "<work folder>"
 
@@ -27,33 +86,7 @@ A third mode exports chosen assets with everything they need:
 
     python unity_extractor.py package "<project>" tank.unitypackage "Assets/Prefab/T72.prefab"
 
-## What it recovers
-
-| | |
-|---|---|
-| **Shaders** | Every shipped program becomes readable HLSL inside a ShaderLab file, with Unity's own names put back, from Direct3D 11, Vulkan, Metal, OpenGL or OpenGL ES code. Compute shaders too, except from Metal. A build step keeps exactly the shipped variants. Direct3D needs [d3dasm](#shader-decompiler), the others nothing extra |
-| **Static meshes** | Objects merged by static batching get their original mesh back when the game still ships it. Otherwise their part is cut out of the merged mesh and shared by every object that has the same geometry |
-| **Sprite atlases** | A build keeps only the packed page. The atlas comes back with its settings and the list of what it packs, and every packed sprite gets its source texture cut out of the page, so Unity can pack it again. Sprites packed turned by 90 degrees, scaled down or with their alpha in a second texture are reported instead |
-| **Prefab instances and variants** | A build turns prefabs in scenes, prefabs inside prefabs and prefab variants into loose objects. They are matched with the game's prefabs again: instances, nested prefabs and variants (variants of variants too) come back, and only the values that differ are kept, as overrides. From Unity 2022.2 on, added and removed objects and components are kept too. `--new-prefabs` also makes a prefab for anything that repeats in the scenes or inside prefabs and has none |
-| **Duplicate assets** | Assets and prefabs that a build put into several files become one again, but only when type, name, content and everything they point at agree. Shaders get the variants of all copies, and of a mesh the copy with the most vertex data is kept |
-| **Packages** | Unity packages the game was built with are recognised from their classes and go into `Packages/manifest.json` instead of being decompiled |
-| **Code** | The game's own assemblies become source. Common decompiler mistakes are repaired, every result is compiled, every shipped type must be there, and each script must serialize the same fields as the shipped one. An assembly that fails stays a DLL, with its source beside it for reading |
-| **Asset paths** | `--paths overrides.json` decides where assets go. Paths that the game itself records (Resources, Addressables, scenes) are used automatically |
-| **Animation** | Clips keep the exact shipped keys, humanoid muscle curves included. Controllers come back with layers, masks, sub state machines, blend trees and behaviours |
-| **Sound** | Vorbis audio goes back into `.ogg` without being encoded again, and set up so that Unity builds it with the encoder quality the game shipped |
-| **Audio mixers** | Groups, effects, snapshots and exposed parameters |
-| **Addressables** | Groups and addresses, with the developers' own asset GUIDs |
-
-Textures and meshes keep their shipped bytes; nothing is converted to PNG and compressed a second time.
-
-The programs of `Tank.shader` are in `Tank_programs~` beside it. Unity skips folders whose name ends in `~`, so it does not
-import thousands of programs one by one. Edit them with any text editor: a small editor script notices it and has the
-shader compiled again. If you use Git, check that no ignore rule like `*~` leaves these folders out.
-
-Names that a build keeps only as a hash (animator parameters, mixer parameters, animated paths) are looked for in the
-game's code and hierarchies, and are used only when the hash matches.
-
-## Status
+## What has been tested
 
 Work in progress, and not everything below is proven yet:
 
@@ -82,7 +115,7 @@ results as the shipped ones. Expect other games and versions to need changes.
 Works with a game folder from Windows, Linux or macOS (macOS untested), and with builds packed into one `data.unity3d`.
 Android and web packages are not supported.
 
-Not there yet:
+## Not there yet
 
 - **Il2Cpp** games (experimental): assemblies are rebuilt from `global-metadata.dat` and the x64 machine code, whether it
   was built by Clang or by Microsoft's compiler. Two builds are used for testing. In a game converted for the purpose
@@ -107,9 +140,7 @@ Not there yet:
 
 ## Setup
 
-Python 3.11 or newer, then:
-
-    pip install -r requirements.txt
+Beside Python and the packages in `requirements.txt` (see [Install and run](#install-and-run)):
 
 | Also needed | For |
 |---|---|
@@ -137,27 +168,20 @@ sit beside each other as below. You need Rust to build it:
 Then set `D3DASM` to `coconutbird/d3dasm/target/release/d3dasm`, or put it on your `PATH`. Both are MIT licensed, see the licence files in `d3dasm/`.
 A shader that cannot be decompiled is written with its properties only, so materials still keep every value.
 
-## Use
-
-    python unity_extractor.py
-
-opens a window: choose the game's folder, choose an empty folder for the project, press Start. It says which Unity
-version the game was made with, checks which of the tools above are there (and can install the Python packages), shows
-how far the work is, and lists at the end what could not be recovered. Updating a project and exporting assets as a
-`.unitypackage` have their own pages. The window needs Python's `tkinter`; on Ubuntu and Debian that is the package
-`python3-tk`.
-
-The same from a command line, with a few more options:
+## Command line
 
     python unity_extractor.py recover "<game folder>" "<new project folder>"
     python unity_extractor.py update "<old game>" "<new game>" "<project>" "<work folder>"
     python unity_extractor.py package "<project>" out.unitypackage "Assets/Prefab/Tank.prefab"
 
 Add `--help` to any of them for the options. On Windows files are written one at a time, which takes longer.
+`--paths overrides.json` decides where assets go; paths that the game itself records (Resources, Addressables, scenes)
+are used automatically. The window also checks which of the tools under [Setup](#setup) are there (and can install the
+Python packages). It needs Python's `tkinter`; on Ubuntu and Debian that is the package `python3-tk`.
 
 `python -m unittest discover tests` checks an installation without needing a game.
 
-Use this only on games you own, and don't share what you extract. No game files are included here.
+## Original releases of libraries
 
 If you have the original release of an open-source library that a game uses, name it, and the project gets the real source
 with its own GUIDs instead of the DLL:
@@ -170,6 +194,11 @@ removed. What an Il2Cpp build leaves undecided, mostly single numbers and virtua
 match is strong evidence, not proof. Of two versions that both nearly match, the closer one is used. This needs an installed
 Unity editor, whichever version. In the small released game all 12 third-party assemblies matched their releases. Eight
 releases that were a little older or newer were tried as well: each time, the assemblies that differ were refused.
+
+## Help and contribute
+
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to report a game that does not recover without sending its files, and how to
+work on the code. [ROADMAP.md](ROADMAP.md) says what comes next, [CHANGELOG.md](CHANGELOG.md) what has changed.
 
 ## Licence
 
