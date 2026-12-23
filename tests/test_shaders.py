@@ -355,6 +355,59 @@ class PackedSpirv(unittest.TestCase):
             self.assertEqual(smolv.decode(self.packed(version))[5:], want, hex(version))
 
 
+def wide(keyword):
+    """A GL entry with a geometry program whose variant `keyword` hands one more varying on."""
+    more = f'layout(location = 1) out vec4 gs_{keyword};\n' if keyword else ''
+    taken = f'layout(location = 1) in vec4 gs_{keyword};\n' if keyword else ''
+    return cross.opengl('''#ifdef VERTEX
+#version 410
+in vec4 in_POSITION0;
+void main()
+{
+    gl_Position = in_POSITION0;
+    return;
+}
+#endif
+#ifdef FRAGMENT
+#version 410
+layout(location = 0) out vec4 SV_Target0;
+''' + taken + '''void main()
+{
+    SV_Target0 = ''' + (f'gs_{keyword}' if keyword else 'vec4(1.0, 1.0, 1.0, 1.0)') + ''';
+    return;
+}
+#endif
+#ifdef GEOMETRY
+#version 410
+layout(points) in;
+layout(points) out;
+''' + more + '''layout(max_vertices = 1) out;
+void main()
+{
+    gl_Position = gl_in[0].gl_Position;
+    ''' + (f'gs_{keyword} = gl_in[0].gl_Position;' if keyword else '') + '''
+    EmitVertex();
+    return;
+}
+#endif
+''')
+
+
+class Linking(unittest.TestCase):
+    def test_each_keyword_combination_agrees_on_its_own_varyings(self):
+        programs = {k: wide(k) for k in ('', 'TEXCOORD4', 'TEXCOORD5')}
+        variant = lambda stage, k: types.SimpleNamespace(program=programs[k][stage], keywords=frozenset({k} - {''}))
+        stages = {s: [variant(n, k) for k in programs] for s, n in (('progGeometry', 'geometry'), ('progFragment', 'fragment'))}
+        stages['progVertex'] = [variant('vertex', '')]
+        sets = lambda *k: {frozenset({x} - {''}) for x in k}
+        plan = types.SimpleNamespace(stages=stages, combos=sets(*programs), relevant={s: set().union(*(v.keywords for v in vs)) for s, vs in stages.items()})
+        texts, fallback = rebuild.linked(plan)
+        self.assertEqual([(k, r) for k, r, _, _ in texts['progVertex']], [(frozenset(), set())])     # the same in all, so picked by nothing
+        for keywords, _, _, text in texts['progGeometry']:
+            self.assertEqual([x for x in ('TEXCOORD4', 'TEXCOORD5') if f': {x};' in text], sorted(keywords))
+        self.assertEqual(fallback['progGeometry'], next(t for k, _, _, t in texts['progGeometry'] if not k))
+
+
 class Report(unittest.TestCase):
     def test_a_depth_use_that_was_not_recognised_reaches_the_report(self):
         try:

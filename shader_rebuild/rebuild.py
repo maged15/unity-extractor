@@ -147,6 +147,37 @@ def guid_for(path: str) -> str:
     return hashlib.md5(('unity-extractor/' + path).encode()).hexdigest()
 
 
+def linked(plan) -> tuple[dict, dict]:
+    """({stage: [(keywords, all keywords they are picked from, variant, text)]}, {stage: fallback text}) of translated programs.
+    The varyings between stages are agreed for each keyword combination by itself, so a program carries only what its partners there
+    use: all of a pass together can be more than a geometry program may write. A program that comes out the same in every combination
+    of its stage's keywords is picked by those, else by the whole combination."""
+    own = {s: {} for s in plan.stages}
+    for s, variants in plan.stages.items():
+        for v in variants:
+            own[s].setdefault(v.keywords, v)
+    every = set().union(*plan.relevant.values())
+    written, texts, fallback = {}, {s: {} for s in plan.stages}, {}
+    for combo in sorted(plan.combos, key=sorted):
+        here = {s: own[s][combo & plan.relevant[s]] for s in plan.stages}
+        key = tuple(id(v.program) for v in here.values())
+        if key not in written:
+            shared = cross.links({us.STAGE_NAMES[s]: [v.program] for s, v in here.items()})
+            written[key] = {s: v.program.finish(shared) for s, v in here.items()}
+        for s, v in here.items():
+            texts[s].setdefault(v.keywords, {})[combo] = written[key][s]
+            fallback.setdefault(s, written[key][s])            # of one combination for all stages, so they fit each other
+    out = {}
+    for s, groups in texts.items():
+        out[s] = []
+        for keywords, by_combo in groups.items():
+            if len(set(by_combo.values())) == 1:
+                out[s].append((keywords, plan.relevant[s], own[s][keywords], next(iter(by_combo.values()))))
+            else:
+                out[s] += [(combo, every, own[s][keywords], text) for combo, text in by_combo.items()]
+    return out, fallback
+
+
 def rebuild(tree: dict, shader_path: Path, assets: Path, stamp: str, more=(), visible=False) -> dict:
     """Write `shader_path` (.shader) and its programs folder. Returns the whitelist entry.
     `more`: other copies of the shader in the game, which may hold variants this one lacks.
@@ -226,24 +257,13 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
                 inner += (['#pragma target 5.0'] if instanced or plan.stages.get('progHull') else plan.targets) + plan.declarations + unused
                 unused = []
                 first = True
-                shared = None
-                if platform != us.D3D11:
-                    shared = cross.links({us.STAGE_NAMES[s]: list({id(v.program): v.program for v in vs}.values()) for s, vs in plan.stages.items()})
-                    written = {}
+                translated, fallback = linked(plan) if platform != us.D3D11 else ({}, {})
                 for stage, variants in plan.stages.items():
                     inner.append(f'#{"if" if first else "elif"} defined({sl.STAGE_MACRO[stage]})')
                     first = False
                     chosen = {}
-                    for v in variants:
-                        if v.program is not None:
-                            if id(v.program) not in written:
-                                written[id(v.program)] = v.program.finish(shared)
-                            named = written[id(v.program)]
-                        else:
-                            named, report = naming.name_program(decompile(v.dxbc, stamp), v.params)
-                            named = plain_buffers(named)
-                            if re.search(r'^TextureCube\w*<[^;]*> (\w+)[^;]*;(?=[\s\S]*\b\1\.SampleCmpLevelZero\()', named, re.M):
-                                named = CUBE_SHADOWS + named
+
+                    def store(v, named):
                         header = (f'// {pf["m_Name"]}, pass {si}.{pi} {state["m_Name"] or ""} {stage[4:].lower()} '
                                   f'program for keywords [{" ".join(sorted(v.keywords))}]\n'
                                   + (f'// shipped DXBC sha256 {v.digest}; decompiled by d3dasm, names from Unity\n' if v.program is None else
@@ -252,13 +272,22 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
                         key = hashlib.sha256(text.split('\n', 2)[2].encode()).hexdigest()[:16]
                         fname = f'{PREFIX[stage]}_{key}.hlsl'
                         files.setdefault(fname, text)
-                        chosen.setdefault(v.keywords, fname)
-                    relevant = plan.relevant[stage]
-                    for i, (kws, fname) in enumerate(sorted(chosen.items(), key=lambda kv: sorted(kv[0]))):
+                        return fname
+
+                    for keywords, relevant, v, named in translated.get(stage, ()):
+                        chosen.setdefault((keywords, frozenset(relevant)), store(v, named))
+                    for v in variants if platform == us.D3D11 else ():
+                        named, report = naming.name_program(decompile(v.dxbc, stamp), v.params)
+                        named = plain_buffers(named)
+                        if re.search(r'^TextureCube\w*<[^;]*> (\w+)[^;]*;(?=[\s\S]*\b\1\.SampleCmpLevelZero\()', named, re.M):
+                            named = CUBE_SHADOWS + named
+                        chosen.setdefault((v.keywords, frozenset(plan.relevant[stage])), store(v, named))
+                    for i, ((kws, relevant), fname) in enumerate(sorted(chosen.items(), key=lambda kv: sorted(kv[0][0]))):
                         inner.append(f'\t#{"if" if i == 0 else "elif"} {planning.condition(kws, relevant)}')
                         inner.append(f'\t\t#include "{folder_name}/{fname}"')
                     inner.append('\t#else')
-                    inner.append(f'\t\t#include "{folder_name}/{next(iter(chosen.values()))}"')
+                    last = store(variants[0], fallback[stage]) if fallback else next(iter(chosen.values()))
+                    inner.append(f'\t\t#include "{folder_name}/{last}"')
                     inner.append('\t#endif')
                 inner += ['#endif', 'ENDHLSL']
                 whitelist['passes'].append({'subshader': si, 'pass': pi,
