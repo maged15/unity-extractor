@@ -123,12 +123,23 @@ def editor_form(t, tree):
     return tree
 
 
+def lightmap_quality(ggm):
+    """Lightmap encoding of the build (0 low, 1 normal, 2 high): shaders are compiled for one, and it shows in their defines."""
+    for o in ggm.objects.values():
+        if o.type.name == 'GraphicsSettings':
+            for d in o.read_typetree().get('m_ShaderDefinesPerShaderCompiler') or ():
+                return next((q for q, bit in enumerate((25, 26, 27)) if d['defines_Tier1'][0] >> bit & 1), None)
+
+
 def write(r):
     b, w, ggm = r.b, r.w, r.b.side.file('globalgamemanagers')
     ref = r.refs(ggm, '')
     more = {'PlayerSettings': {'cloudProjectId': '', 'projectName': '', 'organizationId': '', 'cloudEnabled': False}}        # the studio's own Unity services: a recovered project must not report to them
     if r.code and r.code.defines:
         more['PlayerSettings']['scriptingDefineSymbols'] = [('Standalone', ';'.join(sorted(r.code.defines)))]
+    quality = lightmap_quality(ggm)
+    if quality is not None:
+        more['PlayerSettings']['m_BuildTargetGroupLightmapEncodingQuality'] = [{'m_BuildTarget': 'Standalone', 'm_EncodingQuality': quality}]
     level = 3 if r.code and r.code.framework() else 6        # .NET Framework or .NET Standard 2.1
     tail = {'PlayerSettings': f'  apiCompatibilityLevelPerPlatform:\n    Standalone: {level}\n  apiCompatibilityLevel: {level}\n'}
     for o in ggm.objects.values():

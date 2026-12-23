@@ -18,7 +18,7 @@ from pairing import *  # noqa: E402,F403
 from link_assets import YAML  # noqa: E402
 from binary_asset import is_binary  # noqa: E402
 import editor_forms as ef  # noqa: E402
-import raw_files  # noqa: E402
+import raw_files, words  # noqa: E401,E402
 from UnityPy.helpers.ResourceReader import get_resource_data  # noqa: E402
 
 PART = {1, 4, 224}
@@ -307,19 +307,25 @@ class Merge:
                 self.fresh[guid] = rel
                 self.made[(sf.name, q)] = (sf.objects[q].type.value * 100000, guid, 2)
 
+    def clip_names(self):
+        """Names of the paths, properties and parameters the clips of the new build are bound to."""
+        if not hasattr(self, 'paths_of'):
+            self.paths_of, self.words, self.field_names = ef.PathNames(), {}, {}
+            for h in self.hnew.values():
+                self.paths_of.add(h)
+            ef.learn_names(self.paths_of, self.words, self.shared, lambda: words.code_strings(sorted((self.new.side.data / 'Managed').glob('*.dll'))))
+        return self.paths_of
+
     def new_docs(self, sf, q, fid, guid):
         """[(file id, text)] of a new object."""
         obj = sf.objects[q]
         t, ref = obj.type.name, self.ref_text(sf, guid) if guid else lambda v, n=None: '{fileID: 0}'
         tree = inline(self.new, sf, t, self.new.tree(sf, q))
         if t == 'AnimatorController':
-            return ef.controller_docs(tree, guid, ref)
+            return ef.controller_docs(tree, guid, ref, self.clip_names(), lambda why: self.todo['controller simplified'].append((sf.name, q, why)))
         if t == 'AnimationClip':
-            if not hasattr(self, 'paths_of'):
-                self.paths_of = ef.PathNames()
-                for h in self.hnew.values():
-                    self.paths_of.add(h)
-            return ef.clip_docs(fid, self.new.node(sf, q), tree, ref, self.paths_of)
+            return ef.clip_docs(fid, self.new.node(sf, q), tree, ref, self.clip_names(), lambda why: self.todo['animation incomplete'].append((sf.name, q, why)),
+                                lambda v: self.words if v is None else ef.script_fields(self.new, sf, v, self.field_names))
         text = ut.document(obj.type.value, fid, self.new.node(sf, q), tree, ref)
         return [(fid, ef.sprite_key(text, tree) if t == 'Sprite' else text)]
 

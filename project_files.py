@@ -83,7 +83,7 @@ def audio(guid, tree, quality=1.0, fmt=1):
     return HEAD.format(guid) + 'AudioImporter:\n  externalObjects: {}\n  serializedVersion: 7\n  defaultSettings:\n    serializedVersion: 2\n' \
         f"    loadType: {tree.get('m_LoadType', 0)}\n    sampleRateSetting: 0\n    sampleRateOverride: 44100\n    compressionFormat: {fmt}\n    quality: {quality:g}\n    conversionMode: 0\n" \
         f"    preloadAudioData: {int(tree.get('m_PreloadAudioData', 1))}\n  platformSettingOverrides: {{}}\n  forceToMono: 0\n  normalize: 0\n" \
-        f"  loadInBackground: {int(tree.get('m_LoadInBackground', 0))}\n  ambisonic: {int(tree.get('m_Ambisonic', 0))}\n  3D: {int(tree.get('m_3D', 1))}\n" + TAIL
+        f"  loadInBackground: {int(tree.get('m_LoadInBackground', 0))}\n  ambisonic: {int(tree.get('m_Ambisonic', 0))}\n  3D: {int(tree.get('m_Legacy3D', 1))}\n" + TAIL
 
 
 def video(guid):

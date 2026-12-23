@@ -9,12 +9,11 @@ existing project is needed. Engine data is written as shipped (textures and mesh
 numbers in the shortest form that reads back to the same bits), and whatever could not be recovered
 is listed in recovery-report.json instead of being guessed.
 """
-import argparse, atexit, collections, contextlib, functools, gc, json, multiprocessing, os, re, shutil, sys, tempfile, time, traceback, zlib
+import argparse, atexit, collections, contextlib, functools, gc, json, multiprocessing, os, re, shutil, sys, tempfile, time, traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import catalog, project_files as pf, unity_text as ut, unpack  # noqa: E402
-import animation_names  # noqa: E402
 import editor_forms as ef  # noqa: E402
 import binary_writer, game_settings, mixers, outline, raw_files, words  # noqa: E402
 from merge_assets import inline  # noqa: E402
@@ -160,29 +159,7 @@ class Recover:
         for sf in self.shared:
             self.h[sf.name] = Hierarchy(self.b, sf)
             self.names.add(self.h[sf.name])
-        paths, params, unnamed = set(), set(), set()
-        for sf in self.shared:
-            for p in self.h[sf.name].rest:
-                t = sf.objects[p].type.name
-                if t == 'AnimatorController':
-                    self.words.update((k, v) for k, v in sf.objects[p].read_typetree()['m_TOS'])
-                elif t == 'AnimationClip':
-                    bound = sf.objects[p].read_typetree()['m_ClipBindingConstant']['genericBindings']
-                    unnamed |= animation_names.wanted(bound)
-                    for g in bound:
-                        paths.add(g['path'])
-                        if g['typeID'] == 95 and g['customType'] == 0:
-                            params.add(g['attribute'])
-        if params - self.words.keys():
-            self.words.update(words.find(params - self.words.keys(), self.strings(), [w for w in self.words.values() if '.' not in w and ' ' not in w], 2))
-        for kind in ('Shader', 'Material', 'Mesh') if unnamed else ():
-            for sf in self.shared:
-                for o in sf.objects.values():
-                    if o.type.name == kind and any(w[0] == ('shape' if kind == 'Mesh' else 'material') for w in unnamed):
-                        unnamed = animation_names.learn(o.read_typetree(), kind, self.names.properties, unnamed)
-        lost = self.names.find(paths)
-        for c in lost:
-            self.names.invent(c)
+        paths, lost = ef.learn_names(self.names, self.words, self.shared, self.strings)
         self.log(f'{sum(len(s.objects) for s in self.shared)} shared objects read; {len(paths) - len(lost)} of {len(paths)} animated paths found')
         self.scene_guids = game_settings.scene_guids(self.shared)
         self.scene_files = {}
@@ -468,28 +445,7 @@ class Recover:
         """{CRC32: name} of the fields a script serializes; for None, of every animator parameter in the game."""
         if v is None:
             return self.words
-        t = self.b.target(sf, v)
-        if t is None or t[1] is None:
-            return {}
-        s = t[1].objects[t[2]].read_typetree()
-        k = (s['m_AssemblyName'], (s['m_Namespace'] + '.' if s['m_Namespace'] else '') + s['m_ClassName'])
-        if k not in self.field_names:
-            out = self.field_names[k] = {}
-
-            def walk(n, path):
-                for c in n.m_Children:
-                    if c.m_Name == 'Array':
-                        for i in range(32):
-                            out[zlib.crc32(f'{path}.Array.data[{i}]'.encode())] = f'{path}.Array.data[{i}]'
-                        continue
-                    p = f'{path}.{c.m_Name}' if path else c.m_Name
-                    out[zlib.crc32(p.encode())] = p
-                    walk(c, p)
-            try:
-                walk(self.b.side.generator.get_nodes_up(*k), '')
-            except Exception:  # noqa: BLE001 -- reported as unnamed curves
-                pass
-        return self.field_names[k]
+        return ef.script_fields(self.b, sf, v, self.field_names)
 
     def compact(self, f):
         """Large textures and meshes go in Unity's binary form: the same bytes, half the size of text."""

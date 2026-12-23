@@ -81,6 +81,60 @@ class PathNames:
         return left
 
 
+def learn_names(names, words, files, strings):
+    """Fills `names` and `words` ({CRC32: animator parameter}) with what the clips of these files need. Returns (paths, those made up)."""
+    import words as search
+    paths, params, unnamed = set(), set(), set()
+    for sf in files:
+        for o in sf.objects.values():
+            if o.type.name == 'AnimatorController':
+                words.update((k, v) for k, v in o.read_typetree()['m_TOS'])
+            elif o.type.name == 'AnimationClip':
+                bound = o.read_typetree()['m_ClipBindingConstant']['genericBindings']
+                unnamed |= animation_names.wanted(bound)
+                for g in bound:
+                    paths.add(g['path'])
+                    if g['typeID'] == 95 and g['customType'] == 0:
+                        params.add(g['attribute'])
+    if params - words.keys():
+        words.update(search.find(params - words.keys(), strings(), [w for w in words.values() if '.' not in w and ' ' not in w], 2))
+    for kind in ('Shader', 'Material', 'Mesh') if unnamed else ():
+        for sf in files:
+            for o in sf.objects.values():
+                if o.type.name == kind and any(w[0] == ('shape' if kind == 'Mesh' else 'material') for w in unnamed):
+                    unnamed = animation_names.learn(o.read_typetree(), kind, names.properties, unnamed)
+    lost = names.find(paths)
+    for c in lost:
+        names.invent(c)
+    return paths, lost
+
+
+def script_fields(build, sf, v, cache):
+    """{CRC32: name} of the fields the script behind reference `v` serializes."""
+    t = build.target(sf, v)
+    if t is None or t[1] is None:
+        return {}
+    s = t[1].objects[t[2]].read_typetree()
+    k = (s['m_AssemblyName'], (s['m_Namespace'] + '.' if s['m_Namespace'] else '') + s['m_ClassName'])
+    if k not in cache:
+        out = cache[k] = {}
+
+        def walk(n, path):
+            for c in n.m_Children:
+                if c.m_Name == 'Array':
+                    for i in range(32):
+                        out[zlib.crc32(f'{path}.Array.data[{i}]'.encode())] = f'{path}.Array.data[{i}]'
+                    continue
+                p = f'{path}.{c.m_Name}' if path else c.m_Name
+                out[zlib.crc32(p.encode())] = p
+                walk(c, p)
+        try:
+            walk(build.side.generator.get_nodes_up(*k), '')
+        except Exception:  # noqa: BLE001 -- reported as unnamed curves
+            pass
+    return cache[k]
+
+
 def key(time, value, a, b, wide):
     third = {x: 0.33333334 for x in wide} if wide else 0.33333334
     return {'time': time, 'value': value, 'inSlope': a, 'outSlope': b, 'tangentMode': 1, 'weightedMode': 0, 'inWeight': third, 'outWeight': third}

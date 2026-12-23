@@ -3,7 +3,7 @@
 Layers with their masks, sub state machines, entry, exit and any-state transitions, blend trees, synchronised layers
 and state machine behaviours. What has no editor form is reported through `warn`, never dropped silently.
 """
-import hashlib
+import hashlib, zlib
 
 import avatar_masks
 import unity_text as ut
@@ -129,6 +129,14 @@ class Controller:
         states = [x['data'] for x in s['m_StateConstantArray']]
         selectors = [x['data'] for x in s.get('m_SelectorStateConstantArray', ())]
         order = list(dict.fromkeys(x['m_FullPathID'] for x in selectors)) or [None]
+        for st in states:                                            # the build does not keep the paths of nested machines, but their states' paths begin with them
+            full = self.raw(st['m_FullPathID'])
+            for i, c in enumerate(full):
+                if c == '.':
+                    self.tos.setdefault(zlib.crc32(full[:i].encode('utf-8', 'surrogateescape')), full[:i])
+        for x in order:
+            if x is not None and x not in self.tos:                  # a machine without any state
+                self.tos[x] = f'{title}.empty machine {x:08x}'
         order.sort(key=lambda p: (self.raw(p).count('.'), len(self.raw(p)))) if order != [None] else None
         path = {i: self.raw(p) if p else title for i, p in enumerate(order)}
         m = {'n': n, 'selectors': selectors, 'by_path': {p: i for i, p in enumerate(order)}}
