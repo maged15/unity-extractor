@@ -720,7 +720,7 @@ class Originals:
             woven = generators.get(w)
             wrong, open_, count = differences(self.shipped[a], originals[a], bodies, not self.il2cpp, woven)
             notes = [f'{count["bodies compared"]} method bodies compared']
-            if self.editor and self.editor != code.editor:
+            if self.editor and self.editor != self.code.editor:
                 notes.append(f'the editor of this Unity version is not installed: compiled against the assemblies of {self.editor.parent.parent.name}')
             if count['bodies not recovered']:
                 notes.append(f'{count["bodies not recovered"]} could not be, as the game\'s were not recovered')
