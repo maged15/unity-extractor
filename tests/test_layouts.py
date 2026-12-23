@@ -1,9 +1,10 @@
 """Layouts from assemblies, on invented metadata."""
-import struct, sys, unittest
+import ctypes, struct, sys, types, unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import signatures  # noqa: E402
+import layouts, signatures  # noqa: E401,E402
 
 
 def assembly(fields, specs):
@@ -55,6 +56,25 @@ class ArraysOfSeveralDimensions(unittest.TestCase):
         self.assertEqual(signatures.flatten(sig, 1), len(sig))
         self.assertNotIn(0x14, sig[1:])
         self.assertEqual(sig[-1], R4)
+
+
+class Names(unittest.TestCase):
+    def test_names_of_any_script_go_to_the_library_and_come_back(self):
+        class Native(ctypes.Structure):
+            _fields_ = [('m_Type', ctypes.c_char_p), ('m_Name', ctypes.c_char_p), ('m_Level', ctypes.c_int), ('m_MetaFlag', ctypes.c_int)]
+        asked = []
+        rows = (Native * 1)(Native('Данные'.encode(), '速度'.encode(), 0, 4))
+
+        def generate(ptr, assembly, name, nodes, count):
+            asked.append((assembly.decode(), name.decode()))
+            nodes._obj.contents = rows[0]
+            count._obj.value = 1
+            return 0
+        native = types.SimpleNamespace(TypeTreeNodeNative=Native, TypeTreeNode=lambda *a: a,
+                                       DLL=types.SimpleNamespace(TypeTreeGenerator_generateTreeNodesRaw=generate, TypeTreeGenerator_freeTreeNodesRaw=lambda *a: None))
+        with mock.patch.dict(sys.modules, {'TypeTreeGeneratorAPI.TypeTreeGenerator': native}):
+            got = layouts.ShippedLayouts.get_nodes(types.SimpleNamespace(ptr=None), 'Spiel.dll', 'Игра.Танк')
+        self.assertEqual((asked, got), ([('Spiel.dll', 'Игра.Танк')], [('Данные', '速度', 0, 4)]))
 
 
 if __name__ == '__main__':

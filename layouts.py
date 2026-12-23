@@ -1,7 +1,8 @@
 """Correct MonoBehaviour layouts for shipped player data.
 
-TypeTreeGeneratorAPI builds a class's layout from the game's assemblies, with three mistakes that make
-UnityPy misread real objects:
+TypeTreeGeneratorAPI builds a class's layout from the game's assemblies, with four mistakes that make
+UnityPy misread real objects, or nothing at all:
+  - its wrapper sends and reads names as ASCII, so a class or field in another script fails;
   - a float[,] field is laid out as a float, though Unity does not save arrays of several dimensions
     (signatures.py takes them out of the assemblies before the library reads them);
   - a string[] / List<string> field is typed "string" instead of a vector, so the reader takes the
@@ -11,7 +12,7 @@ UnityPy misread real objects:
 The nodes are fixed before UnityPy builds its tree: its C reader copies the flags at construction, so
 changing a finished node does nothing.
 """
-import struct
+import ctypes, struct, sys
 
 import signatures
 from UnityPy.helpers.TypeTreeGenerator import TypeTreeGenerator
@@ -27,6 +28,18 @@ class ShippedLayouts(TypeTreeGenerator):
         except (ValueError, KeyError, IndexError, struct.error):     # not an assembly as expected: the library gets it as it is
             pass
         super().load_dll(dll)
+
+    def get_nodes(self, assembly, fullname):
+        """The library's own, with names in UTF-8, which the library underneath reads and writes."""
+        native = sys.modules['TypeTreeGeneratorAPI.TypeTreeGenerator']
+        nodes, count = ctypes.POINTER(native.TypeTreeNodeNative)(), ctypes.c_int()
+        if native.DLL.TypeTreeGenerator_generateTreeNodesRaw(self.ptr, assembly.encode(), fullname.encode(), ctypes.byref(nodes), ctypes.byref(count)):
+            raise AssertionError('failed to dump nodes raw')
+        try:
+            array = ctypes.cast(nodes, ctypes.POINTER(native.TypeTreeNodeNative * count.value)).contents
+            return [native.TypeTreeNode(n.m_Type.decode(), n.m_Name.decode(), n.m_Level, n.m_MetaFlag) for n in array]
+        finally:
+            native.DLL.TypeTreeGenerator_freeTreeNodesRaw(nodes, count)
 
     def get_nodes_up(self, assembly, fullname):
         key = (assembly, fullname)
