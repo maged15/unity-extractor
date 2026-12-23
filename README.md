@@ -140,3 +140,8 @@ Add `--help` to any of them for the options. On Windows files are written one at
 `python -m unittest discover tests` checks an installation without needing a game.
 
 Use this only on games you own, and don't share what you extract. No game files are included here.
+
+## Licence
+
+[MIT](LICENSE). The patches in `d3dasm` are for two MIT projects, whose licences are beside them. The licence covers this
+tool, not what you recover with it: a game's code and assets still belong to the people who made it.
