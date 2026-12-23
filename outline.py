@@ -12,6 +12,7 @@ On request, objects that repeat without a shipped prefab get a new one, made fro
 """
 import collections, hashlib, re
 
+import broken
 import unity_text as ut
 
 STRUCTURE = {'m_Component', 'm_Father', 'm_Children', 'm_GameObject', 'm_Script', 'm_RootOrder', 'm_LocalEulerAnglesHint'}
@@ -70,14 +71,20 @@ class Tree:
             return '?'
         if o.type.name != 'MonoBehaviour':
             return o.type.name
-        s = o.parse_monobehaviour_head().m_Script
+        try:
+            s = o.parse_monobehaviour_head().m_Script
+        except Exception as e:  # noqa: BLE001 -- like no other component, so no copy is made of it
+            broken.note(o, e)
+            return '?'
         t = r.b.target(sf, {'m_FileID': s.m_FileID, 'm_PathID': s.m_PathID})
         if not (t and t[1] and s.m_PathID in t[1].objects):
             return f'{t[1].name if t and t[1] else ""}:{s.m_PathID}'
         known = r.__dict__.setdefault('script_classes', {})        # each bundle has its own copy of a script: the class counts
         k = t[1].name, t[2]
         if k not in known:
-            x = t[1].objects[t[2]].read_typetree()
+            x = broken.tree(t[1].objects[t[2]])
+            if x is None:
+                return '?'
             known[k] = '/'.join((x['m_AssemblyName'].removesuffix('.dll'), x['m_Namespace'], x['m_ClassName']))
         return known[k]
 
@@ -297,6 +304,9 @@ def compare(r, sf, tree, top, s, read, loose=False):
         if total < 3 or len(pairs) * 2 < total:               # too little of the prefab is left to call it a copy
             raise Unlike('too different')
     limit, changes = PER_OBJECT * len(pairs) + 8, []
+    added = [p for _, _, p in out.added] + [q for _, _, t in out.added_objects for q in (tree.tr[t][0], *tree.go[tree.tr[t][0]])]
+    if not all(readable(r, sf, p) for p in (*pairs, *added) if p in sf.objects):      # an instance cannot say that one of its objects is missing
+        raise Unlike('an object cannot be read')
 
     def key(home, v):
         t = r.b.target(home, v)
@@ -362,6 +372,16 @@ def compare(r, sf, tree, top, s, read, loose=False):
     out.source, out.root, out.parent, out.pairs, out.changes = s, top, tree.tr[top][2], pairs, changes
     out.id = int.from_bytes(hashlib.md5(f'instance/{sf.name}/{top}'.encode()).digest()[:8], 'little') >> 2 or 1
     return out
+
+
+def readable(r, sf, pid):
+    if (sf.name, pid) in broken.bad:
+        return False
+    try:
+        r.plain(sf, pid)
+    except Exception:  # noqa: BLE001 -- it is named when it is written
+        return False
+    return True
 
 
 def adds(r):

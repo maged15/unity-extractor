@@ -6,8 +6,9 @@ editor-only: it is left out and Unity fills in its default, rather than being gi
 Data is written losslessly: textures and meshes as the shipped bytes, floats in shortest form that
 reads back to the same bits.
 """
-import functools, json, math, struct
+import collections, functools, json, math, struct
 
+import broken
 from UnityPy.helpers import Tpk
 from UnityPy.helpers.UnityVersion import UnityVersion
 
@@ -255,7 +256,10 @@ def read_tags(ggm_objects):
     """Tag number -> name for a game version (custom tags start at 20000 in TagManager order)."""
     for o in ggm_objects:
         if o.type.name == 'TagManager':
-            return {**BUILTIN_TAGS, **{20000 + i: t for i, t in enumerate(o.read_typetree()['tags'])}}
+            tags = broken.tree(o)
+            if tags is None:                                    # the names of the game's own tags are lost
+                return collections.defaultdict(lambda: 'Untagged', BUILTIN_TAGS)
+            return {**BUILTIN_TAGS, **{20000 + i: t for i, t in enumerate(tags['tags'])}}
     raise ValueError('no TagManager')
 
 

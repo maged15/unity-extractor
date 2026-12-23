@@ -13,7 +13,7 @@ import hashlib, argparse, atexit, collections, contextlib, functools, gc, json, 
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import catalog, project_files as pf, unity_text as ut, unpack  # noqa: E402
+import broken, catalog, project_files as pf, unity_text as ut, unpack  # noqa: E402
 import editor_forms as ef  # noqa: E402
 import binary_writer, game_settings, joining, mixers, outline, raw_files, words  # noqa: E402
 from merge_assets import inline  # noqa: E402
@@ -42,7 +42,7 @@ def work(item):
 
 
 def call(job):
-    return job[0](WORK, job[1])
+    return job[0](WORK, job[1]), broken.take()
 
 
 class File:
@@ -73,6 +73,7 @@ def tool_version():
 class Recover:
     def __init__(self, a):
         self.a, self.t0 = a, time.time()
+        broken.install()
         self.out = Path(a.project).resolve()
         self.shipped = Path(a.game).resolve()            # the game's own folder; self.game has its files unpacked
         if self.out.exists() and any(self.out.iterdir()):
@@ -127,12 +128,14 @@ class Recover:
     def plan(self):
         side, ggm = self.b.side, self.b.side.file('globalgamemanagers')
         by = {o.type.name: o for o in ggm.objects.values()}
-        self.scenes = by['BuildSettings'].read_typetree()['scenes']
+        listed = broken.tree(by['BuildSettings'])
+        numbers = sorted(int(p.name[5:]) for p in self.data.glob('level*') if p.name[5:].isdigit())
+        self.scenes = listed['scenes'] if listed else [f'Assets/Scenes/level{i}.unity' for i in numbers]         # their names are lost with that object
         self.given = {}                       # (file, path id) -> path the game itself records
         self.bare = set()                     # those of them that come without an extension
         self.variants = collections.defaultdict(list)       # shader -> its other copies
         if 'ResourceManager' in by:
-            for path, p in by['ResourceManager'].read_typetree()['m_Container']:
+            for path, p in (broken.tree(by['ResourceManager']) or {'m_Container': ()})['m_Container']:
                 t = self.b.target(ggm, p)
                 if t and t[1] is not None and (t[1].name, t[2]) not in self.given:
                     self.given[(t[1].name, t[2])] = f'Assets/Resources/{path}'
@@ -148,7 +151,7 @@ class Recover:
         for sf in side.bundle_files:
             for o in sf.objects.values():
                 if o.type.name == 'AssetBundle':
-                    for path, info in o.read_typetree()['m_Container']:
+                    for path, info in (broken.tree(o) or {'m_Container': ()})['m_Container']:
                         p = info['asset']
                         if p['m_FileID'] or not p['m_PathID']:
                             continue
@@ -204,7 +207,9 @@ class Recover:
             yield from map(functools.partial(func, self), items)
             return
         with multiprocessing.get_context('fork').Pool(self.a.jobs, maxtasksperchild=20) as pool:
-            yield from pool.imap(call, [(func, i) for i in items])
+            for result, notes in pool.imap(call, [(func, i) for i in items]):
+                broken.add(notes)
+                yield result
 
     def picked(self):
         got = range(len(self.scenes)) if self.a.scenes is None else scene_numbers(self.a.scenes)
@@ -267,6 +272,14 @@ class Recover:
         f = self.files[guid] = File(rel, guid, kind, main, sf.name)
         return f
 
+    def extension(self, kind, sf, p, default):
+        """The file extension an asset's own data asks for."""
+        try:
+            return kind(self.b, sf, p)
+        except Exception as e:  # noqa: BLE001 -- it is not written then, and named
+            broken.note(sf.objects[p], e)
+            return default
+
     def assign(self):
         at_path = {}
         for sf in self.shared:
@@ -290,11 +303,11 @@ class Recover:
             owner = {}                                                        # behaviours of a state machine live in the controller's file
             for p in h.rest:
                 if sf.objects[p].type.name == 'AnimatorController':
-                    for v in sf.objects[p].read_typetree().get('m_StateMachineBehaviours', ()):
+                    for v in broken.tree(sf.objects[p], {}).get('m_StateMachineBehaviours', ()):
                         if not v['m_FileID'] and v['m_PathID'] in sf.objects:
                             owner[v['m_PathID']] = p
                 elif sf.objects[p].type.name in mixers.PARTS:                  # and groups and snapshots in their mixer's
-                    v = sf.objects[p].read_typetree()['m_AudioMixer']
+                    v = broken.tree(sf.objects[p], {}).get('m_AudioMixer', {'m_FileID': 0, 'm_PathID': 0})
                     if not v['m_FileID'] and v['m_PathID'] in sf.objects:
                         owner[p] = v['m_PathID']
             parts = collections.defaultdict(list)                             # a font asset with its texture and material was one file, like every object with others inside
@@ -311,11 +324,11 @@ class Recover:
                 t, k = o.type.name, (sf.name, p)
                 if t in SKIP or k in self.same or k in self.unmerged or t in ENGINE or ((t.endswith('Settings') or t.endswith('Manager')) and t != 'LightingSettings'):
                     continue
-                if t in RAW and not (t == 'Font' and raw_files.font_ext(self.b, sf, p) == '.fontsettings'):
+                if t in RAW and not (t == 'Font' and self.extension(raw_files.font_ext, sf, p, '.ttf') == '.fontsettings'):
                     f = self.new_file(sf, p, 'raw', RAW[t][0], RAW[t][1])
                     if t in raw_files.EXTENSION:
                         old = f.rel
-                        ext = raw_files.EXTENSION[t](self.b, sf, p)
+                        ext = self.extension(raw_files.EXTENSION[t], sf, p, RAW[t][0])
                         if ext != RAW[t][0]:
                             self.taken.discard(old.lower())
                             f.rel = self.free(old[:-len(RAW[t][0])] + ext)
@@ -349,7 +362,9 @@ class Recover:
     def script(self, sf, pid):
         k = (sf.name, pid)
         if k not in self.script_refs:
-            o = sf.objects[pid].read_typetree()
+            o = broken.tree(sf.objects[pid])
+            if o is None:
+                return '{fileID: 0}'
             self.script_refs[k] = self.code.ref(o['m_AssemblyName'], o['m_Namespace'], o['m_ClassName']) if self.code else None
             if self.script_refs[k] is None:
                 self.missing[f"script {o['m_AssemblyName']} {o['m_Namespace']}.{o['m_ClassName']}"] += 1
@@ -397,16 +412,23 @@ class Recover:
         return tree
 
     def docs(self, sf, pid, fid, guid, ref):
-        """[(file id, text)] of one shipped object."""
+        """[(file id, text)] of one shipped object; nothing for one that cannot be written."""
+        try:
+            return self.written(sf, pid, fid, guid, ref)
+        except Exception as e:  # noqa: BLE001 -- only this object is left out, and named
+            broken.note(sf.objects[pid], e)
+            return []
+
+    def written(self, sf, pid, fid, guid, ref):
         obj = sf.objects[pid]
         t = obj.type.name
         try:
             tree = self.plain(sf, pid)
         except Exception as e:  # noqa: BLE001
-            self.notes['object not readable'].append(f'{t} {self.b.ident(sf, pid)[1:]} in {sf.name}: {type(e).__name__} {str(e)[:120]}')
-            head = obj.parse_monobehaviour_head() if t == 'MonoBehaviour' else None
-            if head is None:
+            broken.note(obj, e)
+            if t != 'MonoBehaviour':
                 return []
+            head = obj.parse_monobehaviour_head()
             g = lambda p: {'m_FileID': p.m_FileID, 'm_PathID': p.m_PathID}
             tree = {'m_GameObject': g(head.m_GameObject), 'm_Enabled': head.m_Enabled, 'm_Script': g(head.m_Script), 'm_Name': head.m_Name}
         if t == 'AnimatorController':
@@ -494,6 +516,7 @@ class Recover:
             return
         docs, asked = [], set()
         owner = {p: c for c in f.copies for p in c.pairs}
+        gone = []
         for name, pid, fid in f.objects:
             sf = self.b.side.env.get_cab(name) or self.b.side.file(name)
             plain = ref = self.refs(sf, f.guid)
@@ -503,7 +526,11 @@ class Recover:
                 raw_files.write(self, sf, pid, f)
                 self.stats[f'raw {sf.objects[pid].type.name}'] += 1
                 return
-            docs += self.docs(sf, pid, fid, f.guid, ref)
+            got = self.docs(sf, pid, fid, f.guid, ref)
+            docs += got
+            if not got:
+                gone.append(fid)
+        docs = [(i, broken.unlisted(d, gone)) for i, d in docs]
         if not docs and not f.copies:                     # a variant can be nothing but its instance
             return
         if f.kind == 'prefab':
@@ -537,7 +564,7 @@ class Recover:
                 side[pid] = File(r, g, 'raw' if t in RAW else 'native', fid, sf.name)
         ref, docs, sky, settings = self.refs(sf, guid, local), [], {}, {}
         hierarchy, copies = outline.find(self, sf, functools.lru_cache(4096)(lambda p: self.plain(sf, p))) if self.prefabs else (outline.Tree(self, sf), [])
-        owner, asked = {}, set()
+        owner, asked, gone = {}, set(), []
         for c in copies:
             for p in c.pairs:
                 if p in sf.objects:
@@ -550,7 +577,11 @@ class Recover:
             if t in SKIP or pid in local or pid in owner or t in ENGINE:
                 continue
             if t in ('RenderSettings', 'LightmapSettings'):
-                tree = self.b.tree(sf, pid)
+                try:
+                    tree = self.b.tree(sf, pid)
+                except Exception as e:  # noqa: BLE001 -- Unity gives the scene its default settings
+                    broken.note(o, e)
+                    continue
                 if t == 'RenderSettings':
                     sky = tree
                 else:
@@ -558,7 +589,11 @@ class Recover:
                     tree = {**tree, 'm_GIWorkflowMode': 1, 'm_LightingDataAsset': {'raw': '{fileID: 112000000, guid: %s, type: 2}' % light}}
                 docs.append(ut.document(o.type.value, pid, self.b.node(sf, pid), tree, ref))
                 continue
-            docs += [d for _, d in self.docs(sf, pid, pid, guid, ref)]
+            got = self.docs(sf, pid, pid, guid, ref)
+            docs += [d for _, d in got]
+            if not got:
+                gone.append(pid)
+        docs = [broken.unlisted(d, gone) for d in docs]
         if copies:
             docs += self.instances(sf, copies, owner, asked, plain_ref, ref)
         if hierarchy.roots and self.lists_roots:
@@ -575,13 +610,19 @@ class Recover:
             r = self.refs(sf, s[1], local)
             if pid in side:
                 if side[pid].kind == 'raw':
-                    raw_files.write(self, sf, pid, side[pid])
+                    try:
+                        raw_files.write(self, sf, pid, side[pid])
+                    except Exception as e:  # noqa: BLE001
+                        broken.note(sf.objects[pid], e)
                 else:
                     d = self.docs(sf, pid, s[0], s[1], r)
-                    self.w.put(side[pid].rel, self.linked(side[pid].rel, ut.HEADER + ''.join(x for _, x in d)), pf.native(s[1], s[0]))
+                    if d:
+                        self.w.put(side[pid].rel, self.linked(side[pid].rel, ut.HEADER + ''.join(x for _, x in d)), pf.native(s[1], s[0]))
             else:
-                tree['m_LightProbes'] = {'m_FileID': 0, 'm_PathID': pid}
-                extra += ''.join(x for _, x in self.docs(sf, pid, s[0], s[1], r))
+                d = self.docs(sf, pid, s[0], s[1], r)
+                if d:
+                    tree['m_LightProbes'] = {'m_FileID': 0, 'm_PathID': pid}
+                    extra += ''.join(x for _, x in d)
         self.w.put(light_rel, self.linked(light_rel, ut.HEADER + ut.document(1120, 112000000, ut.editor_layout(1120), tree, self.refs(sf, light, local)) + extra), pf.native(light, 112000000))
         self.stats['scenes'] += 1
         self.stats['scene objects'] += len(docs)
@@ -594,7 +635,7 @@ class Recover:
             for q, x in sf.objects.items():
                 if x.type.name == 'GameObject':
                     own.add(q)
-                    own.update((c['component'] if 'component' in c else c)['m_PathID'] for c in x.read_typetree()['m_Component'])
+                    own.update((c['component'] if 'component' in c else c)['m_PathID'] for c in broken.tree(x, {'m_Component': ()})['m_Component'])
             self.owned = (sf.name, own)
         return pid not in self.owned[1]
 
@@ -615,6 +656,7 @@ class Recover:
                         self.notes['asset not written'].append(f'{f.rel}: {type(e).__name__} {str(e)[:200]}')
         except Exception:  # noqa: BLE001
             self.notes['scene not written'].append(f'{self.scenes[item[1]]}: {traceback.format_exc()[-600:]}')
+        self.notes['object not readable'] += [line for _, line in broken.take()]
         gc.collect()
         return item[0], item[1] if item[0] == 'scene' else len(item[1]), time.time() - t, self.missing - before[0], self.stats - before[1], dict(self.notes)
 
@@ -669,7 +711,9 @@ class Recover:
         for sf in self.shared + [self.b.side.file('globalgamemanagers.assets')] + [self.b.side.file(f'level{i}') for i in self.picked()]:
             for o in sf.objects.values():
                 if o.type.name == 'MonoScript':
-                    x = o.read_typetree()
+                    x = broken.tree(o)
+                    if x is None:
+                        continue
                     a = x['m_AssemblyName']
                     k = (a[:-4] if a.endswith('.dll') else a, x['m_Namespace'], x['m_ClassName'])
                     blank = x.get('m_PropertiesHash')
@@ -704,6 +748,8 @@ class Recover:
 
     def report(self):
         options = {k: v for k, v in vars(self.a).items() if k not in ('game', 'project', 'jobs', 'limit', 'editor') and v not in (None, False)}
+        self.notes['object not readable'] += [line for _, line in broken.take()]
+        self.notes = {k: list(dict.fromkeys(v)) for k, v in self.notes.items() if v}
         r = {'made by': 'unity-extractor', 'tool': tool_version(), 'game': self.name, 'unity': self.version, 'options': options, 'seconds': round(time.time() - self.t0), 'written': dict(sorted(self.stats.items())),
              'references without a target': dict(self.missing.most_common()), 'problems': {k: v for k, v in sorted(self.notes.items())},
              'assemblies': {a: [f, self.code.why.get(a, '')] for a, f in sorted(self.code.fate.items()) if f != 'engine'} if self.code else {}}

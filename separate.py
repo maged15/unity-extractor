@@ -6,7 +6,7 @@ cut out, moved back into the object's own space and shared by every object whose
 as batching static, so that a new build merges them again."""
 import collections, re
 
-import binary_writer
+import binary_writer, broken
 import project_files as pf
 import static_meshes as sm
 import unity_text as ut
@@ -32,11 +32,9 @@ def scene(r, i):
     todo, filters = [], {}
     for pid, o in sf.objects.items():
         t = o.type.name
-        if t == 'MeshFilter':
-            v = o.read_typetree()
+        if t == 'MeshFilter' and (v := broken.tree(o)):
             filters[v['m_GameObject']['m_PathID']] = (pid, v['m_Mesh'])
-        elif t == 'MeshRenderer':
-            v = o.read_typetree()
+        elif t == 'MeshRenderer' and (v := broken.tree(o)):
             if v['m_StaticBatchInfo']['subMeshCount']:
                 todo.append((pid, v['m_GameObject']['m_PathID'], v['m_StaticBatchInfo'], v['m_StaticBatchRoot']['m_PathID']))
     rows, stats, cache = [], collections.Counter(), {}
@@ -47,7 +45,8 @@ def scene(r, i):
         key = (t[1].name, t[2]) if t and t[1] is not None and t[2] in t[1].objects else None
         if key and key not in cache:
             whole = (t[1].objects[t[2]].peek_name() or '').startswith('Combined Mesh')
-            cache[key] = mesh_data(r, t[1], t[1].objects[t[2]].read_typetree()) if whole else None
+            v = broken.tree(t[1].objects[t[2]]) if whole else None
+            cache[key] = mesh_data(r, t[1], v) if v else None
         cm = cache.get(key)
         subs = cm.subs[info['firstSubMesh']:info['firstSubMesh'] + info['subMeshCount']] if cm else ()
         m = sc.matrix(sc.of[go]) if go in sc.of else None
@@ -70,9 +69,8 @@ def originals(r, item):
     sf = r.b.side.env.get_cab(name) or r.b.side.file(name)
     out = []
     for pid, o in sf.objects.items():
-        if o.type.name != 'Mesh' or (name, pid) in r.same or (o.peek_name() or '').startswith('Combined Mesh'):
+        if o.type.name != 'Mesh' or (name, pid) in r.same or (tree := broken.tree(o)) is None or tree['m_Name'].startswith('Combined Mesh'):
             continue
-        tree = o.read_typetree()
         n = len(tree['m_SubMeshes'])
         if n not in wanted or tree['m_VertexData']['m_VertexCount'] < min(wanted[n]):
             continue

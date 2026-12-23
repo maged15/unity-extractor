@@ -4,7 +4,7 @@ from pathlib import Path
 
 import UnityPy
 
-import compare_player_data as cpd
+import broken, compare_player_data as cpd
 import project_files as pf
 import unity_text as ut
 
@@ -71,7 +71,12 @@ def unity_version(data):
 
 
 def product(b):
-    p, _ = cpd.settings_tree(next(o for o in b.side.file('globalgamemanagers').objects.values() if o.type.name == 'PlayerSettings'))
+    o = next(o for o in b.side.file('globalgamemanagers').objects.values() if o.type.name == 'PlayerSettings')
+    try:
+        p, _ = cpd.settings_tree(o)
+    except Exception as e:  # noqa: BLE001 -- the names only help to tell the game's own code apart
+        broken.note(o, e)
+        return ()
     return (p['productName'], p['companyName'], p['companyName'].split(' ')[0])
 
 
@@ -80,11 +85,12 @@ def scene_guids(files):
     out = {}
     for sf in files:
         for o in sf.objects.values():
-            if o.type.name == 'TextAsset' and 'SceneGuidToPathMap' in (o.peek_name() or ''):
+            if o.type.name == 'TextAsset':
                 try:
-                    out.update({v: k for k, v in json.loads(o.read_typetree()['m_Script']).items()})
-                except ValueError:
-                    pass
+                    if 'SceneGuidToPathMap' in (o.peek_name() or ''):
+                        out.update({v: k for k, v in json.loads(o.read_typetree()['m_Script']).items()})
+                except Exception as e:  # noqa: BLE001 -- a table that cannot be read only costs the scenes their original ids
+                    broken.note(o, e)
     return out
 
 
@@ -101,8 +107,8 @@ def lit(t, kind, lightmapped):
 
 def lighting(b, sf, sky, settings, guid):
     """LightingData fields of a scene, from what the shipped scene keeps of its bake."""
-    baked = {o.read_typetree()['m_GameObject']['m_PathID']: p for p, o in sf.objects.items() if o.type.name in ('MeshRenderer', 'Terrain')
-             and lit(o.read_typetree(), o.type.name, bool(settings.get('m_Lightmaps')))}
+    renderers = [(p, o.type.name, broken.tree(o)) for p, o in sf.objects.items() if o.type.name in ('MeshRenderer', 'Terrain')]
+    baked = {t['m_GameObject']['m_PathID']: p for p, kind, t in renderers if t and lit(t, kind, bool(settings.get('m_Lightmaps')))}
     data, ids = [], []
     for p in baked.values():
         t = sf.objects[p].read_typetree()
@@ -111,11 +117,11 @@ def lighting(b, sf, sky, settings, guid):
                      'lightmapSTDynamic': t.get('m_LightmapTilingOffsetDynamic'), 'explicitProbeSetHash': probe_hash(t) or {f'bytes[{i}]': 0 for i in range(16)}})
         ids.append({'targetObject': p, 'targetPrefab': 0})
     cube = sky.get('m_GeneratedSkyboxReflection') or NONE
-    probes = [(p, o.read_typetree()) for p, o in sf.objects.items() if o.type.name == 'ReflectionProbe']
+    probes = [(p, broken.tree(o, {})) for p, o in sf.objects.items() if o.type.name == 'ReflectionProbe']
     held = [(p, t['m_BakedTexture']) for p, t in probes if (t.get('m_BakedTexture') or NONE)['m_PathID']]
     return {'m_ObjectHideFlags': 0, 'm_CorrespondingSourceObject': NONE, 'm_PrefabInstance': NONE, 'm_PrefabAsset': NONE, 'm_Name': 'LightingData',
             'm_Scene': {'raw': '{fileID: 102900000, guid: %s, type: 3}' % guid}, 'm_Lightmaps': settings.get('m_Lightmaps', []), 'm_AOTextures': [], 'm_LightmapsCacheFiles': [], 'm_LightProbes': NONE,
-            'm_LightmapsMode': settings.get('m_LightmapsMode', 1), 'm_BakedAmbientProbeInLinear': sky['m_AmbientProbe'], 'm_LightmappedRendererData': data, 'm_LightmappedRendererDataIDs': ids,
+            'm_LightmapsMode': settings.get('m_LightmapsMode', 1), 'm_BakedAmbientProbeInLinear': sky.get('m_AmbientProbe', {}), 'm_LightmappedRendererData': data, 'm_LightmappedRendererDataIDs': ids,
             'm_EnlightenSceneMapping': {'m_Renderers': [], 'm_Systems': [], 'm_Probesets': [], 'm_SystemAtlases': [], 'm_TerrainChunks': []}, 'm_EnlightenSceneMappingRendererIDs': [], 'm_Lights': [],
             'm_LightBakingOutputs': [], 'm_BakedReflectionProbeCubemapCacheFiles': [], 'm_BakedReflectionProbeCubemaps': ([cube] if cube['m_PathID'] else []) + [t for _, t in held],
             'm_BakedReflectionProbes': ([{'targetObject': 0, 'targetPrefab': 0}] if cube['m_PathID'] and held else []) + [{'targetObject': p, 'targetPrefab': 0} for p, _ in held],
@@ -152,7 +158,7 @@ def lightmap_quality(ggm):
     """Lightmap encoding of the build (0 low, 1 normal, 2 high): shaders are compiled for one, and it shows in their defines."""
     for o in ggm.objects.values():
         if o.type.name == 'GraphicsSettings':
-            for d in o.read_typetree().get('m_ShaderDefinesPerShaderCompiler') or ():
+            for d in broken.tree(o, {}).get('m_ShaderDefinesPerShaderCompiler') or ():
                 return next((q for q, bit in enumerate((25, 26, 27)) if d['defines_Tier1'][0] >> bit & 1), None)
 
 

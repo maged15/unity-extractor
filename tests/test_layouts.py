@@ -48,8 +48,10 @@ class ArraysOfSeveralDimensions(unittest.TestCase):
         old = assembly(fields, specs)
         new = signatures.saved_only(old)
         self.assertEqual(len(new), len(old))
-        self.assertEqual(new, assembly([bytes([FIELD]) + JAGGED, fields[1], fields[2], bytes([FIELD, 0x15, 0x12, 5, 1]) + JAGGED],
-                                       [bytes([0x15, 0x12, 9, 2, 0x08]) + JAGGED]))
+        want = bytearray(assembly([bytes([FIELD]) + JAGGED, fields[1], fields[2], bytes([FIELD, 0x15, 0x12, 5, 1]) + JAGGED],
+                                  [bytes([0x15, 0x12, 9, 2, 0x08]) + JAGGED]))
+        want[signatures.blobs(old)[3][2]] |= 0x80                          # a generic type given a float[,] is not saved at all
+        self.assertEqual(new, bytes(want))
 
     def test_pointer_sized_fields_are_marked_as_not_saved(self):
         old = assembly([bytes([FIELD, 0x18]), bytes([FIELD, 0x1D, 0x19]), bytes([FIELD, 0x15, 0x12, 5, 1, 0x18]), bytes([FIELD, R4])], [])

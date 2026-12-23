@@ -3,7 +3,8 @@
 Unity saves T[] and List<T>, never float[,]; the generator lays such a field out as one float and misreads all that follows.
 It does know that arrays of arrays are not saved, so each float[,] in a field's (or generic base class's) signature is
 rewritten, in the same number of bytes, as float[][]...[]. Nor does Unity save IntPtr and UIntPtr, which the
-generator takes for numbers of their own: such a field is marked [NonSerialized].
+generator takes for numbers of their own, and nothing of a field whose generic type is given a float[,]
+(as a 2022.3 build writes it): such fields are marked [NonSerialized].
 """
 import struct
 
@@ -140,6 +141,9 @@ def saved_only(dll):
         sig = bytearray(dll[start:start + length])
         flatten(sig, 0 if flags is None else 1)
         out[start:start + length] = sig
-        if flags is not None and pointer_sized(sig):
+        if flags is None:
+            continue
+        generic_of_one = sig[1:2] == b'\x15' and sig != dll[start:start + length]        # Name<float[,]>: a build saves nothing of it
+        if generic_of_one or pointer_sized(sig):
             out[flags] |= NOT_SERIALIZED
     return bytes(out)

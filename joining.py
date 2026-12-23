@@ -8,7 +8,7 @@ What a build leaves out does not count as a difference: a shader has only the va
 the vertex data that its materials use. The fullest mesh is kept, and a shader is rebuilt from the variants of all copies."""
 import collections, hashlib
 
-import raw_files
+import broken, raw_files
 from merge_assets import inline
 from pairing import settle
 
@@ -93,7 +93,7 @@ def candidates(r):
             if o.type.name in TYPES:
                 i = r.b.ident(sf, p)
                 if o.type.name == 'AnimatorController':                          # its state machine behaviours are parts of it, without a name of their own
-                    own = [v['m_PathID'] for v in o.read_typetree().get('m_StateMachineBehaviours', ()) if not v['m_FileID'] and v['m_PathID'] in sf.objects]
+                    own = [v['m_PathID'] for v in broken.tree(o, {}).get('m_StateMachineBehaviours', ()) if not v['m_FileID'] and v['m_PathID'] in sf.objects]
                     trees[(i[1], -1 - len(own))].append([(sf.name, q) for q in [p] + own])
                 elif i[1]:
                     groups[(i, 0 if o.type.name in ANY_SIZE and not i[1].startswith('Combined Mesh (') else o.byte_size)].append((sf.name, p))

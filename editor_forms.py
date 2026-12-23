@@ -7,6 +7,7 @@ import hashlib, math, re, struct, zlib
 from collections import defaultdict
 
 from animation_clips import AXES, FIELD, curves
+import broken
 import animation_names
 import muscles
 import project_files as pf
@@ -148,7 +149,9 @@ def plan_cutouts(r, file):
         for pid, o in sf.objects.items():
             if o.type.name != 'SpriteAtlas' or (sf.name, pid) not in r.at or (sf.name, pid) in r.same:
                 continue
-            tree = o.read_typetree()
+            tree = broken.tree(o)
+            if tree is None:
+                continue
             entries = {render_key(k): v for k, v in pairs(tree['m_RenderDataMap'])}
             for v in entries.values():                                  # a page stays only where a sprite could not be cut out of it
                 t = r.b.target(sf, v['texture'])
@@ -163,7 +166,9 @@ def plan_cutouts(r, file):
                 if k in taken or k not in r.at:
                     continue
                 home = r.b.side.env.get_cab(k[0]) or r.b.side.file(k[0])
-                sprite = home.objects[k[1]].read_typetree()
+                sprite = broken.tree(home.objects[k[1]])
+                if sprite is None:
+                    continue
                 data = entries.get(render_key(sprite['m_RenderDataKey']))
                 if sprite['m_RD']['texture']['m_PathID'] or data is None:
                     continue
@@ -184,7 +189,9 @@ def plan_cutouts(r, file):
             k = (sf.name, pid)
             if o.type.name != 'Sprite' or k in r.same or k in r.cutouts or k in lost:
                 continue
-            sprite = o.read_typetree()
+            sprite = broken.tree(o)
+            if sprite is None:
+                continue
             t = r.b.target(sf, sprite['m_RD']['texture'])
             if t and t[1] is not None:
                 kept.add((t[1].name, t[2]))                             # an older packer's sprite draws from the page itself
@@ -235,7 +242,7 @@ class PathNames:
         self.hierarchies.append(h)
         for o in h.sf.objects.values():
             if o.type.name == 'Avatar':
-                for c, p in o.read_typetree()['m_TOS']:
+                for c, p in broken.tree(o, {'m_TOS': ()})['m_TOS']:
                     self.names.setdefault(c, p)
 
     def invent(self, crc, stem='unknown_'):
@@ -285,7 +292,7 @@ class PathNames:
 
         def tree(pid):
             if pid not in trees:
-                trees[pid] = sf.objects[pid].read_typetree() if pid in sf.objects else None
+                trees[pid] = broken.tree(sf.objects.get(pid))
             return trees[pid]
 
         def body(go):
@@ -296,7 +303,8 @@ class PathNames:
         for o in [o for o in sf.objects.values() if o.type.name in ('Animator', 'Animation')]:
             if not left:
                 break
-            go = tree(o.read_typetree()['m_GameObject']['m_PathID'])
+            v = broken.tree(o)
+            go = v and tree(v['m_GameObject']['m_PathID'])
             stack = [(k['m_PathID'], '') for k in (tree(body(go)) or {'m_Children': []})['m_Children']] if go else []
             while stack and left:
                 t, above = stack.pop()
@@ -321,9 +329,9 @@ def learn_names(names, words, files, strings, scenes=()):
     for sf in files:
         for o in sf.objects.values():
             if o.type.name == 'AnimatorController':
-                words.update((k, v) for k, v in o.read_typetree()['m_TOS'])
+                words.update((k, v) for k, v in broken.tree(o, {'m_TOS': ()})['m_TOS'])
             elif o.type.name == 'AnimationClip':
-                bound = o.read_typetree()['m_ClipBindingConstant']['genericBindings']
+                bound = broken.tree(o, {'m_ClipBindingConstant': {'genericBindings': ()}})['m_ClipBindingConstant']['genericBindings']
                 unnamed |= animation_names.wanted(bound)
                 for g in bound:
                     paths.add(g['path'])
@@ -334,8 +342,8 @@ def learn_names(names, words, files, strings, scenes=()):
     for kind in ('Shader', 'Material', 'Mesh') if unnamed else ():
         for sf in files:
             for o in sf.objects.values():
-                if o.type.name == kind and any(w[0] == ('shape' if kind == 'Mesh' else 'material') for w in unnamed):
-                    unnamed = animation_names.learn(o.read_typetree(), kind, names.properties, unnamed)
+                if o.type.name == kind and any(w[0] == ('shape' if kind == 'Mesh' else 'material') for w in unnamed) and (v := broken.tree(o)):
+                    unnamed = animation_names.learn(v, kind, names.properties, unnamed)
     lost = names.find(paths)
     for sf in scenes if lost else ():
         lost = names.find_below_animators(lost, sf)
@@ -363,7 +371,9 @@ def script_fields(build, sf, v, cache):
     t = build.target(sf, v)
     if t is None or t[1] is None:
         return {}
-    s = t[1].objects[t[2]].read_typetree()
+    s = broken.tree(t[1].objects.get(t[2]))
+    if s is None:
+        return {}
     k = (s['m_AssemblyName'], (s['m_Namespace'] + '.' if s['m_Namespace'] else '') + s['m_ClassName'])
     if k not in cache:
         out = cache[k] = {}
@@ -503,7 +513,9 @@ def looping_placeholders(build, files):
         for o in sf.objects.values():
             if o.type.name != 'AnimatorController':
                 continue
-            t = o.read_typetree()
+            t = broken.tree(o)
+            if t is None:
+                continue
             for m in t['m_Controller']['m_StateMachineArray']:
                 for st in (x['data'] for x in m['data']['m_StateConstantArray']):
                     nodes = [n['data']['m_ClipID'] for b in st['m_BlendTreeConstantArray'][:1] for n in b['data']['m_NodeArray']]
