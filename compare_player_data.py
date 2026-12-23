@@ -384,7 +384,8 @@ def main():
     ap.add_argument('--prefix')
     ap.add_argument('--out', type=Path)
     args = ap.parse_args()
-    van, built = Side(args.vanilla, args.bundles), Side(args.built, args.bundles)
+    import game_settings                             # it imports this module, so only here
+    van, built = (Side(g, args.bundles, game_settings.unity_version(data_dir(g))) for g in (args.vanilla, args.built))     # each player's layouts by its own version's rules
     only = set(args.only.split(',')) if args.only else None
     report = {}
 
