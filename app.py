@@ -20,6 +20,9 @@ HERE = Path(__file__).resolve().parent
 WINDOWS, MAC = sys.platform == 'win32', sys.platform == 'darwin'
 KEEP = Path(os.environ.get('APPDATA') or (Path.home() / 'Library/Application Support' if MAC else os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')) / 'unity-extractor' / 'app.json'
 VENV = HERE / '.venv' / ('Scripts/python.exe' if WINDOWS else 'bin/python')
+# Started by a double click there is no console, and every program started from such a process would open one of its own.
+PYTHON = str(Path(sys.executable).with_name('python.exe')) if sys.executable.lower().endswith('pythonw.exe') else sys.executable
+HIDDEN = {'creationflags': 0x08000000} if WINDOWS else {}
 LIGHT = dict(back='#f4f5f8', card='#ffffff', line='#d9dde5', text='#1c2230', soft='#626c7f', main='#2f5bd8', over='#254bb8', on='#ffffff', good='#17794a', warn='#9a5b00', bad='#b3261e', field='#ffffff')
 DARK = dict(back='#15171c', card='#1e2229', line='#343a46', text='#e9ebf1', soft='#9ba4b5', main='#5b82f7', over='#7396ff', on='#0f1115', good='#5ecb95', warn='#e8b04a', bad='#ff8a80', field='#171a20')
 CODE = (('auto', "The game's own code as source, other libraries as DLLs (recommended)"), ('all', 'Try source for everything'), ('libraries', 'Keep all code as DLLs (fastest)'))
@@ -123,7 +126,7 @@ class Run:
         self.stopped = True
         if self.p.poll() is None:
             if WINDOWS:
-                subprocess.run(['taskkill', '/T', '/F', '/PID', str(self.p.pid)], capture_output=True)
+                subprocess.run(['taskkill', '/T', '/F', '/PID', str(self.p.pid)], capture_output=True, **HIDDEN)
             else:
                 os.killpg(self.p.pid, signal.SIGTERM)
 
@@ -136,7 +139,7 @@ class App:
             self.kept = json.loads(KEEP.read_text())
         except (OSError, ValueError):
             self.kept = {}
-        self.python = str(VENV) if VENV.exists() else os.environ.get('UNITY_EXTRACTOR_PYTHON') or sys.executable
+        self.python = str(VENV) if VENV.exists() else os.environ.get('UNITY_EXTRACTOR_PYTHON') or PYTHON
         self.ready, self.found, self.sizes = None, {}, {}
         self.c = DARK if dark() else LIGHT
         root.title('unity-extractor')
@@ -316,7 +319,7 @@ class App:
         need = [re.split(r'[=<>]', l)[0].strip() for l in (HERE / 'requirements.txt').read_text().splitlines() if l.strip()]
         code = 'import importlib.util as u, os, sys; sys.path += [p for p in [os.environ.get("UNITY_EXTRACTOR_NUMPY")] if p]; print(",".join(n for n in sys.argv[1:] if u.find_spec({"Pillow": "PIL"}.get(n, n)) is None))'
         try:
-            r = subprocess.run([self.python, '-c', code, *need], capture_output=True, text=True, timeout=60)
+            r = subprocess.run([self.python, '-c', code, *need], capture_output=True, text=True, timeout=60, **HIDDEN)
             self.ready = [x for x in r.stdout.strip().split(',') if x] if r.returncode == 0 else need
         except (OSError, subprocess.SubprocessError):
             self.ready = need
@@ -392,7 +395,7 @@ class App:
             d = self.kept.get('d3dasm') or os.environ.get('D3DASM') or shutil.which('d3dasm') or (HERE / 'shader_rebuild' / 'd3dasm')
             self.found['d3dasm'] = d if Path(d).is_file() else None
             self.tool('Shader decompiler', 'Good' if self.found['d3dasm'] else 'Warn', 'd3dasm found' if self.found['d3dasm'] else 'd3dasm not found: Direct3D shaders keep their properties only', None if self.found['d3dasm'] else ('Locate...', self.locate_d3dasm))
-            self.tool('ffmpeg', 'Good' if shutil.which('ffmpeg') else 'Warn', 'found' if shutil.which('ffmpeg') else 'not found: some sounds cannot be written')
+            self.tool('ffmpeg', 'Good' if shutil.which('ffmpeg') else 'Warn', 'found' if shutil.which('ffmpeg') else 'not found: some sounds cannot be written. Get it from ffmpeg.org and put it on your PATH')
         self.start_recover.state(['!disabled' if ok else 'disabled'])
 
     def locate_editor(self):
@@ -413,7 +416,7 @@ class App:
     def install(self):
         if not messagebox.askokcancel('unity-extractor', 'This downloads the Python packages in requirements.txt from pypi.org and puts them into a folder named .venv beside this program. Continue?'):
             return
-        steps = [[sys.executable, '-m', 'venv', str(HERE / '.venv')], [str(VENV), '-m', 'pip', 'install', '--disable-pip-version-check', '-r', str(HERE / 'requirements.txt')]]
+        steps = [[PYTHON, '-m', 'venv', str(HERE / '.venv')], [str(VENV), '-m', 'pip', 'install', '--disable-pip-version-check', '-r', str(HERE / 'requirements.txt')]]
 
         def done(code):
             if code == 0 and steps:
