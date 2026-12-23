@@ -109,6 +109,12 @@ class Sound(unittest.TestCase):
         self.assertEqual(r.stderr, b'')
         return r.stdout
 
+    def test_no_ffmpeg_is_no_reason_to_stop(self):
+        import raw_files
+        from unittest import mock
+        with mock.patch.dict('os.environ', PATH=''):
+            self.assertEqual(raw_files.make_setups({1, 2}), {})
+
     @needs_ffmpeg
     def test_vorbis_goes_back_unchanged(self):
         with tempfile.TemporaryDirectory() as d:

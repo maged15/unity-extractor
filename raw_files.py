@@ -1,5 +1,5 @@
 """Assets Unity imports from a file format of their own: sound, fonts, text, video and shaders."""
-import collections, json, os, re, struct, subprocess, sys, zlib
+import collections, json, os, re, shutil, struct, subprocess, sys, zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -71,6 +71,8 @@ def make_setups(wanted):
     FMOD drops these headers from the data. They depend only on the encoder settings, so encoding silence with
     libvorbis at every rate and quality makes them again, and the CRC32 kept in the game proves which one is right."""
     out = {}
+    if not shutil.which('ffmpeg'):
+        return out
 
     def one(job):
         ch, rate, q = job
@@ -163,7 +165,8 @@ def sound(r, sf, pid, f):
                 ch, rate = ac.fsb(data)[:2]
                 sound, = fmod_toolkit.raw_to_wav(data, 'sound', ch, rate, False).values()
             except Exception as e:  # noqa: BLE001
-                r.notes['sound not recovered'].append(f'{f.rel}: Vorbis header {crc:08x} could not be made, decoding failed ({type(e).__name__})')
+                why = 'could not be made' if shutil.which('ffmpeg') else 'cannot be made without ffmpeg'
+                r.notes['sound not recovered'].append(f'{f.rel}: Vorbis header {crc:08x} {why}, decoding failed ({type(e).__name__})')
                 return
             r.notes['sound decoded to WAV'].append(f.rel)
             f.rel = r.free(f.rel[:-4] + '.wav')
@@ -301,7 +304,9 @@ def prepare(r):
             except Exception as e:  # noqa: BLE001
                 r.notes['sound not recovered'].append(f'{f.rel}: {e}')
     r.setups = make_setups(set(wanted)) if wanted else {}
-    if wanted:
+    if wanted and not shutil.which('ffmpeg'):
+        r.log(f'sounds: ffmpeg not found, so {sum(wanted.values())} Vorbis sounds can only be decoded, or are left out where that is not possible either')
+    elif wanted:
         r.log(f'sounds: {len(r.setups)} of {len(wanted)} Vorbis headers made, for {sum(n for c, n in wanted.items() if c in r.setups)} of {sum(wanted.values())} sounds')
     r.d3dasm = None
     if not r.a.no_shaders:
