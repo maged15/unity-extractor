@@ -443,6 +443,7 @@ class Finals:
         if len(entries) != 1 or entries[0][0] is t.begin or len(entries[0][1]) != 1:
             return False
         head, (p,) = entries[0]
+        self.w.rewritten = True
         old = t.begin
         new = self.block(old, [], ('try', head, t.hand))
         new.kind, t.begin, t.first = old.kind, new, head
