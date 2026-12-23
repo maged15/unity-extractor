@@ -41,6 +41,9 @@ PREFIX = {'progVertex': 'vs', 'progFragment': 'ps', 'progGeometry': 'gs', 'progH
           'progDomain': 'ds'}
 
 
+# A subshader may not be empty in source; it is in a build when all its passes were only for the editor. This one is left out of builds too.
+EDITOR_ONLY = ['\t\tPass', '\t\t{', '\t\t\tName "SceneSelectionPass"', '\t\t\tTags { "LightMode"="SceneSelectionPass" }', '\t\t\tColorMask 0', '\t\t\tZWrite Off', '\t\t}']
+
 CUBE_SHADOWS = '''#if !defined(SHADER_API_D3D11) && defined(SHADER_STAGE_FRAGMENT) // OpenGL, Vulkan and Metal lack this lookup for cube maps
 #define SampleCmpLevelZero SampleCmp
 #endif
@@ -193,6 +196,8 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
             lines.append(f'\t\t{tag}')
         if ss['m_LOD']:
             lines.append(f'\t\tLOD {ss["m_LOD"]}')
+        if not ss['m_Passes']:
+            lines += EDITOR_ONLY
         for pi, p in enumerate(ss['m_Passes']):
             if p['m_Type'] == 1:
                 lines.append(f'\t\tUsePass {sl.quote(p["m_UseName"])}')
