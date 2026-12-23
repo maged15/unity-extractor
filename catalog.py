@@ -5,7 +5,8 @@ import base64, json, re, struct, sys
 
 
 def decode(path):
-    d = json.load(open(path, encoding='utf-8'))
+    with open(path, encoding='utf-8') as f:
+        d = json.load(f)
     keys, buckets, entries = (base64.b64decode(d[k]) for k in ('m_KeyDataString', 'm_BucketDataString', 'm_EntryDataString'))
     ids, prefixes = d['m_InternalIds'], d.get('m_InternalIdPrefixes') or []
     full = lambda s: prefixes[int(s.split('#', 1)[0])] + s.split('#', 1)[1] if prefixes and re.match(r'\d+#', s) else s

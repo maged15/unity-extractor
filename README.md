@@ -117,4 +117,6 @@ The same from a command line, with a few more options:
 
 Add `--help` to any of them for the options. On Windows files are written one at a time, which takes longer.
 
+`python -m unittest discover tests` checks an installation without needing a game.
+
 Use this only on games you own, and don't share what you extract. No game files are included here.

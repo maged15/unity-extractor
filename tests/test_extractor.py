@@ -1,0 +1,181 @@
+"""Checks that need no game: python -m unittest discover tests
+
+Everything here is made up on the spot. Tests that need ffmpeg are skipped without it."""
+import io, json, random, re, shutil, struct, subprocess, sys, tarfile, tempfile, unittest, zlib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import animation_names, audio_clips, avatar_masks, binary_writer, catalog, controllers, project_files, raw_files, unity_fileid, words  # noqa: E401,E402
+import editor_forms as ef, unity_text as ut  # noqa: E401,E402
+
+crc = lambda s: zlib.crc32(s.encode())
+
+
+class Text(unittest.TestCase):
+    def test_numbers_come_back_bit_for_bit(self):
+        rnd = random.Random(1)
+        for _ in range(20000):
+            v, = struct.unpack('<f', struct.pack('<I', rnd.getrandbits(32)))
+            t = ut.number('float', v)
+            if v == v and abs(v) != float('inf'):
+                self.assertEqual(struct.pack('<f', float(t)), struct.pack('<f', v), t)
+        self.assertEqual([ut.number('float', struct.unpack('<f', struct.pack('<f', x))[0]) for x in (0.1, 1.0, -0.0, 1e-7)], ['0.1', '1', '-0', '1e-07'])
+
+    def test_text_is_quoted_when_yaml_would_read_it_differently(self):
+        for s in ('plain name', 'a/b_c.d (1)'):
+            self.assertEqual(ut.text(s), s)
+        for s in ('true', 'null', '12 rounds', '- dash', 'a: b', 'two\r\nlines', 'ends ', 'größe', '"quoted"', '#5'):
+            self.assertEqual(json.loads(ut.text(s)), s)
+
+    def test_script_ids_match_unity(self):
+        self.assertEqual(unity_fileid.file_id('UnityEngine.UI', 'Image'), -765806418)
+        self.assertEqual(unity_fileid.file_id('UnityEngine.UI', 'Text'), 708705254)
+        self.assertEqual(unity_fileid.file_id('UnityEngine.UI', 'Button'), 1392445389)
+
+    def test_guids_are_stable_and_distinct(self):
+        self.assertEqual(project_files.guid_for('Assets/A.mat'), project_files.guid_for('Assets/A.mat'))
+        self.assertNotEqual(project_files.guid_for('Assets/A.mat'), project_files.guid_for('Assets/B.mat'))
+        self.assertRegex(project_files.guid_for('Assets/A.mat'), '^[0-9a-f]{32}$')
+
+
+class Names(unittest.TestCase):
+    def test_words_from_the_code_give_parameter_names(self):
+        self.assertEqual(words.find({crc('IsMoving'), crc('turretSpeed')}, {'IsMoving', 'Other', 'turretSpeed'}), {crc('IsMoving'): 'IsMoving', crc('turretSpeed'): 'turretSpeed'})
+
+    def test_an_invented_path_has_the_hash_asked_for(self):
+        for wanted in (0xdeadbeef, 1, 0xffffffff):
+            self.assertEqual(crc(ef.PathNames().invent(wanted)), wanted)
+
+    def test_material_and_constraint_bindings(self):
+        low = lambda s: crc(s) & 0x0fffffff
+        names = {('material', low('_Glow')): '_Glow'}
+        self.assertEqual(animation_names.name_of({'customType': 22, 'attribute': low('_Glow') | 5 << 28}, names), 'material._Glow.g')
+        self.assertEqual(animation_names.name_of({'customType': 21, 'attribute': 3}, {}), 'm_Materials.Array.data[3]')
+        self.assertEqual(animation_names.name_of({'customType': 31, 'attribute': 2 << 4 | 12}, {}), 'm_Sources.Array.data[2].weight')
+
+    def test_masks(self):
+        self.assertEqual(sum(avatar_masks.body_parts((0xffffffff, 0xffffffff, 0x7ffff))), len(avatar_masks.PARTS))
+        start, bits = next((at, n) for at, n in avatar_masks.PARTS if n > 1)
+        with self.assertRaises(ValueError):                              # half a body part has no editor form
+            avatar_masks.body_parts([1 << start >> 32 * i & 0xffffffff for i in range(3)])
+        self.assertIn("m_Path: 'Arm: left'", avatar_masks.mask_text('M', [1, 0], [('Arm: left', 1.0)]))
+
+
+def machine(states, selectors, default=0):
+    zero = dict.fromkeys(('m_TagID', 'm_SpeedParamID', 'm_MirrorParamID', 'm_CycleOffsetParamID', 'm_TimeParamID', 'm_CycleOffset', 'm_IKOnFeet', 'm_Mirror'), 0)
+    return {'m_StateConstantArray': [{'data': {**zero, 'm_NameID': crc(s.rsplit('.', 1)[1]), 'm_FullPathID': crc(s), 'm_PathID': 0, 'm_Speed': 1.0, 'm_WriteDefaultValues': True, 'm_Loop': False, 'm_TransitionConstantArray': [],
+                                               'm_BlendTreeConstantIndexArray': [], 'm_BlendTreeConstantArray': []}} for s in states],
+            'm_SelectorStateConstantArray': [{'data': {'m_FullPathID': crc(p), 'm_IsEntry': e, 'm_TransitionConstantArray': [{'data': {'m_Destination': d, 'm_ConditionConstantArray': []}}]}} for p, e, d in selectors],
+            'm_AnyStateTransitionConstantArray': [], 'm_DefaultState': default}
+
+
+class Controllers(unittest.TestCase):
+    def docs(self):
+        states = ['Base.Idle', 'Base.Move.Walk', 'Base.Move.Fast.Run']
+        known = {crc(x): x for s in states for x in (s, s.rsplit('.', 1)[1])} | {crc('Base'): 'Base'}          # like a build: no path of a nested machine
+        layer = {'m_StateMachineIndex': 0, 'm_StateMachineSynchronizedLayerIndex': 0, 'm_Binding': crc('Base'), '(int&)m_LayerBlendingMode': 0, 'm_DefaultWeight': 1.0, 'm_IKPass': False, 'm_SyncedLayerAffectsTiming': False,
+                 'm_BodyMask': {'word0': 0xffffffff, 'word1': 0xffffffff, 'word2': 0x7ffff}, 'm_SkeletonMask': {'data': {'m_Data': []}}}
+        tree = {'m_Name': 'C', 'm_TOS': list(known.items()), 'm_AnimationClips': [], 'm_StateMachineBehaviours': [],
+                'm_Controller': {'m_LayerArray': [{'data': layer}], 'm_Values': {'data': {'m_ValueArray': []}}, 'm_DefaultValues': {'data': {}}, 'm_StateMachineArray': [
+                    {'data': machine(states, [('Base', True, 0), ('Base', False, -1), ('Base.Move', True, 1), ('Base.Move', False, 0), ('Base.Move.Fast', True, 2), ('Base.Move.Fast', False, 1)])}]}}
+        warnings = []
+        return controllers.docs(tree, '0' * 32, lambda v, n=None: '{fileID: 0}', ef.PathNames(), warnings.append), warnings
+
+    def test_nested_state_machines_get_their_names_and_places(self):
+        docs, warnings = self.docs()
+        named = {i: re.search(r'm_Name: ?(.*)', d)[1] for i, d in docs}
+        kids = {named[i]: ([named[int(x)] for x in re.findall(r'm_State: {fileID: (\d+)}', d)], [named[int(x)] for x in re.findall(r'm_StateMachine: {fileID: (\d+)}', d)]) for i, d in docs if '!u!1107 ' in d}
+        self.assertEqual(kids, {'Base': (['Idle'], ['Move']), 'Move': (['Walk'], ['Fast']), 'Fast': (['Run'], [])})
+        self.assertEqual(warnings, [])
+        self.assertEqual(len({i for i, _ in docs}), len(docs))
+
+
+def bank(packets, channels, rate, samples, setup):
+    """An FSB5 bank as the games hold it: packets without their headers, and the checksum of the setup header."""
+    body = b''.join(struct.pack('<H', len(p)) + p for p in packets) + b'\0\0'
+    body += bytes(-len(body) % 32)
+    code = {v: k for k, v in audio_clips.RATES.items()}[rate]
+    head = struct.pack('<Q', 1 | code << 1 | (channels - 1) << 5 | samples << 34) + struct.pack('<I', 4 << 1 | 11 << 25) + struct.pack('<I', zlib.crc32(setup))
+    return struct.pack('<4s6I', b'FSB5', 1, 1, len(head), 0, len(body), 15) + bytes(60 - 28) + head + body
+
+
+@unittest.skipUnless(shutil.which('ffmpeg'), 'ffmpeg is not installed')
+class Sound(unittest.TestCase):
+    def sound(self, path):
+        r = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(path), '-f', 's16le', '-'], capture_output=True)
+        self.assertEqual(r.stderr, b'')
+        return r.stdout
+
+    def test_vorbis_goes_back_unchanged(self):
+        with tempfile.TemporaryDirectory() as d:
+            for channels, seconds in ((2, 7), (1, 0.3)):
+                a, b = Path(d, f'a{channels}.ogg'), Path(d, f'b{channels}.ogg')
+                subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', f'anoisesrc=d={seconds}:r=44100:a=0.3', '-ac', str(channels), '-c:a', 'libvorbis', '-q:a', '3', str(a)], check=True)
+                found = audio_clips.ogg_packets(a.read_bytes())
+                (ident, _), _, (setup, _), *audio = found
+                data = bank([p for p, _ in audio], channels, 44100, audio[-1][1], setup)
+                self.assertEqual(audio_clips.fsb(data)[:4], (channels, 44100, audio[-1][1], zlib.crc32(setup)))
+                b.write_bytes(audio_clips.rebuild(data, {zlib.crc32(setup): setup}, ident[28]))
+                self.assertEqual(self.sound(b), self.sound(a))
+                self.assertGreaterEqual(b.stat().st_size, audio_clips.ROOM * channels * seconds * 0.99)          # or Unity lowers the quality
+
+    def test_checksum_is_the_one_ogg_uses(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = Path(d, 'a.ogg')
+            subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'anullsrc', '-t', '0.1', '-c:a', 'libvorbis', str(a)], check=True)
+            b = a.read_bytes()
+        n = b[26]
+        page = b[:27 + n + sum(b[27:27 + n])]
+        self.assertEqual(audio_clips.ogg_crc(page[:22] + bytes(4) + page[26:]), struct.unpack('<I', page[22:26])[0])
+
+    def test_quality_table(self):
+        self.assertGreater(len(raw_files.QUALITY), 100)
+        self.assertTrue(all(0 <= q <= 1 and re.fullmatch(r'\d+/[12]/[0-9a-f]{8}', k) for k, q in raw_files.QUALITY.items()))
+
+
+class Files(unittest.TestCase):
+    def test_binary_assets_read_back(self):
+        import UnityPy
+        version = '2022.3.62f2'
+        ut.set_version(version)
+        from UnityPy.helpers.TypeTreeHelper import TypeTreeNode
+        node = lambda level, kind, name, *kids, flag=0, size=-1: TypeTreeNode(m_Level=level, m_Type=kind, m_Name=name, m_ByteSize=size, m_Version=1, m_MetaFlag=flag, m_Children=list(kids))
+        string = lambda level, name: node(level, 'string', name, node(level + 1, 'Array', 'Array', node(level + 2, 'int', 'size', size=4), node(level + 2, 'char', 'data', size=1), flag=0x4000), flag=0x8000)
+        root = node(0, 'TextAsset', 'Base', string(1, 'm_Name'), string(1, 'm_Script'))
+        tree = {'m_Name': 'hello', 'm_Script': 'some text\n'}
+        o, = UnityPy.load(io.BytesIO(binary_writer.asset(version, 49, 4900000, root, tree))).objects
+        self.assertEqual((o.path_id, o.type.name, o.read_typetree()), (4900000, 'TextAsset', tree))
+
+    def test_catalog(self):
+        import base64
+        keys, offs = b'', []
+        for k in ('tank', 'a' * 32, 'units', 'units.bundle'):
+            offs.append(len(keys))
+            keys += b'\0' + struct.pack('<i', len(k)) + k.encode()
+        members = [[0], [0], [0], [1]]
+        buckets = struct.pack('<i', 4) + b''.join(struct.pack(f'<ii{len(m)}i', o, len(m), *m) for o, m in zip(offs, members))
+        rows = [(0, 0, 3, 0, -1, 0, 0), (1, 1, -1, 0, -1, 3, 0)]
+        entries = struct.pack('<i', 2) + b''.join(struct.pack('<7i', *r) for r in rows)
+        d = {'m_InternalIds': ['Assets/Tank.prefab', 'x/units_assets_all.bundle'], 'm_ProviderIds': ['a.BundledAssetProvider', 'a.AssetBundleProvider']}
+        d |= {k: base64.b64encode(v).decode() for k, v in (('m_KeyDataString', keys), ('m_BucketDataString', buckets), ('m_EntryDataString', entries))}
+        with tempfile.TemporaryDirectory() as t:
+            p = Path(t, 'catalog.json')
+            p.write_text(json.dumps(d))
+            self.assertEqual(catalog.decode(p), [{'internal': 'Assets/Tank.prefab', 'address': 'tank', 'bundle': 'units_assets_all.bundle', 'group': 'units', 'guid': 'a' * 32, 'labels': ['units']}])
+
+    def test_package_brings_what_an_asset_needs(self):
+        with tempfile.TemporaryDirectory() as t:
+            w, g = project_files.Writer(Path(t, 'P')), project_files.guid_for
+            for rel, needs in (('Assets/A/Tank.prefab', 'Assets/B/Steel.mat'), ('Assets/B/Steel.mat', 'Assets/B/Rust.asset'), ('Assets/B/Rust.asset', None), ('Assets/B/Unused.asset', None)):
+                w.put(rel, f'%YAML 1.1\nx: {{guid: {g(needs)}, type: 2}}\n'.encode() if needs else b'%YAML 1.1\n', project_files.default(g(rel)))
+            out = Path(t, 'o.unitypackage')
+            r = subprocess.run([sys.executable, str(ROOT / 'package.py'), str(Path(t, 'P')), str(out), 'Assets/A/*'], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with tarfile.open(out) as f:
+                names = {f.extractfile(m).read().decode() for m in f.getmembers() if m.name.endswith('/pathname')}
+        self.assertEqual({n for n in names if Path(n).suffix}, {'Assets/A/Tank.prefab', 'Assets/B/Steel.mat', 'Assets/B/Rust.asset'})
+
+
+if __name__ == '__main__':
+    unittest.main()
