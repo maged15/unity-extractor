@@ -51,7 +51,7 @@ def against_zero(c, came):
 class Finally:
     def __init__(self, w, t):
         self.w, self.x, self.t = w, w.x, t
-        self.body, self.tests, self.ends, self.acts = set(), {}, {}, False
+        self.body, self.tests, self.ends, self.acts, self.dead = set(), {}, {}, False, set()
 
     def caught(self, v):
         return v is not None and v.op == 'caught' and v.a[0] is self.t
@@ -62,10 +62,52 @@ class Finally:
 
     def counts(self, q):
         """A statement that does something: looking whether `this` is there does not."""
+        if q in self.dead:
+            return False
         if q.op == 'check':
             v, side = against_zero(q.a[0], {})
             return not (side and self.this(v))
         return q.op in DONE
+
+    def forgotten(self, preds):
+        """A store into a variable that nothing reads once the exception is on its way: the compiler moved it here
+        from before the try block, where the other ways do not need it."""
+        b, alone = self.t.hand, []
+        while b in self.body and b not in alone and all(q in self.body or q is self.t.begin for q in preds.get(b, ())):
+            alone.append(b)
+            if b.term[0] != 'jump':
+                break
+            b = b.term[1]
+        stores = [q for b in alone for q in b.stmts if q.op == 'store' and q.a[0] == 'local']
+        if not stores:
+            return
+        later, todo = set(self.body), []
+        for u in self.x.trys:                                               # and what the handlers around go through
+            if u is not self.t and self.t.begin in u.body:
+                outer = Finally(self.w, u)
+                try:
+                    outer.handler()
+                    later |= outer.body
+                except No:
+                    todo.append(u.hand)
+        while todo:
+            b = todo.pop()
+            if b not in later:
+                later.add(b)
+                todo += self.x.targets(b)
+        read = set()
+        for b in later:
+            values = [*(q for q in b.stmts if q.op in DONE and q not in stores), *(e for e in b.term[1:2] if isinstance(e, E))]      # a value nobody uses is not read
+            done = set()
+            while values:
+                e = real(values.pop())
+                if id(e) in done:
+                    continue
+                done.add(id(e))
+                if e.op in ('load', 'addr') and e.a[0] == 'local':
+                    read.add(e.a[1])
+                values += [v for q, v in e.a['args'] if q in later] if e.op == 'phi' else self.w.parts(e)
+        self.dead = {q for q in stores if q.a[1] not in read}
 
     def handler(self):
         """The blocks of the handler; on its way the exception is there, and every way ends in passing it on."""
@@ -115,7 +157,7 @@ class Finally:
         while True:
             b = at.b
             for i in range(at.i, len(b.stmts)):
-                if b.stmts[i].op in DONE:
+                if b.stmts[i].op in DONE and b.stmts[i] not in self.dead:
                     return b.stmts[i], at.on(i)
             if b in seen:
                 raise No
@@ -135,7 +177,17 @@ class Finally:
     @staticmethod
     def constant(c, came):
         v, other = against_zero(c, came)
-        return (v.a != 0) == other if v is not None and v.op == 'const' else None
+        if v is None:
+            return None
+        seen, todo, got = set(), [v], set()                                 # through a loop the same constant may come round in merges
+        while todo:
+            q = real(todo.pop())
+            if q.op != 'phi':
+                got.add(q.a if q.op == 'const' else None)
+            elif id(q) not in seen:
+                seen.add(id(q))
+                todo += [x for _, x in q.a['args']]
+        return (got.pop() != 0) == other if len(got) == 1 and None not in got else None
 
     def same(self, a, b, ca, cb, made):
         """True when two values, one on the handler's way and one on another, are provably one."""
@@ -264,7 +316,9 @@ class Finally:
             raise No
 
         def onward(a):
-            while a.i >= len(a.b.stmts) and a.b.term[0] == 'jump' and len(a.b.stmts) == 0:
+            for _ in range(100):
+                if a.i < len(a.b.stmts) or a.b.term[0] != 'jump':
+                    break
                 a = a.to(a.b.term[1])
             return a
         ends = [onward(a) for a in ends]
@@ -294,6 +348,8 @@ class Finally:
     def find(self):
         """The ways out: [(cut, where to go on)], and the blocks that stay part of the try block for them."""
         t = self.t
+        self.forgotten(self.preds)
+        self.acts = any(self.counts(q) for b in self.body for q in b.stmts if q is not self.ends.get(b)) or any(b.term[0] == 'fail' for b in self.body)
         if not self.acts and all(q in self.body or q is t.begin for b in self.body for q in self.preds[b]):
             self.ends, self.tests = {}, {}
             return [], set()                                            # it only passes the exception on, and nothing else runs that code
@@ -481,6 +537,8 @@ class Finals:
             self.w.merges[v.block].remove(v)
             v.block, v.a['args'] = to, list(dict.fromkeys((c[1].b, x) for (c, _), x in zip(ways, got)))
             self.w.merges.setdefault(to, []).append(v)
+        for b in f.body:
+            b.stmts = [q for q in b.stmts if q not in f.dead]
         for b, end in f.ends.items():
             b.stmts.remove(end)
             b.term = ('endfinally',)
