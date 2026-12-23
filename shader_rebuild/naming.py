@@ -468,7 +468,7 @@ def _globals(params, extra) -> list[str]:
                 lines.append(f'float _pad{pos};')
                 pos += 4
             while pos < offset:
-                lines.append(f'float4 _pad{pos};')
+                lines.append(f'float4 _pad{pos}x4;')           # another name than the scalar: the programs of a pass share their globals
                 pos += 16
         else:
             while pos < offset:

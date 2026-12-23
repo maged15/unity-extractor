@@ -46,6 +46,23 @@ CUBE_SHADOWS = '''#if !defined(SHADER_API_D3D11) && defined(SHADER_STAGE_FRAGMEN
 #endif
 '''
 
+PLAIN_BUFFERS = '''#if defined(SHADER_API_D3D11) || defined(SHADER_API_VULKAN)
+#define BUFFER(name, slot) cbuffer name : register(slot) {
+#define AT(place) : packoffset(place)
+#define END_BUFFER };
+#else // as in Unity's own shaders: OpenGL wants a buffer declared the same in all programs of a pass, and these hold only what each uses
+#define BUFFER(name, slot)
+#define AT(place)
+#define END_BUFFER
+#endif
+'''
+BUFFER_BLOCK = re.compile(r'^cbuffer (?!UnityInstancing)(\w+) : register\((b\d+)\)\n\{\n((?:    (?!struct\b)[^\n]* : packoffset\([\w.]+\);\n)+)\};$', re.M)
+
+
+def plain_buffers(text: str) -> str:
+    text, n = BUFFER_BLOCK.subn(lambda m: f'BUFFER({m[1]}, {m[2]})\n' + re.sub(r' : packoffset\(([\w.]+)\);\n', r' AT(\1);\n', m[3]) + 'END_BUFFER', text)
+    return PLAIN_BUFFERS + text if n else text
+
 
 class RebuildError(Exception):
     pass
@@ -208,6 +225,7 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
                             named = written[id(v.program)]
                         else:
                             named, report = naming.name_program(decompile(v.dxbc, stamp), v.params)
+                            named = plain_buffers(named)
                             if re.search(r'^TextureCube\w*<[^;]*> (\w+)[^;]*;(?=[\s\S]*\b\1\.SampleCmpLevelZero\()', named, re.M):
                                 named = CUBE_SHADOWS + named
                         header = (f'// {pf["m_Name"]}, pass {si}.{pi} {state["m_Name"] or ""} {stage[4:].lower()} '

@@ -33,7 +33,7 @@ A third mode exports chosen assets with everything they need:
 |---|---|
 | **Shaders** | Every shipped program becomes readable HLSL inside a ShaderLab file, with Unity's own names put back, from Direct3D 11, Vulkan, Metal, OpenGL or OpenGL ES code. Compute shaders too, except from Metal. A build step keeps exactly the shipped variants. Direct3D needs [d3dasm](#shader-decompiler), the others nothing extra |
 | **Static meshes** | Objects merged by static batching get their original mesh back when the game still ships it. Otherwise their part is cut out of the merged mesh and shared by every object that has the same geometry |
-| **Prefab instances** | A build turns every prefab in a scene into loose objects. They are matched with the game's prefabs again, and only the values that differ are kept, as overrides. `--new-prefabs` also makes a prefab for anything that repeats in the scenes and has none |
+| **Prefab instances** | A build turns every prefab in a scene into loose objects. They are matched with the game's prefabs again, and only the values that differ are kept, as overrides. The same goes for prefabs inside other prefabs, to any depth. `--new-prefabs` also makes a prefab for anything that repeats in the scenes and has none |
 | **Duplicate assets** | Copies that several bundles contain become one file, but only when type, name, size and complete content agree |
 | **Packages** | Unity packages the game was built with are recognised from their classes and go into `Packages/manifest.json` instead of being decompiled |
 | **Code** | The game's own assemblies become source. Common decompiler mistakes are repaired, every result is compiled, every shipped type must be there, and each script must serialize the same fields as the shipped one. An assembly that fails stays a DLL, with its source beside it for reading |
@@ -73,7 +73,7 @@ Not there yet:
   Linux, not on a released Il2Cpp game
 - **Code without the editor**: source comes back only when the Unity version the game was made with is installed;
   otherwise the game's DLLs are used as they are
-- **Nested prefabs**: a prefab that contained other prefabs comes back as one
+- **Prefabs that the game ships only as part of another one**, or as a variant of another, come back as plain objects of the prefab they are in
 - **Shaders**: reduced precision (`min16float`) becomes full precision. Direct3D 12 programs are not read. Geometry and tessellation programs come back from Direct3D 11 only; from the other graphics APIs such a
   shader keeps just its properties. A game that ships only OpenGL or OpenGL ES code has OpenGL's depth direction built
   into some programs (shadow casters, mobile fog), so those are right on OpenGL and can be off elsewhere

@@ -234,6 +234,23 @@ class Work(unittest.TestCase):
             update.work_folder(root / 'new', project)                          # and again, to carry on
 
 
+class Buffers(unittest.TestCase):
+    def test_buffers_become_plain_variables_on_opengl_only(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'shader_rebuild'))
+        try:
+            import rebuild
+        except ImportError:
+            self.skipTest('UnityPy is not installed')
+        plain = 'float _a;\ncbuffer UnityLighting : register(b2)\n{\n    float4 _Light : packoffset(c0.x);\n    float4 _Array[8] : packoffset(c7);\n};\nvoid vert() {}\n'
+        kept = 'cbuffer Lights : register(b3)\n{\n    struct { float4 a; } x[2] : packoffset(c0);\n};\n'
+        text = rebuild.plain_buffers(plain + kept)
+        self.assertTrue(text.endswith(kept))
+        body = text[len(rebuild.PLAIN_BUFFERS):]
+        direct3d = re.sub(r'BUFFER\((\w+), (\w+)\)', r'cbuffer \1 : register(\2)\n{', re.sub(r' AT\(([\w.]+)\)', r' : packoffset(\1)', body)).replace('END_{', '{').replace('END_BUFFER', '};')
+        self.assertEqual(direct3d, plain + kept)
+        self.assertEqual(rebuild.plain_buffers(kept), kept)
+
+
 class ThreeWay(unittest.TestCase):
     def test_lines(self):
         m = lambda *v: tuple((''.join(got), n) for got, n in [three_way.merge_lines(*(x.splitlines(True) for x in v))])[0]

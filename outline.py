@@ -5,6 +5,8 @@ components, same children, the prefab's name, and few differing values. What dif
 the instance's overrides, so nothing about the scene changes. A copy whose differences cannot be
 expressed as overrides stays as plain objects.
 
+A prefab that contains a copy of another shipped prefab holds an instance of it in the same way.
+
 On request, objects that repeat without a shipped prefab get a new one, made from their first copy.
 """
 import collections, hashlib, re
@@ -237,12 +239,14 @@ def compare(r, sf, tree, top, s, read):
         u = r.b.target(sf, a)
         if t is None or u is None:
             return t is u
-        if u[1] is sf:                                          # another object of the scene: must be the matching one of this copy
+        if u[1] is sf and near(u[2]):                           # another object of the scene: must be the matching one of this copy
             return t[1] is s.sf and pairs.get(u[2]) == t[2]
         if t[1] is s.sf and t[2] in inside:
             return False
         return key(sf, a) == key(s.sf, b)
     inside, text = set(pairs.values()), r.refs(sf, '')
+    home = r.at.get((sf.name, tree.tr[top][0]), (0, None))[1]           # None in a scene
+    near = lambda p: r.at.get((sf.name, p), (0, None))[1] == home       # asset files hold many prefabs, and other assets
     for p, q in pairs.items():
         if p not in sf.objects or not s.has(q):
             if (p in sf.objects) != s.has(q):
@@ -274,6 +278,28 @@ def compare(r, sf, tree, top, s, read):
     return out
 
 
+def best_copy(r, sf, tree, p, read, fits=lambda s: True):
+    """The Copy of a shipped prefab that the objects under p are, with the fewest changes, or None."""
+    candidates = [s for s in r.prefabs.get(tree.shape[p], ()) if fits(s)]
+    name = COPY.sub('', tree.name[tree.tr[p][0]])
+    named = [s for s in candidates if COPY.sub('', s.name) == name]
+    if not named and tree.size[p] >= 3:
+        named = [s for s in candidates if s.below == tree.below[p]]
+    best = None
+    for s in named[:FEW_CANDIDATES]:
+        before = collections.Counter(r.missing)
+        try:
+            c = compare(r, sf, tree, p, s, read)
+        except Unlike as e:
+            r.stats[f'prefab copies left as objects: {str(e).split(" only")[0] if " only" in str(e) else e}'] += 1
+            continue
+        finally:
+            r.missing = before
+        if best is None or len(c.changes) < len(best.changes):
+            best = c
+    return best
+
+
 def find(r, sf, read):
     """(hierarchy, copies) of one scene."""
     tree, copies, inside = Tree(r, sf), [], set()
@@ -281,29 +307,41 @@ def find(r, sf, read):
         if tree.tr[p][2] in inside:
             inside.add(p)
             continue
-        candidates = r.prefabs.get(tree.shape[p])
-        if not candidates:
-            continue
-        name = COPY.sub('', tree.name[tree.tr[p][0]])
-        named = [s for s in candidates if COPY.sub('', s.name) == name]
-        if not named and tree.size[p] >= 3:
-            named = [s for s in candidates if s.below == tree.below[p]]
-        best = None
-        for s in named[:FEW_CANDIDATES]:
-            before = collections.Counter(r.missing)
-            try:
-                c = compare(r, sf, tree, p, s, read)
-            except Unlike as e:
-                r.stats[f'prefab copies left as objects: {str(e).split(" only")[0] if " only" in str(e) else e}'] += 1
-                continue
-            finally:
-                r.missing = before
-            if best is None or len(c.changes) < len(best.changes):
-                best = c
+        best = best_copy(r, sf, tree, p, read)
         if best:
             copies.append(best)
             inside.add(p)
     return tree, copies
+
+
+def nest(r):
+    """Finds shipped prefabs inside other ones, the smallest first, because an object's id in a prefab follows from its id in the prefab within."""
+    todo = sorted((s for x in r.prefabs.values() for s in x if s.sf is not None and s.size > 1), key=lambda s: (s.size, s.sf.name, s.root))
+    n = 0
+    for outer in todo:
+        tree, sf, stack, found = outer.tree, outer.sf, list(reversed(outer.tree.tr[outer.root][1])), []
+        while stack:
+            p = stack.pop()
+            c = tree.shape[p] in r.prefabs and best_copy(r, sf, tree, p, lambda q: outer.read(r, q), lambda s: s.guid != outer.guid)
+            if c:
+                found.append(c)
+            else:
+                stack += reversed(tree.tr[p][1])
+        if not found:
+            continue
+        f = r.files[outer.guid]
+        f.copies = found
+        for c in found:
+            for p, q in c.pairs.items():
+                if (sf.name, p) in r.at:
+                    r.at[(sf.name, p)] = (object_id(c, c.source.file_id(r, q)), outer.guid, 3)
+        gone = {p for c in found for p in c.pairs}
+        f.objects = [x for x in f.objects if x[1] not in gone]
+        n += len(found)
+    for s in todo:
+        s.cache.clear()
+    if n:
+        r.log(f'{n} prefabs found inside other prefabs')
 
 
 def object_id(copy, fid):

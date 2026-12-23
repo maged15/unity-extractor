@@ -49,10 +49,10 @@ def call(job):
 
 
 class File:
-    __slots__ = ('rel', 'guid', 'kind', 'main', 'source', 'objects', 'recipe')
+    __slots__ = ('rel', 'guid', 'kind', 'main', 'source', 'objects', 'recipe', 'copies')
 
     def __init__(self, rel, guid, kind, main, source):
-        self.rel, self.guid, self.kind, self.main, self.source, self.objects = rel, guid, kind, main, source, []
+        self.rel, self.guid, self.kind, self.main, self.source, self.objects, self.copies = rel, guid, kind, main, source, [], []
 
 
 def scene_numbers(text):
@@ -477,6 +477,25 @@ class Recover:
             self.notes['references into nothing'].append(f'{rel}: {len(lost)}, first {sorted(lost)[:5]}')
         return text
 
+    @staticmethod
+    def watched(ref, owner, asked):
+        """ref(), noting which objects of prefab instances are referred to."""
+        def f(v, node=None):
+            if not v.get('m_FileID', 1) and v['m_PathID'] in owner:
+                asked.add(v['m_PathID'])
+            return ref(v, node)
+        return f
+
+    def instances(self, sf, copies, owner, asked, plain, ref):
+        """The documents of prefab instances and of the stand-ins for their objects."""
+        docs = [outline.instance(self, c, ref({'m_FileID': 0, 'm_PathID': c.parent})[9:-1], ref) for c in copies]
+        for p in sorted(asked):
+            s = sf.objects[p].parse_monobehaviour_head().m_Script if sf.objects[p].type.name == 'MonoBehaviour' else None
+            docs.append(outline.stripped(self, sf, owner[p], p, plain({'m_FileID': s.m_FileID, 'm_PathID': s.m_PathID}) if s else ''))
+        self.stats['prefab instances'] += len(copies)
+        self.stats['objects in prefab instances'] += len(owner)
+        return docs
+
     def write_file(self, f):
         if f.kind == 'made':
             self.w.put(f.rel, self.linked(f.rel, f.recipe), pf.prefab(f.guid))
@@ -488,18 +507,25 @@ class Recover:
             return
         if len(f.objects) == 1 and self.compact(f):
             return
-        docs = []
+        docs, asked = [], set()
+        owner = {p: c for c in f.copies for p in c.pairs}
         for name, pid, fid in f.objects:
             sf = self.b.side.env.get_cab(name) or self.b.side.file(name)
+            plain = ref = self.refs(sf, f.guid)
+            if owner:
+                ref = self.watched(plain, owner, asked)
             if f.kind == 'raw':
                 raw_files.write(self, sf, pid, f)
                 self.stats[f'raw {sf.objects[pid].type.name}'] += 1
                 return
-            docs += self.docs(sf, pid, fid, f.guid, self.refs(sf, f.guid))
+            docs += self.docs(sf, pid, fid, f.guid, ref)
         if not docs:
             return
         if f.kind == 'prefab':
             docs.sort(key=lambda d: not d[1].startswith('--- !u!1 '))
+            if owner:
+                docs += [(0, d) for d in self.instances(sf, f.copies, {p: c for p, c in owner.items() if p in sf.objects}, asked, plain, ref)]
+                self.stats['prefabs inside prefabs'] += len(f.copies)
         self.w.put(f.rel, self.linked(f.rel, ut.HEADER + ''.join(d for _, d in docs)), pf.prefab(f.guid) if f.kind == 'prefab' else pf.native(f.guid, f.main))
         self.stats[f'{f.kind} files'] += 1
 
@@ -529,12 +555,7 @@ class Recover:
                     owner[p] = c
                     local[p] = (outline.object_id(c, c.source.file_id(self, c.pairs[p])), guid, 0)
         if copies:
-            plain_ref = ref
-
-            def ref(v, node=None):
-                if not v.get('m_FileID', 1) and v['m_PathID'] in owner:
-                    asked.add(v['m_PathID'])
-                return plain_ref(v, node)
+            plain_ref, ref = ref, self.watched(ref, owner, asked)
         for pid, o in sorted(sf.objects.items()):
             t = o.type.name
             if t in SKIP or pid in local or pid in owner or t in ENGINE:
@@ -549,15 +570,10 @@ class Recover:
                 docs.append(ut.document(o.type.value, pid, self.b.node(sf, pid), tree, ref))
                 continue
             docs += [d for _, d in self.docs(sf, pid, pid, guid, ref)]
-        for c in copies:
-            docs.append(outline.instance(self, c, ref({'m_FileID': 0, 'm_PathID': c.parent})[9:-1], ref))
-        for p in sorted(asked):
-            s = sf.objects[p].parse_monobehaviour_head().m_Script if sf.objects[p].type.name == 'MonoBehaviour' else None
-            docs.append(outline.stripped(self, sf, owner[p], p, plain_ref({'m_FileID': s.m_FileID, 'm_PathID': s.m_PathID}) if s else ''))
+        if copies:
+            docs += self.instances(sf, copies, owner, asked, plain_ref, ref)
         if hierarchy.roots and self.lists_roots:
             docs.append('--- !u!1660057539 &9223372036854775807\nSceneRoots:\n  m_ObjectHideFlags: 0\n  m_Roots:\n' + ''.join('  - {fileID: %d}\n' % (owner[p].id if p in owner else p) for p in hierarchy.roots))
-        self.stats['prefab instances'] += len(copies)
-        self.stats['objects in prefab instances'] += len(owner)
         self.w.put(rel, self.linked(rel, ut.HEADER + ''.join(docs)), pf.default(guid))
         tree, extra = game_settings.lighting(self.b, sf, sky, settings, guid), ''
         for x in tree['m_LightmappedRendererDataIDs'] + tree['m_BakedReflectionProbes']:             # an object of an instance is known by its prefab's id plus the instance
@@ -677,6 +693,7 @@ class Recover:
         game_settings.write(self)
         self.lists_roots = tuple(int(x) for x in re.findall(r'\d+', self.version)[:2]) >= (2022, 2)
         self.prefabs = {} if self.a.no_outline else outline.sources(self)
+        outline.nest(self)
         if self.a.new_prefabs:
             outline.invent(self, File, pf)
         raw_files.prepare(self)
