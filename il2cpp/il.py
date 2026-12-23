@@ -43,7 +43,7 @@ class Writer:
     def __init__(self, asm, lifted, recovery):
         self.asm, self.x, self.p, self.m, self.s, self.rec = asm, lifted, lifted.p, lifted.m, lifted.s, recovery
         self.items, self.locals, self.home, self.labels = [], [], {}, 0
-        self.temps = {}
+        self.temps, self.numbers = {}, set()
 
     # ---- output --------------------------------------------------------------------------------
     def op(self, code, operand=b''):
@@ -63,6 +63,7 @@ class Writer:
         self.items.append(('mark', n))
 
     def number(self, v):
+        self.numbers.add(v)
         if -1 <= v <= 8:
             self.op(0x16 + v)
         elif -128 <= v < 128:
@@ -71,6 +72,9 @@ class Writer:
             self.op(0x20, struct.pack('<i', v))
 
     def local(self, t):
+        self.near(t)
+        if self.asm.banned and t.kind != 'prim' and self.s.simple(t) not in BYTES:
+            self.asm.vet(t)
         self.locals.append(t)
         return len(self.locals) - 1
 
@@ -85,6 +89,23 @@ class Writer:
 
     def ldarg(self, n):
         self.op(0x02 + n) if n < 4 else self.op(0x0e, bytes([n])) if n < 256 else self.op(0xfe09, struct.pack('<H', n))
+
+    def ldarga(self, n):
+        self.op(0x0f, bytes([n])) if n < 256 else self.op(0xfe0a, struct.pack('<H', n))
+
+    def push_receiver(self, e, k):
+        """The address of a value of a type parameter: what is called may change it, which it could not do to a boxed copy."""
+        t = e.t.plain()
+        if t.of is not None and not self.s.reference(t):
+            raise Unknown('a type parameter used as what it stands for')
+        if e.op == 'param' and id(e) not in self.home:
+            self.ldarga(e.a)
+        else:
+            self.push(e, False)
+            n = self.local(t)
+            self.stloc(n)
+            self.ldloca(n)
+        return self.asm.token(t)
 
     # ---- which values are needed ---------------------------------------------------------------
     def plan(self):
@@ -583,6 +604,25 @@ class Writer:
             me = self.p.outer.get(me)
         return False
 
+    def near(self, t):
+        """Open up the nested types this method names from outside the class they are private to."""
+        if t.kind in ('array', 'ptr'):
+            return self.near(t.of)
+        for a in t.args:
+            self.near(a)
+        if t.kind in ('def', 'inst'):
+            self.near_index(t.index)
+
+    def near_index(self, i):
+        up = self.p.outer.get(i)
+        if self.m.image_of[i] is not self.m.image_of[self.x.d.declaring] or self.nested_in(i):
+            return
+        while up is not None and not self.nested_in(up):
+            flags = self.m.types[i].flags & 7
+            if flags == 3 or flags in (4, 6) and not self.descends(up):
+                self.asm.opened.add(('TypeDef', i))
+            i, up = up, self.p.outer.get(up)
+
     def reach(self, f):
         """True when this method may use a field by name; the field is opened up when it belongs to the same assembly."""
         i = self.p.field_owner(f)
@@ -604,6 +644,7 @@ class Writer:
     def visible(self, i):
         """True when this method may name a type of another assembly."""
         if self.m.image_of[i] is self.m.image_of[self.x.d.declaring]:
+            self.near_index(i)
             return True
         while i is not None:
             flags = self.m.types[i].flags & 7
@@ -686,7 +727,7 @@ class Writer:
         if kind in ('obj', 'ref'):
             self.push(x)
             if kind == 'obj' and y is not None:
-                self.token(0x74, self.asm.token(y))
+                self.token(0x74, self.asm.token(self.s.bound(y) if y.kind == 'var' else y))
         elif kind == 'unboxed':
             self.push(x.a[0])
             self.token(0x79, self.asm.token(y))
@@ -743,6 +784,9 @@ class Writer:
                     self.op(0x60)
             if rows:
                 return
+        if kind == 'unboxed' and not path:
+            self.push(x.a[0])
+            return self.token(0xa5, self.asm.token(y))
         self.walk_to(kind, x, y, path)
         if path:
             f, owner = path[-1]
@@ -783,7 +827,7 @@ class Writer:
     def type_for(self, e):
         """The type of a variable that keeps a value."""
         t = e.t
-        if e.op == 'boxed' or e.op == 'box':
+        if e.op == 'boxed' or e.op == 'box' or e.op == 'as' and t.kind == 'var':
             return prim('object')
         if t is not None and (self.s.struct(t) or self.x.natural(t) == (e.w, e.f)):
             return t
@@ -791,10 +835,30 @@ class Writer:
             return prim('float' if e.w == 32 else 'double')
         return prim({1: 'bool', 8: 'byte', 16: 'ushort', 32: 'int', 64: 'long'}[e.w])
 
+    def push_open(self, e, t):
+        """Push a value where one of a type parameter is wanted."""
+        while e.op in ('zx', 'sx', 'tr', 'lo') and e.t is None and id(e) not in self.home and self.s.simple(t):
+            e = real(e.a[0])
+        if self.open(e) and e.t.plain() == t:
+            return self.push(e, False)
+        if self.s.reference(t) and not isc(e, 0):
+            self.push(e)
+            return self.token(0xa5, self.asm.token(t))
+        if not self.nothing(e) or e.op == 'undef':
+            raise Unknown('something else in place of a type parameter')
+        n = self.local(t)
+        self.ldloca(n)
+        self.token(0xfe15, self.asm.token(t))
+        self.ldloc(n)
+
     def push_as(self, e, t):
         e = real(e)
         if e.op == 'undef':
             raise Unknown('a value nobody set')
+        if t.kind == 'var' and not t.byref:
+            return self.push_open(e, t)
+        if self.open(e) and e.t.of is not None and not self.s.reference(e.t):
+            raise Unknown('a type parameter used as what it stands for')
         if self.s.struct(t):
             if e.op == 'const':
                 raise Unknown('a number in place of a struct')
@@ -855,12 +919,18 @@ class Writer:
             return
         self.op({(8, True): 0x67, (16, True): 0x68, (8, False): 0xd2, (16, False): 0xd1}[(e.w, signed)])
 
-    def push(self, e):
+    def open(self, e):
+        """True for values of a type parameter: objects only once they are boxed."""
+        return e.t is not None and e.t.kind == 'var' and not e.t.byref and e.op not in ('box', 'boxed', 'as')
+
+    def push(self, e, whole=True):
         e = real(e)
         n = self.home.get(id(e))
-        if n is not None:
-            return self.ldloc(n)
-        self.build(e)
+        self.ldloc(n) if n is not None else self.build(e)
+        if whole and self.open(e):
+            if not self.s.reference(e.t):
+                raise Unknown('a type parameter used as what it stands for')
+            self.token(0x8c, self.asm.token(e.t))
 
     def build(self, e):
         op, a = e.op, e.a
@@ -1126,6 +1196,8 @@ class Writer:
 
     def make(self, e):
         t, rows = e.a
+        if t.kind == 'var':
+            raise Unknown('pieces of a type parameter')
         vals = [real(v) for _, v in rows]
         if len(vals) == 1 and vals[0].op == 'usage' and t.name in ('System.RuntimeFieldHandle', 'System.RuntimeTypeHandle', 'System.RuntimeMethodHandle'):
             kind, v = vals[0].a
@@ -1294,14 +1366,19 @@ class Writer:
                 n = self.home.get(id(e))
                 return self.stloc(n) if n is not None else self.op(0x26)
             self.callable(k)
+            within = None
             for i, (v, t) in enumerate(zip(args, ts)):
-                if real(v).op == 'undef':                                   # the compiler saw that the method does not look at it
+                if not i and not d.flags & 0x10 and self.open(real(v)) and not owner.value:
+                    within = self.push_receiver(real(v), k)
+                elif real(v).op == 'undef':                                   # the compiler saw that the method does not look at it
                     self.unused(k, i, t, d)
                 else:
                     self.push_as(v, t)
             static, name = d.flags & 0x10, self.m.string(d.name)
             me = real(args[0]) if args and not static else None
             base = me is not None and me.op == 'param' and me.a == 0 and not self.x.static and d.flags & 0x40 and not virtual and owner.index != self.x.me.index
+            if within is not None:
+                self.token(0xfe16, within)
             self.token(0x28 if static or owner.value or name == '.ctor' or base else 0x6f, self.asm.method_token(k, owner, own))
             if e.w == 0 and not self.s.struct(back):
                 return
@@ -1327,7 +1404,7 @@ class Writer:
             self.token(0x75, self.asm.token(a[1] if len(a) > 1 else e.t))
         elif op == 'cast':
             self.push(a[0])
-            self.token(0x74, self.asm.token(e.t))
+            self.token(0xa5 if e.t.kind == 'var' else 0x74, self.asm.token(e.t))
         elif op == 'throw':
             if real(a[0]).op == 'caught' and self.inmost(e.block) is real(a[0]).a[0]:
                 return self.op(0xfe1a)
@@ -1389,6 +1466,7 @@ class Writer:
 
     # ---- the method ----------------------------------------------------------------------------
     def write(self):
+        self.asm.near = self.near
         self.plan()
         x = self.x
         for t in x.vars:
@@ -1799,6 +1877,9 @@ class Writer:
         return bytes(out), 32, sig, rows
 
 
+NOT_BUILT = 'the build has no code for it, as nothing in the game used it'
+
+
 def mc_mask(e):
     return isc(real(e.a[1]), 0xffffffff) and isc(real(e.a[2]), 0)
 
@@ -1822,7 +1903,7 @@ class Recovery:
     def prepare(self):
         """Find out now what every method asks for, so that worker processes share it."""
         if self.machine:
-            self.r.endings, self.r.behind, self.p.usages
+            self.r.endings, self.r.behind, self.p.usages, self.p.shared
         gc.collect()
         if hasattr(gc, 'freeze'):
             gc.freeze()
@@ -1839,8 +1920,8 @@ class Recovery:
         return got
 
     def __call__(self, asm, k):
-        if k not in self.p.code_of:
-            reason = 'the build has no code for it'
+        if k not in self.p.code_of and k not in self.p.shared:
+            reason = NOT_BUILT
         else:
             try:
                 got = self.body(asm, k)
@@ -1853,14 +1934,47 @@ class Recovery:
         return self.give_up(asm, k, reason)
 
     def body(self, asm, k):
+        if k in self.p.code_of:
+            try:
+                return self.version(asm, k, 0)
+            finally:
+                asm.near = None
+        first, seen, rows = None, {}, self.p.shared[k]
+        for i in range(min(len(rows), 8)):                              # generic code: one version may be clearer than another
+            try:
+                got = self.version(asm, k, i)
+                solid = self.last.solid
+            except Unknown as e:
+                first = first or e
+                continue
+            finally:
+                asm.banned, asm.near = (), None
+            if not solid or got in seen:                                # made for all types at once, or the same from two types: nothing of these types is left in it
+                return got
+            seen[got] = {self.s.measure(t)[0] for v in (*rows[i][1], *rows[i][2]) for t in [v] if self.s.struct(t)}
+        if not seen:
+            raise first
+        if len(rows) == 1:
+            (got, sizes), = seen.items()
+            if not sizes & self.last.numbers:                           # the only thing such code can hide is how large the type is
+                return got
+        raise Unknown('code that differs from type to type')
+
+    def version(self, asm, k, i):
         x = self.last = self.machine(self.p, self.s, self.r)
         try:
-            return Writer(asm, x.lift(k), self).write()
+            x.lift(k, i)
+            asm.banned = {t.name for t in x.solid}
+            w = Writer(asm, x, self)
+            got, x.numbers = w.write(), w.numbers
+            return got
         except Unknown as e:
             if not x.homes:
                 raise
             try:                                                    # a place on the stack that is only sometimes a struct
-                return Writer(asm, self.machine(self.p, self.s, self.r).lift(k, plain=True), self).write()
+                w = Writer(asm, self.machine(self.p, self.s, self.r).lift(k, i, plain=True), self)
+                got, x.numbers = w.write(), w.numbers
+                return got
             except Unknown:
                 raise e from None
 
@@ -1870,6 +1984,16 @@ class Recovery:
         text = struct.pack('<I', asm.user('Not recovered from Il2Cpp: ' + reason))
         ref = asm.member(asm.named('System.NotImplementedException'), '.ctor', b'\x20\x01\x01\x0e')
         return b'\x72' + text + b'\x73' + struct.pack('<I', asm.number(ref)) + b'\x7a', 8, b'', ()
+
+    def not_built(self):
+        """Methods the build left out: only their names are still there."""
+        named = lambda t: t.name + (f"<{', '.join(map(named, t.args))}>" if t.args else '') if t.of is None or t.kind == 'var' else named(t.of) + '[]'
+        rows = []
+        for k in (k for k, why in self.bad.items() if why == NOT_BUILT):
+            d = self.m.methods[k]
+            args = ', '.join(named(self.p.type(self.m.params[d.parameterStart + j].type)) for j in range(d.parameterCount))
+            rows.append(f'{self.p.full[d.declaring]}.{self.m.string(d.name)}({args})')
+        return sorted(rows)
 
     def returns_field(self, k, f):
         """True when a method does nothing but return a field of its object."""

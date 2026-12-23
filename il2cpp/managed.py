@@ -49,7 +49,7 @@ def write(i):
         (out / name).write_bytes(assembly.Assembly(p, image, bodies).finish())
     except Exception:  # noqa: BLE001
         return name[:-4], None, traceback.format_exc()[-500:]
-    return name[:-4], None if plain else {'recovered': recovery.good, 'not recovered': len(recovery.bad), 'why': dict(recovery.reasons.most_common()), 'errors': dict(bodies.failed)}, None
+    return name[:-4], None if plain else {'recovered': recovery.good, 'not recovered': len(recovery.bad), 'why': dict(recovery.reasons.most_common()), 'not in the build': recovery.not_built(), 'errors': dict(bodies.failed)}, None
 
 
 def rebuild(metadata, library, out, jobs=4, log=print, only=None):
@@ -82,6 +82,9 @@ def rebuild(metadata, library, out, jobs=4, log=print, only=None):
     good, bad = (sum(r[k] for r in result.values()) for k in ('recovered', 'not recovered'))
     if good + bad:
         log(f'Il2Cpp: {good} of {good + bad} methods recovered ({100 * good / (good + bad):.1f} %)')
+        lost = sum(len(r['not in the build']) for r in result.values())
+        if lost:
+            log(f'Il2Cpp: {lost} methods are not in the build at all, as nothing in the game used them; the report names them')
     return result, problems
 
 
@@ -95,6 +98,7 @@ if __name__ == '__main__':
         errors.update(x['errors'])
     for k, v in why.most_common(45):
         print(f'{v:6} {k}')
+    print('not in the build', *(m for x in r.values() for m in x['not in the build']), sep='\n    ')
     print('errors', errors.most_common(12))
     print('problems', *bad, sep='\n')
     print(f'{time.time() - t:.0f}s')

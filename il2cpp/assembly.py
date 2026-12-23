@@ -123,11 +123,27 @@ class Assembly:
 
     def token(self, t):
         """TypeDefOrRef of any type: signatures too complex for a name become a TypeSpec."""
+        if self.banned:
+            self.vet(t)
+        if self.near:
+            self.near(t)
         if t.kind == 'def':
             return self.type_token(t.index)
         if t.kind == 'prim':
             return self.named(FULL[t.name])
         return 'TypeSpec', self.once('TypeSpec', self.b(self.sig(t.plain())))
+
+    near = None                                                             # told of every type a method body names
+    banned = ()                                                             # what a method body must not name: see Writer.write
+
+    def vet(self, t):
+        if t.kind in ('array', 'ptr'):
+            return self.vet(t.of)
+        if t.kind != 'var' and (t.name in self.banned or PRIMITIVE.get(t.name) in self.banned):
+            from shapes import Unknown
+            raise Unknown('a type that may or may not be the type parameter')
+        for a in t.args:
+            self.vet(a)
 
     def sig(self, t):
         out = b'\x10' if t.byref else b''
@@ -162,6 +178,9 @@ class Assembly:
     def method_token(self, k, owner=None, args=()):
         """(table, row) of a method; `owner` is its type with arguments, `args` its own type arguments."""
         m = self.m.methods[k]
+        if self.banned:
+            for t in (*(owner.args if owner is not None and owner.kind == 'inst' else ()), *args, Type('def', self.p.full[m.declaring], m.declaring)):
+                self.vet(t)
         if k in self.my_methods and not (owner is not None and owner.kind == 'inst'):
             ref = 'MethodDef', self.my_methods[k]
         else:
@@ -177,6 +196,9 @@ class Assembly:
 
     def field_token(self, f, owner=None):
         d = self.p.field_owner(f)
+        if self.banned:
+            for t in (*(owner.args if owner is not None and owner.kind == 'inst' else ()), Type('def', self.p.full[d], d)):
+                self.vet(t)
         if f in self.my_fields and not (owner is not None and owner.kind == 'inst'):
             return 'Field', self.my_fields[f]
         parent = self.token(owner) if owner is not None and owner.kind == 'inst' else self.type_token(d)
@@ -469,12 +491,15 @@ class Assembly:
                     self.code += bytes(-len(self.code) % 4) + struct.pack('<I', 0x41 | (24 * len(handlers) + 4) << 8) + b''.join(struct.pack('<6I', *h) for h in handlers)
         self.rows['MethodDef'] = [(a, *r[1:]) for a, r in zip(starts, self.rows['MethodDef'])]
         family = collections.defaultdict(list)
-        for k in self.my_methods if any(table != 'Field' and self.m.methods[k].flags & 0x40 for table, k in self.opened) else ():
+        for k in self.my_methods if any(table == 'MethodDef' and self.m.methods[k].flags & 0x40 for table, k in self.opened) else ():
             if self.m.methods[k].flags & 0x40:
                 family[self.m.methods[k].name, self.m.methods[k].slot].append(k)
-        for table, k in [x for x in self.opened if x[0] != 'Field' and self.m.methods[x[1]].flags & 0x40]:              # an override may not be harder to reach than what it overrides
+        for table, k in [x for x in self.opened if x[0] == 'MethodDef' and self.m.methods[x[1]].flags & 0x40]:              # an override may not be harder to reach than what it overrides
             self.opened |= {('MethodDef', q) for q in family[self.m.methods[k].name, self.m.methods[k].slot] if self.m.methods[q].flags & 7 == self.m.methods[k].flags & 7}
-        for table, k in self.opened:                            # private becomes internal, protected becomes protected internal: Unity saves the same fields as before
+        for i in [i for table, i in self.opened if table == 'TypeDef']:
+            r = self.rows['TypeDef'][self.mine[i] - 1]
+            self.rows['TypeDef'][self.mine[i] - 1] = (r[0] & ~7 | (7 if r[0] & 7 == 4 else 5), *r[1:])
+        for table, k in [x for x in self.opened if x[0] != 'TypeDef']:  # private becomes internal, protected becomes protected internal: Unity saves the same fields as before
             at, column = (self.my_fields[k], 0) if table == 'Field' else (self.my_methods[k], 2)
             r = list(self.rows[table][at - 1])
             r[column] = r[column] & ~7 | (5 if r[column] & 7 == 4 else 3)

@@ -296,6 +296,37 @@ class Program:
             return 'method', (d, (d, tuple(put(x, cls, own) for x in c), tuple(put(x, cls, own) for x in o)))
         return None
 
+    def unbound(self, c):
+        """The type parameters of a generic class or method, as its own arguments."""
+        if c < 0:
+            return ()
+        c = self.m.containers[c]
+        return tuple(Type('var', self.m.string(self.m.generics[j].name), j) for j in range(c.start, c.start + c.count))
+
+    @functools.cached_property
+    def shared(self):
+        """{generic method: [(where code for it is, class arguments, method arguments)]}, the most telling first.
+
+        Code for all reference types names what it works with by its type parameters; so does the one for all enums of a size.
+        Other code was made for one set of types: the stranger these are, the less they can be mistaken for something the source says."""
+        out, top = collections.defaultdict(list), prim('object')
+
+        def rank(t):
+            if t == top:
+                return 0
+            if t.name.startswith('System.') and t.name.endswith('Enum') and t.name != 'System.Enum':
+                return 1
+            if t.kind in ('prim', 'array'):
+                return 5
+            return (4 if t.name.startswith('System.') else 2 if t.value else 3) + (t.kind != 'def')
+        for a, rows in self.at_code.items():
+            for k, spec in rows:
+                if spec is not None:
+                    _, cls, own = self.spec(spec)
+                    if not any('FullyShared' in t.name for t in (*cls, *own)):
+                        out[k].append((sum(map(rank, (*cls, *own))), a, cls, own))
+        return {k: [r[1:] for r in sorted(rows, key=lambda r: r[:2])] for k, rows in out.items()}
+
     def spec(self, k):
         """(method, class arguments, method arguments) of a generic instance."""
         if isinstance(k, tuple):

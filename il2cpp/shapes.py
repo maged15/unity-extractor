@@ -44,6 +44,8 @@ class Shapes:
         """The number type behind a type (enums included), or None."""
         if t.byref:
             return None
+        if t.kind == 'var' and t.of is not None:
+            return self.simple(t.of)
         if t.kind == 'prim' and t.name in BYTES:
             return t.name
         if t.kind == 'def':
@@ -59,12 +61,16 @@ class Shapes:
             return False
         if t.kind == 'prim':
             return t.name in ('string', 'object')
+        if t.kind == 'var' and t.of is not None:
+            return self.reference(t.of)
         return t.kind == 'array' or t.kind in ('def', 'inst') and not t.value or t.kind == 'var'
 
     def pointer(self, t):
         return t.byref or t.kind == 'ptr' or t.name in ('System.IntPtr', 'System.UIntPtr')
 
     def struct(self, t):
+        if t.kind == 'var' and t.of is not None and not t.byref:
+            return self.struct(t.of)
         return not t.byref and t.kind in ('def', 'inst') and t.value and self.simple(t) is None and not self.pointer(t)
 
     def parent(self, t):
@@ -74,10 +80,26 @@ class Shapes:
         if t.kind == 'prim':
             i = self.p.find.get({'string': 'System.String', 'object': 'System.Object'}.get(t.name, ''))
             return None if t.name == 'object' or i is None else prim('object')
+        if t.kind == 'var':
+            return self.bound(t)
         if t.kind not in ('def', 'inst'):
             return prim('object')
         q = self.p.type(self.m.types[t.index].parent)
         return None if q is None else self.put(q, t.args)
+
+    @functools.lru_cache(None)
+    def bound(self, t):
+        """The class a type parameter must descend from."""
+        if t.of is not None:
+            return t.of
+        g = self.m.generics[t.index]
+        for j in range(g.constraintStart, g.constraintStart + g.constraintCount):
+            q = self.p.type(self.m.constraints[j])
+            if q.kind in ('def', 'inst') and not self.m.types[q.index].flags & 0x20 and q.name != 'System.ValueType':
+                return q
+            if q.kind == 'var' and q != t:
+                return self.bound(q)
+        return prim('object')
 
     @functools.lru_cache(None)
     def measure(self, t):
@@ -87,6 +109,8 @@ class Shapes:
             return BYTES[s], BYTES[s]
         if not self.struct(t):
             return self.w, self.w
+        if t.kind == 'var':
+            return self.measure(t.of)
         rows = self.fields(t)
         d = self.m.types[t.index]
         if t.kind == 'def' and self.p.p_sizes:
@@ -101,6 +125,8 @@ class Shapes:
         """[(offset, field, type)] of the instance fields, base classes included; for structs from their first byte."""
         if t.kind == 'prim':
             t = Type('def', {'string': 'System.String', 'object': 'System.Object'}.get(t.name, ''), self.p.find.get({'string': 'System.String', 'object': 'System.Object'}.get(t.name, ''), -1))
+        if t.kind == 'var':
+            return self.fields(self.bound(t) if t.of is None else t.of)
         if t.kind not in ('def', 'inst') or t.index < 0:
             return []
         d = self.m.types[t.index]

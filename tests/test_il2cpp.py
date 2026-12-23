@@ -245,5 +245,46 @@ class Presence(unittest.TestCase):
             m.present({})
 
 
+class Generic(unittest.TestCase):
+    """Generic methods whose code was made for one set of types at a time."""
+    def recovery(self, *versions, sizes=(4, 12, 16)):
+        """versions: (body or None, solid, numbers in it)."""
+        r = object.__new__(il.Recovery)
+        rows = [(0x1000 * i, (f'type {i}',), ()) for i, _ in enumerate(versions)]
+        r.p = type('Program', (), {'code_of': {}, 'shared': {7: rows}})
+        r.s = type('Shapes', (), {'struct': staticmethod(lambda t: True), 'measure': staticmethod(lambda t: (sizes[int(t[-1])], 4))})
+
+        def version(asm, k, i):
+            body, solid, numbers = versions[i]
+            r.last = type('Lifted', (), {'solid': solid, 'numbers': set(numbers)})
+            if body is None:
+                raise Unknown('unclear')
+            return body
+        r.version = version
+        return r
+
+    def body(self, r):
+        return r.body(type('Assembly', (), {})(), 7)
+
+    def test_code_for_all_types_is_taken_as_it_is(self):
+        self.assertEqual(self.body(self.recovery(('a', (), ()), ('b', {1}, ()))), 'a')
+
+    def test_two_types_that_agree(self):
+        self.assertEqual(self.body(self.recovery(('a', {1}, {4}), (None, {2}, ()), ('a', {3}, {4}))), 'a')
+
+    def test_types_that_differ_are_refused(self):
+        with self.assertRaisesRegex(Unknown, 'type to type'):
+            self.body(self.recovery(('a', {1}, ()), ('b', {2}, ())))
+
+    def test_one_type_alone_must_not_show_its_size(self):
+        self.assertEqual(self.body(self.recovery(('a', {1}, {3, 8}))), 'a')
+        with self.assertRaisesRegex(Unknown, 'type to type'):
+            self.body(self.recovery(('a', {1}, {3, 4})))
+
+    def test_the_first_reason_is_given(self):
+        with self.assertRaisesRegex(Unknown, 'unclear'):
+            self.body(self.recovery((None, {1}, ()), (None, {2}, ())))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -473,21 +473,28 @@ class Lifter:
         self.at = runtime.at
 
     # ---- one method ----------------------------------------------------------------------------
-    def lift(self, k, spec=None, plain=False):
+    def lift(self, k, variant=0, plain=False):
         self.k, d = k, self.m.methods[k]
         self.homes, self.homeless, self.vacated = {}, {None} if plain else set(), {}
-        self.d = d
-        if k not in self.p.code_of:
-            raise Unknown('the build has no code for it')
-        self.start = self.p.code_of[k]
+        self.d, self.k = d, k
         t = self.m.types[d.declaring]
-        me = Type('def', self.p.full[t.i], t.i, value=bool(t.bits & 1))
+        cls, own = self.p.unbound(t.container), self.p.unbound(d.container)
+        self.start, self.twins, self.solid = self.p.code_of.get(k), {}, ()
+        if self.start is None:
+            rows = self.p.shared.get(k)
+            if not rows:
+                raise Unknown('no code')
+            self.start, *given = rows[variant]
+            cls, own = (tuple(v if g == prim('object') else Type('var', v.name, v.index, of=g) for v, g in zip(vs, gs)) for vs, gs in zip((cls, own), given))
+            self.solid = {self.s.regular(v.of) for v in (*cls, *own) if v.of is not None}
+            if self.solid:
+                self.pair(k, cls, own, 0)
+        me = Type('inst' if cls else 'def', self.p.full[t.i], t.i, cls, value=bool(t.bits & 1))
         self.me = me
-        if t.container >= 0 or d.container >= 0:
-            raise Unknown('generic code')
+        self.about = E('usage', ('method', (k, (k, cls, own))), 64) if cls or own else None
         self.static = bool(d.flags & 0x10)
-        self.types = ([] if self.static else [me.ref() if me.value else me]) + [self.p.type(self.m.params[d.parameterStart + j].type) for j in range(d.parameterCount)]
-        self.back = self.p.type(d.returns)
+        self.types = ([] if self.static else [me.ref() if me.value else me]) + [self.s.put(self.p.type(self.m.params[d.parameterStart + j].type), cls, own) for j in range(d.parameterCount)]
+        self.back = self.s.put(self.p.type(d.returns), cls, own)
         self.graph()
         self.hints, self.banned, self.moved = {}, set(), set()
         self.late = time.monotonic() + 30
@@ -516,6 +523,70 @@ class Lifter:
             raise Unknown('types of a loop did not settle')
         self.settle()
         return self
+
+    def pair(self, k, cls, own, depth):
+        """Remember what generic code refers to by its type parameters: code made for one set of types only shows the result."""
+        d = self.m.methods[k]
+        image, real_ones = self.m.image_of[d.declaring], [tuple(self.solid_of(v) for v in vs) for vs in (cls, own)]
+        rows = self.p.contexts.get(self.m.string(image.name), ({}, 0))[0]
+        for token in (d.token, self.m.types[d.declaring].token):
+            for i in range(rows.get(token, (0, 0))[1]):
+                open_one = self.p.context(image, token, i, cls, own, self.s.put)
+                plain = self.p.context(image, token, i, *real_ones, self.s.put)
+                if open_one is None or not self.mentions_solid(plain):
+                    continue
+                key = self.key_of(plain)
+                if key in self.twins:
+                    if self.key_of(self.twins[key]) != self.key_of(open_one):
+                        self.twins[key] = None                               # two things that look the same here
+                    continue
+                self.twins[key] = open_one
+                if open_one[0] == 'method' and depth < 4:                    # what the compiler may have put in its place
+                    q, c, o = open_one[1][1]
+                    self.pair(q, c, o, depth + 1)
+
+    def solid_of(self, t):
+        """The type with what stands for its type parameters in this code."""
+        if t.kind == 'var':
+            r = t.of if t.of is not None else prim('object')
+            return r.ref() if t.byref else r
+        if t.kind == 'inst':
+            return Type('inst', t.name, t.index, tuple(self.solid_of(a) for a in t.args), byref=t.byref, value=t.value)
+        if t.kind in ('array', 'ptr'):
+            return Type(t.kind, of=self.solid_of(t.of), rank=t.rank, byref=t.byref, value=t.value)
+        return t
+
+    def key_of(self, u):
+        kind, v = u
+        if kind != 'method':
+            return 'type', self.s.regular(v)
+        k, spec = v
+        _, cls, own = self.p.spec(spec) if spec is not None else (k, (), ())
+        return 'method', k, tuple(map(self.s.regular, cls)), tuple(map(self.s.regular, own))
+
+    def mentions_solid(self, u):
+        def within(t):
+            return self.s.regular(t) in self.solid or any(map(within, t.args)) or t.kind in ('array', 'ptr') and within(t.of)
+        kind, v = u
+        if kind == 'field':
+            return within(v[0])
+        if kind in ('class', 'type'):
+            return within(v)
+        if kind != 'method' or v[1] is None:
+            return False
+        _, cls, own = self.p.spec(v[1])
+        return any(map(within, (*cls, *own)))
+
+    def widen(self, u):
+        """A reference in code made for one set of types, in terms of the type parameters."""
+        if not self.solid or u is None or not self.mentions_solid(u):
+            return u
+        if u[0] == 'field':
+            return 'field', (self.widen(('class', u[1][0]))[1], u[1][1])
+        got = self.twins.get(self.key_of(u))
+        if got is None:
+            raise Unknown('a type that may or may not be the type parameter')
+        return u[0], got[1]
 
     def run(self):
         self.seq, self.vars, self.unboxed, self.news, self.phis = 0, [], {}, [], []
@@ -1478,7 +1549,7 @@ class Lifter:
             u = self.p.usage(self.p.usages[a])
             if u is None:
                 raise Unknown('a reference that leads nowhere')
-            return self.reference(u)
+            return self.reference(self.widen(u))
         if a in l.fixed:
             return const(l.fixed[a], 64)
         if l.writable(a):
@@ -1871,6 +1942,19 @@ class Lifter:
             i = self.p.outer.get(i)
         return not shown, old, k
 
+    def told(self, k):
+        """The forms of a generic method that the lookup tables of this one mention."""
+        d, out = self.d, {}
+        image = self.m.image_of[d.declaring]
+        rows = self.p.contexts.get(self.m.string(image.name), ({}, 0))[0]
+        _, (_, cls, own) = self.about.a[1] if self.about else (0, (0, (), ()))
+        for token in (d.token, self.m.types[d.declaring].token):
+            for i in range(rows.get(token, (0, 0))[1]):
+                u = self.p.context(image, token, i, cls, own, self.s.put)
+                if u is not None and u[0] == 'method' and u[1][0] == k:
+                    out[self.key_of(u)] = (k, *self.p.spec(u[1][1])[1:])
+        return list(out.values())
+
     def looks(self, k):
         """False when an argument is plainly of another type than the method takes."""
         _, ts, back = self.signature(k)
@@ -1901,6 +1985,11 @@ class Lifter:
         """Which of the methods that share this code is meant: the last argument says so, or the object it is called on."""
         fits, hidden = [], []
         for k, spec in rows:
+            if self.solid and spec is not None:
+                try:
+                    spec = self.widen(('method', (k, spec)))[1][1]
+                except Unknown:
+                    continue
             d, cls, own = self.p.spec(spec) if spec is not None else (k, (), ())
             owner, ts, back = self.signature(k, cls, own)
             places, _ = self.conv.arguments([*ts, prim('System.IntPtr')], back)
@@ -1908,7 +1997,7 @@ class Lifter:
                 mark = self.read(places[-1][0][2])
             except Unknown:
                 mark = None
-            if mark is not None and mark.op == 'usage' and mark.a[0] == 'method':
+            if mark is not None and mark.op == 'usage' and mark.a[0] == 'method' and mark is not self.about:   # what this method was told, left in its register, says nothing
                 mk, ms = mark.a[1]
                 if mk == k:
                     if ms is not None:
@@ -1954,6 +2043,9 @@ class Lifter:
                     t = self.s.parent(t)
                 if t is not None and t.kind == 'inst':
                     fits.append((k, t.args, ()))
+            if not fits:                                                   # or what this method can look up: the compiler leaves out a description nobody reads
+                told = [r for k in {k for k, _, _ in hidden} for r in self.told(k)]
+                fits = told if len(told) == 1 else []
             if not fits and len(hidden) == 1 and not any(a.name in ('object', 'System.Object') for a in (*cls, *own)):
                 fits = hidden
         if len(fits) != 1:
@@ -2060,12 +2152,16 @@ class Lifter:
     def methods_of(self, t):
         if t.kind == 'prim':
             t = Type('def', FULL[t.name], self.p.find[FULL[t.name]])
+        if t.kind == 'var':
+            return self.methods_of(self.s.bound(t))
         d = self.m.types[t.index]
         return range(d.methodStart, d.methodStart + d.methodCount)
 
     def virtual(self, t, slot):
         if t.kind == 'prim':
             t = Type('def', {'string': 'System.String', 'object': 'System.Object'}[t.name], self.p.find[{'string': 'System.String', 'object': 'System.Object'}[t.name]])
+        if t.kind == 'var':
+            return self.virtual(self.s.bound(t), slot)
         if t.kind not in ('def', 'inst') or slot >= self.m.types[t.index].vtableCount:
             raise Unknown('a virtual call outside the method table')
         e = self.m.vtable[self.m.types[t.index].vtableStart + slot] & 0xffffffff
@@ -2538,8 +2634,10 @@ class Lifter:
 
     # ---- start and end of the method ---------------------------------------------------------------
     def enter(self, b):
-        places, hidden = self.conv.arguments(self.types, self.back)
+        places, hidden = self.conv.arguments([*self.types, prim('System.IntPtr')] if self.about else self.types, self.back)
         self.pushed = 0
+        if self.about:                                                    # shared code is told which method it is
+            self.arrive(b, places[-1][0][2], self.about)
         b.defs[self.conv.stack] = E('sp', 0)
         self.result = None
         if hidden:
@@ -2600,6 +2698,58 @@ class Lifter:
         for e in reversed(self.news):
             if e.op == 'new' and e.block.index in self.reached:
                 self.constructor(e)
+        for b in self.blocks:
+            for q in [q for q in b.stmts if q.op == 'newobj'] if b.index in self.reached else ():
+                self.iterator(b, q)
+
+    def iterator(self, b, n):
+        """A method that only makes its iterator, folded into its caller: turn it back into the call."""
+        t = n.t
+        name, up = re.match(r'<([^<>]+)>d__\d+(`\d+)?$', self.m.string(self.m.types[t.index].name)), self.p.outer.get(t.index)
+        if not name or up is None:
+            return
+        rows = self.onwards(b)
+        at = next(i for i, (_, q) in enumerate(rows) if q is n)
+        filled, last = {}, None
+        for i, (_, q) in enumerate(rows[at + 1:], at + 1):
+            if q.op == 'store' and q.a[0] == 'obj' and real(q.a[1]) is n and len(q.a[3]) == 1 and not self.mentions(q.a[4], n):
+                filled[self.m.string(self.m.fields[q.a[3][0][0]].name)] = q
+                last = i
+            elif self.mentions(q, n):
+                break
+        fits, called = [], lambda q: {'<>4__this'} | {pre + self.m.string(self.m.params[q.parameterStart + j].name) for j in range(q.parameterCount) for pre in ('', '<>3__')}
+        d = self.m.types[up]
+        if self.d.declaring == up and self.m.string(self.d.name) == name[1] and filled.keys() <= called(self.d):
+            return                                                         # this is the method that makes it
+        for k in range(d.methodStart, d.methodStart + d.methodCount):
+            q = self.m.methods[k]
+            if k == self.k or self.m.string(q.name) != name[1]:
+                continue
+            count = len(self.p.unbound(d.container))
+            if len(t.args) != count + len(self.p.unbound(q.container)):
+                continue
+            cls, own = t.args[:count], t.args[count:]
+            owner, ts, back = self.signature(k, cls, own)
+            fixed = q.flags & 0x10
+            names = ([] if fixed else ['<>4__this']) + [self.m.string(self.m.params[q.parameterStart + j].name) for j in range(q.parameterCount)]
+            stores = [filled.get(f'<>3__{x}') or filled.get(x) for x in names]
+            if all(stores) and len(stores) == len(filled) and self.s.reference(back) and self.s.derives(t, back) and all(self.s.regular(s.t) == self.s.regular(x) for s, x in zip(stores, ts)):
+                fits.append((k, owner, own, stores, bool(q.flags & 0x40), back))
+        if len(fits) != 1 or last is None:
+            return
+        k, owner, own, stores, virtual, back = fits[0]
+        home, end = rows[last]
+        e = E('call', (k, owner, tuple(own), tuple(s.a[4] for s in stores), virtual), 64, False, back)
+        e.block, e.seq = home, end.seq
+        home.stmts[home.stmts.index(end)] = e
+        for c, q in rows[at:last]:
+            if q is n or any(q is s for s in stores):
+                c.stmts.remove(q)
+        for c in self.blocks:
+            c.stmts[:] = [q for q in c.stmts if q.op != 'same' or real(q) is not n]
+            if c.check and self.never_null(c.check[0], n):
+                c.check = None
+        n.op, n.a = 'same', e
 
     def constructor(self, e):
         t, b = e.t, e.block
@@ -2641,6 +2791,11 @@ class Lifter:
             if q is not None and q is not last and q in home[id(q)].stmts:
                 home[id(q)].stmts.remove(q)
         e.op, e.a = 'same', n
+
+    def never_null(self, c, n):
+        """True for a check that something just made is there."""
+        c = real(c)
+        return c.op == 'cmp' and c.a[0] == 'ne' and real(c.a[1]) is n and isc(real(c.a[2]), 0)
 
     def onwards(self, b):
         """[(block, statement)] from a block on, as far as there is only one way."""
