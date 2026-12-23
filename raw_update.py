@@ -122,7 +122,7 @@ def main():
         if (project / p.relative_to(out)).exists():
             p.unlink()
     for rel, text in sounds.items():
-        (out / f'{rel}.meta').write_text(text, encoding='utf-8', encoding='utf-8', newline='\n')
+        (out / f'{rel}.meta').write_text(text, encoding='utf-8', newline='\n')
     entries = [json.loads(p.read_text(encoding='utf-8')) for p in sorted((out / '.unity-extractor/shaders').glob('*.json'))]
     shutil.rmtree(out / '.unity-extractor', ignore_errors=True)
     if entries and (project / VARIANTS).exists():                   # a project of this tool: its list of shipped variants follows
