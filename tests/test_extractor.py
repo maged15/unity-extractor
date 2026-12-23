@@ -315,6 +315,33 @@ class Folders(unittest.TestCase):
         self.assertEqual((r.stem(1), r.stem(2)), ('Assets/Resources/x v1', 'Assets/Resources/x v1.asset'))
 
 
+class Variants(unittest.TestCase):
+    def test_a_shader_gets_the_variants_of_all_its_copies(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'shader_rebuild'))
+        try:
+            import plan
+            import unity_shader as us
+        except ImportError:
+            self.skipTest('UnityPy is not installed')
+        variant = lambda copy, *k: type('V', (), {'keywords': frozenset(k), 'gpu_type': 17, 'copy': copy})()
+        one = {'progVertex': [()], 'progFragment': [(), ('FOG',)]}
+        two = {'progVertex': [()], 'progFragment': [(), ('SNOW',), ('FOG', 'SNOW')]}
+        blob = lambda n: type('B', (), {'platform': us.D3D11, 'copy': n})()
+        old = us.stage_variants
+        us.stage_variants = lambda b, p, stage, names: [variant(b.copy, *k) for k in p.get(stage, [])]
+        try:
+            alone = plan.plan_pass(blob(1), one, ['FOG'], [0])
+            both = plan.plan_pass(blob(1), one, ['FOG'], [0], [(blob(2), two, ['FOG', 'SNOW'], [0, 1])])
+        finally:
+            us.stage_variants = old
+        sets = lambda *c: {frozenset(k) for k in c}
+        self.assertEqual(alone.combos, sets((), ('FOG',)))
+        self.assertEqual(both.combos, sets((), ('FOG',), ('SNOW',), ('FOG', 'SNOW')))
+        self.assertEqual([(v.copy, sorted(v.keywords)) for v in both.stages['progFragment']], [(1, []), (1, ['FOG']), (2, ['SNOW']), (2, ['FOG', 'SNOW'])])
+        self.assertIn('#pragma multi_compile_local _ SNOW', both.declarations)      # still local, although only the second copy knows it
+        self.assertIn('#pragma multi_compile _ FOG', both.declarations)
+
+
 class Buffers(unittest.TestCase):
     def test_buffers_become_plain_variables_on_opengl_only(self):
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'shader_rebuild'))
