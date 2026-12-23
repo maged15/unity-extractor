@@ -497,11 +497,15 @@ class Recover:
                 self.stats[f'raw {sf.objects[pid].type.name}'] += 1
                 return
             docs += self.docs(sf, pid, fid, f.guid, ref)
-        if not docs:
+        if not docs and not f.copies:                     # a variant can be nothing but its instance
             return
         if f.kind == 'prefab':
             docs.sort(key=lambda d: not d[1].startswith('--- !u!1 '))
             if owner:
+                if not f.objects:
+                    sf = self.b.side.env.get_cab(f.source) or self.b.side.file(f.source)
+                    plain = self.refs(sf, f.guid)
+                    ref = self.watched(plain, owner, asked)
                 docs += [(0, d) for d in self.instances(sf, f.copies, {p: c for p, c in owner.items() if p in sf.objects}, asked, plain, ref)]
                 self.stats['prefabs inside prefabs'] += len(f.copies)
         self.w.put(f.rel, self.linked(f.rel, ut.HEADER + ''.join(d for _, d in docs)), pf.prefab(f.guid) if f.kind == 'prefab' else pf.native(f.guid, f.main))
@@ -729,7 +733,7 @@ def main():
     p.add_argument('--no-join', action='store_true', help='keep every copy of an asset that several bundles contain')
     p.add_argument('--text', action='store_true', help='write large textures and meshes as text too (twice the size)')
     p.add_argument('--no-separate', action='store_true', help='leave static-batched objects in their merged meshes')
-    p.add_argument('--new-prefabs', action='store_true', help='also make prefabs for objects that repeat in the scenes but have none in the game')
+    p.add_argument('--new-prefabs', action='store_true', help='also make prefabs for objects that repeat in the scenes or inside prefabs but have none in the game')
     p.add_argument('--no-outline', action='store_true', help='write copies of prefabs in scenes as plain objects')
     p.add_argument('--no-shaders', action='store_true', help='write shaders as property lists only')
     p.add_argument('--skip-plugins', help='native plugin files to leave out, comma separated')

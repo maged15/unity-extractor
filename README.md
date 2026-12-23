@@ -33,7 +33,7 @@ A third mode exports chosen assets with everything they need:
 |---|---|
 | **Shaders** | Every shipped program becomes readable HLSL inside a ShaderLab file, with Unity's own names put back, from Direct3D 11, Vulkan, Metal, OpenGL or OpenGL ES code. Compute shaders too, except from Metal. A build step keeps exactly the shipped variants. Direct3D needs [d3dasm](#shader-decompiler), the others nothing extra |
 | **Static meshes** | Objects merged by static batching get their original mesh back when the game still ships it. Otherwise their part is cut out of the merged mesh and shared by every object that has the same geometry |
-| **Prefab instances** | A build turns every prefab in a scene into loose objects. They are matched with the game's prefabs again, and only the values that differ are kept, as overrides. The same goes for prefabs inside other prefabs, to any depth. `--new-prefabs` also makes a prefab for anything that repeats in the scenes and has none |
+| **Prefab instances and variants** | A build turns prefabs in scenes, prefabs inside prefabs and prefab variants into loose objects. They are matched with the game's prefabs again: instances, nested prefabs and variants (variants of variants too) come back, and only the values that differ are kept, as overrides. From Unity 2022.2 on, added and removed objects and components are kept too. `--new-prefabs` also makes a prefab for anything that repeats in the scenes or inside prefabs and has none |
 | **Duplicate assets** | Assets and prefabs that a build put into several files become one again, but only when type, name, content and everything they point at agree. Shaders get the variants of all copies, and of a mesh the copy with the most vertex data is kept |
 | **Packages** | Unity packages the game was built with are recognised from their classes and go into `Packages/manifest.json` instead of being decompiled |
 | **Code** | The game's own assemblies become source. Common decompiler mistakes are repaired, every result is compiled, every shipped type must be there, and each script must serialize the same fields as the shipped one. An assembly that fails stays a DLL, with its source beside it for reading |
@@ -93,7 +93,11 @@ Not there yet:
   the game used are not in a build at all, and the report names them. In the converted game, some
   9,800 recovered methods were run side by side with the originals and gave the same results, errors included. Scenes and assets of the
   converted game came back the same as from its Mono build
-- **Prefabs that the game ships only as part of another one**, or as a variant of another, come back as plain objects of the prefab they are in
+- **Which prefab a variant was made from** is not in a build. It is judged from names and shared objects, so the recovered
+  project builds the same objects, but can be arranged differently from the developers' own. Copies whose components or
+  children are in another order stay plain objects, and a prefab that the game ships only inside others comes back only
+  with `--new-prefabs`, when it repeats often enough. Variants were proven object by object in a small test game; in the
+  large game 122 of them were found, but that project has not been built in Unity again since
 - **Shaders**: reduced precision (`min16float`) becomes full precision. Direct3D 12 programs are not read. Geometry and tessellation programs come back from Direct3D 11 only; from the other graphics APIs such a
   shader keeps just its properties. A game that ships only OpenGL or OpenGL ES code has OpenGL's depth direction built
   into some programs (shadow casters, mobile fog), so those are right on OpenGL and can be off elsewhere
