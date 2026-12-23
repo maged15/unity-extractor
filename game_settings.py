@@ -181,6 +181,8 @@ def write(r):
                 tree, left = cpd.settings_tree(o)
                 if t == 'GraphicsSettings' and 'm_AlwaysIncludedShaders' in tree:
                     tree = {**tree, 'm_AlwaysIncludedShaders': own_shaders(tree['m_AlwaysIncludedShaders'], lambda p: (b.target(ggm, p) or ('',))[0] == 'unity_builtin_extra')}
+                if t == 'PlayerSettings' and any((tree.get(f'm_SplashScreenBackground{x}') or NONE)['m_PathID'] for x in ('Landscape', 'Portrait')):
+                    r.notes['not restored'].append('splash screen background image: the build keeps only the texture Unity made of it, so choose it again in Player Settings')
                 if left:
                     r.notes['project settings partly read'].append(f'{t}: {left} bytes at the end are newer than the known layout')
                 w.put(f'ProjectSettings/{name}.asset', ut.HEADER + ut.document(o.type.value, 1, ut.editor_layout(o.type.value), {**editor_form(t, tree), **more.get(t, {})}, ref) + tail.get(t, ''))
