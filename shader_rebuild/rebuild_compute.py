@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Rebuild shipped compute shaders as editable .compute + HLSL project sources.
 
-AssetRipper has no ComputeShader decompiler; its native .asset exports keep the compiled code, which a
-Unity build discards and recompiles from (absent) source, emitting empty kernels. Here each shipped
-kernel variant's DXBC is decompiled by d3dasm (proven equivalent), named from the ComputeShader's own
+A compute shader kept as a native .asset holds only compiled code, which a Unity build discards and
+recompiles from (absent) source, emitting empty kernels. Here each shipped kernel variant is turned
+back into HLSL (DXBC by d3dasm, SPIR-V and GLSL by spirv.py and cross.py), named from the shader's own
 reflection data (constant-buffer fields, textures, samplers, SRV and UAV buffers with bind points),
 and written to `<name>_kernels/`. The .compute declares each kernel with a per-kernel define and the
 kernels' keywords, and selects the recovered code for every shipped (kernel, keywords) variant.
@@ -11,16 +11,22 @@ kernels' keywords, and selects the recovered code for every shipped (kernel, key
 from __future__ import annotations
 
 import hashlib
+import re
+import struct
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import cross  # noqa: E402
 import naming  # noqa: E402
 import rebuild  # noqa: E402
+import spirv  # noqa: E402
 import unity_shader as us  # noqa: E402
 
-D3D11_RENDERER = 2
+# Unity's renderer numbers, best source first: Direct3D 11 and 12 (DXBC), Vulkan, OpenGL, OpenGL ES 3
+RENDERERS = {2: 'DXBC', 18: 'DXBC', 21: 'SPIR-V', 17: 'GLSL', 11: 'GLSL'}
+UNSET = 0xffffffff
 
 
 def params_for(variant: dict, unique: dict) -> us.Parameters:
@@ -54,16 +60,51 @@ def keyword_condition(keywords: str, universe: list) -> str:
     return ' && '.join(terms) if terms else '1'
 
 
-def rebuild_compute(tree: dict, target: Path, assets: Path, stamp: str) -> dict:
-    variant = next(v for v in tree['variants'] if v['targetRenderer'] == D3D11_RENDERER)
+def translate(variant: dict, unique: dict, language: str) -> str:
+    """The HLSL of a kernel that is not Direct3D code."""
+    params = params_for(variant, unique)
+    if language == 'SPIR-V':
+        code = bytes(unique['code'])
+        words = list(struct.unpack(f'<{len(code) // 4}I', code[:len(code) & ~3]))
+        return spirv.Vulkan(words, spirv.Names(params)).finish()
+    program = cross.opengl(bytes(unique['code']).split(b'\0')[0].decode('latin1'))['compute']
+    text = program.finish()
+    # OpenGL joins texture and sampler: a texture read through several samplers has a joined name for each.
+    # The record still knows the texture behind it and the inline sampler on its unit.
+    inline = {s['bindPoint']: s['sampler'] for s in unique['builtinSamplers'] if s['sampler'] & UNSET != UNSET}
+    for t in sorted(unique['textures'], key=lambda t: -len(t['generatedName'])):
+        name = t['generatedName'] or t['name']
+        joined = re.fullmatch(r'.+TEX_with_SMP(sampler\w+)', name)
+        sampler = naming._sampler_name(inline[t['bindPoint']]) if t['bindPoint'] in inline else joined[1] if joined else None
+        if sampler:
+            text = re.sub(rf'(?<!\w)sampler{re.escape(name)}(?!\w)', sampler, text)
+        if name != t['name']:
+            text = re.sub(rf'(?<!\w){re.escape(name)}(?!\w)', t['name'], text)
+    lines, seen = [], set()
+    for line in text.split('\n'):
+        if re.match(r'(SamplerState|Texture\w+<\w+>) \w+;$', line):
+            if line in seen:
+                continue
+            seen.add(line)
+        lines.append(line)
+    return '\n'.join(lines)
+
+
+def rebuild_compute(tree: dict, target: Path, assets: Path, stamp: str | None) -> dict:
+    """`stamp`: what identifies the d3dasm build, or None without one."""
+    shipped = {v['targetRenderer']: v for v in tree['variants']}
+    usable = [r for r in RENDERERS if r in shipped and (stamp or RENDERERS[r] != 'DXBC')]
+    if not usable:
+        raise rebuild.RebuildError(f'no usable compute code (renderers {sorted(shipped)}{"" if stamp else ", no d3dasm"})')
+    variant, language = shipped[usable[0]], RENDERERS[usable[0]]
     name = tree['m_Name']
     folder_name = f'{target.stem}_kernels'
     folder = target.parent / folder_name
     files, lines, report = {}, [], {'name': name, 'kernels': []}
     keywords = sorted({k for kernel in variant['kernels'] for k in kernel['globalKeywords'] + kernel['localKeywords']})
     local = sorted({k for kernel in variant['kernels'] for k in kernel['localKeywords']})
-    lines += [f'// {name}: rebuilt from the shipped game. Every kernel is the shipped',
-              '// DXBC decompiled by d3dasm (proven equivalent) with its reflection names restored.', '']
+    lines += [f'// {name}: rebuilt from the shipped game. Every kernel is the shipped {language}',
+              '// turned back into HLSL, with its reflection names restored.', '']
     for kernel in variant['kernels']:
         lines.append(f'#pragma kernel {kernel["name"]} KERNEL_{kernel["name"]}')
     groups = {}
@@ -83,15 +124,17 @@ def rebuild_compute(tree: dict, target: Path, assets: Path, stamp: str) -> dict:
         for combo, index in kernel['variantIndices']:
             unique = kernel['uniqueVariants'][index]
             code = bytes(unique['code'])
-            hlsl = rebuild.decompile(code, stamp)
-            named, _ = naming.name_program(hlsl, params_for(variant, unique))
+            if language == 'DXBC':
+                hlsl = rebuild.decompile(code, stamp)
+                named, _ = naming.name_program(hlsl, params_for(variant, unique))
+            else:
+                named = translate(variant, unique, language)
             header = (f'// {name}, kernel {kernel["name"]} for keywords [{combo}]\n'
-                      f'// shipped DXBC sha256 {hashlib.sha256(code).hexdigest()}; decompiled by d3dasm, names from Unity\n')
+                      f'// shipped {language} sha256 {hashlib.sha256(code).hexdigest()}; names from Unity\n')
             text = header + named.replace('// ===== shader #0 =====\n// Decompiled by d3dasm-decompiler.\n', '')
-            count = text.count('void main(')
+            text, count = re.subn(r'\bvoid (main|comp)\(', f'void {kernel["name"]}(', text)
             if count != 1:
                 raise rebuild.RebuildError(f'{kernel["name"]}: {count} entry points')
-            text = text.replace('void main(', f'void {kernel["name"]}(')
             key = hashlib.sha256(text.split('\n', 2)[2].encode()).hexdigest()[:16]
             fname = f'{kernel["name"]}_{key}.hlsl'
             files.setdefault(fname, text)

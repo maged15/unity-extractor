@@ -1,0 +1,20 @@
+diff --git a/crates/cfglib/src/builder/structured.rs b/crates/cfglib/src/builder/structured.rs
+index b8f235c..27b2f54 100644
+--- a/crates/cfglib/src/builder/structured.rs
++++ b/crates/cfglib/src/builder/structured.rs
+@@ -156,6 +156,15 @@ impl<B: Copy> StructuredWalk<B> {
+         !self.pending.is_empty()
+     }
+ 
++    /// Whether control can reach the walk's position: a block is open or
++    /// edges wait to enter the next one. After a region whose every path
++    /// terminated (both arms of an `if` returned), nothing can until a
++    /// structural marker routes control back in.
++    #[must_use]
++    pub fn is_reachable(&self) -> bool {
++        self.current.is_some() || !self.pending.is_empty()
++    }
++
+     /// The block statements land in, materializing it if needed.
+     ///
+     /// A materialized block receives every pending edge; landing with

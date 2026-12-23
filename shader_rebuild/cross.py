@@ -1,0 +1,1434 @@
+"""OpenGL and Metal programs of a build, back to HLSL.
+
+Unity makes both from the Direct3D program with one tool, so both are plain C-like text in a narrow
+style. This reads that text with its types and writes the same statements as HLSL: resources keep
+their Unity names, matrices come back as matrices, and inputs and outputs get their semantics.
+
+Anything outside that style raises Unsupported; the shader then keeps its properties only.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+TOKEN = re.compile(r'\s+|//[^\n]*|/\*.*?\*/|(?P<num>0[xX][0-9a-fA-F]+[uU]?|(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?[uUfFhH]?)|(?P<id>[A-Za-z_][\w]*(?:::[A-Za-z_]\w*)*)|(?P<op>\[\[|\]\]|<<=|>>=|\+\+|--|&&|\|\||<<|>>|[-+*/%&|^<>=!]=|[-+*/%&|^<>=!~?:;,.(){}\[\]])', re.S)
+BINARY = [('||',), ('&&',), ('|',), ('^',), ('&',), ('==', '!='), ('<', '>', '<=', '>='), ('<<', '>>'), ('+', '-'), ('*', '/', '%')]
+SKIP = {'highp', 'mediump', 'lowp', 'precise', 'const', 'invariant', 'readonly', 'writeonly', 'coherent', 'restrict', 'smooth', 'constant', 'device', 'thread', 'UNITY_UNIFORM', 'volatile'}
+RENAMED = {'fract': 'frac', 'mix': 'lerp', 'inversesqrt': 'rsqrt', 'roundEven': 'round', 'rint': 'round', 'fma': 'mad', 'dFdx': 'ddx', 'dFdy': 'ddy', 'dfdx': 'ddx', 'dfdy': 'ddy', 'dFdxCoarse': 'ddx', 'dFdyCoarse': 'ddy',
+           'dFdxFine': 'ddx_fine', 'dFdyFine': 'ddy_fine', 'bitCount': 'countbits', 'popcount': 'countbits', 'bitfieldReverse': 'reversebits', 'reverse_bits': 'reversebits', 'findMSB': 'firstbithigh', 'findLSB': 'firstbitlow',
+           'fmod': 'fmod', 'isnan': 'isnan', 'isinf': 'isinf', 'atan2': 'atan2'}
+SAME = {'abs', 'acos', 'asin', 'atan', 'ceil', 'clamp', 'cos', 'cosh', 'cross', 'exp', 'exp2', 'floor', 'log', 'log2', 'max', 'min', 'normalize', 'pow', 'reflect', 'round', 'rsqrt', 'saturate', 'sign', 'sin', 'sinh', 'sqrt', 'tan', 'tanh', 'trunc', 'step', 'smoothstep', 'ldexp'}
+COMPARED = {'lessThan': '<', 'greaterThan': '>', 'lessThanEqual': '<=', 'greaterThanEqual': '>=', 'equal': '==', 'notEqual': '!='}
+BITS = {'floatBitsToInt': ('asint', 'int'), 'floatBitsToUint': ('asuint', 'uint'), 'intBitsToFloat': ('asfloat', 'float'), 'uintBitsToFloat': ('asfloat', 'float')}
+HELPERS = {
+    'gl_insert': 'uint gl_insert(uint base, uint v, int at, int n) { uint m = n >= 32 ? 0xffffffffu : ((1u << n) - 1u) << at; return n == 0 ? base : (base & ~m) | ((v << at) & m); }\nint gl_insert(int base, int v, int at, int n) { return asint(gl_insert(asuint(base), asuint(v), at, n)); }',
+    'gl_extract': 'uint gl_extract(uint v, int at, int n) { return n == 0 ? 0u : (v << (32 - n - at)) >> (32 - n); }\nint gl_extract(int v, int at, int n) { return n == 0 ? 0 : (v << (32 - n - at)) >> (32 - n); }',
+    'gl_pack_half': 'uint gl_pack_half(float2 v) { return f32tof16(v.x) | f32tof16(v.y) << 16; }',
+    'gl_unpack_half': 'float2 gl_unpack_half(uint v) { return float2(f16tof32(v), f16tof32(v >> 16)); }',
+    'gl_mod': 'float4 gl_mod(float4 a, float4 b) { return a - b * floor(a / b); }',
+    'gl_column': 'float4 gl_column(float4x4 m, uint i) { return float4(m[0][i], m[1][i], m[2][i], m[3][i]); }',
+}
+SAMPLER = re.compile(r'(?P<k>[iu]?)(?P<w>sampler|image|texture|depth)(?P<d>1D|2D|3D|Cube|Buffer|2d|3d|cube)(?P<ms>MS|_ms)?(?P<a>Array|_array)?(?P<s>Shadow)?$')
+COORDS = {'1D': 1, '2D': 2, '3D': 3, 'Cube': 3, 'Buffer': 1}
+AXES = 'xyzw'
+
+
+class Unsupported(Exception):
+    pass
+
+
+@dataclass
+class T:
+    base: str                       # float int uint bool, or a struct, texture ... name
+    n: int = 1
+    dims: tuple = ()
+    kind: str = 'num'               # num, struct, tex, sampler, void
+    info: dict = field(default_factory=dict)
+
+    @property
+    def text(self):
+        return self.base + (str(self.n) if self.n > 1 else '')
+
+
+@dataclass
+class E:
+    text: str
+    t: T
+    atom: bool = True
+    special: tuple = ()
+
+    @property
+    def p(self):
+        return self.text if self.atom else f'({self.text})'
+
+
+def num(base, n=1):
+    return T(base, n)
+
+
+def number_type(word):
+    """T of a scalar, vector or matrix type name in either language, or None."""
+    m = re.fullmatch(r'(b|i|u|d)?vec([234])', word)
+    if m:
+        return num({None: 'float', 'b': 'bool', 'i': 'int', 'u': 'uint'}.get(m[1], 'float'), int(m[2]))
+    m = re.fullmatch(r'(float|int|uint|bool|half|short|ushort)([234])?', word)
+    if m:
+        return num({'short': 'int', 'ushort': 'uint'}.get(m[1], m[1]), int(m[2] or 1))
+    return None
+
+
+# ---- preprocessor -------------------------------------------------------------------------------
+def section(text, name):
+    """The part of an OpenGL program between `#ifdef NAME` and its `#endif`, or None."""
+    out, depth = [], 0
+    for line in text.split('\n'):
+        s = line.strip()
+        if not depth:
+            depth = int(s == f'#ifdef {name}')
+            continue
+        depth += s.startswith('#if') - s.startswith('#endif')
+        if not depth:
+            return '\n'.join(out)
+        out.append(line)
+    return None
+
+
+def preprocess(text, defines):
+    defines = {'HLSLCC_ENABLE_UNIFORM_BUFFERS': '1', 'UNITY_SUPPORTS_UNIFORM_LOCATION': '1', 'GL_FRAGMENT_PRECISION_HIGH': '1', '__METAL_VERSION__': '240', **defines}
+    macros, out, on = {}, [], [True]
+
+    def known(n):
+        return n in defines or n in macros or re.match(r'GL_(ARB|EXT|OES)_', n) is not None
+
+    def true(e):
+        e = re.sub(r'defined\s*\(?\s*(\w+)\s*\)?', lambda m: str(int(known(m[1]))), e.split('//')[0])
+        e = re.sub(r'[A-Za-z_]\w*', lambda m: defines.get(m[0], '0'), e).replace('&&', ' and ').replace('||', ' or ')
+        e = re.sub(r'!(?!=)', ' not ', e)
+        if not re.fullmatch(r'[\d\s()<>=!+*/%-]*(?:(?:and|or|not)[\d\s()<>=!+*/%-]*)*', e):
+            raise Unsupported(f'preprocessor condition {e}')
+        return bool(eval(e, {'__builtins__': {}}))  # noqa: S307 -- digits and operators only, checked above
+    taken = [True]
+    for line in text.split('\n'):
+        s = line.strip()
+        if s.startswith('#'):
+            w, _, rest = s[1:].strip().partition(' ')
+            rest = rest.strip()
+            if w in ('if', 'ifdef', 'ifndef'):
+                v = on[-1] and (true(rest) if w == 'if' else known(rest) == (w == 'ifdef'))
+                on.append(v)
+                taken.append(v or not on[-2])
+            elif w in ('else', 'elif'):
+                v = not taken[-1] and on[-2] and (w == 'else' or true(rest))
+                on[-1], taken[-1] = v, taken[-1] or v
+            elif w == 'endif':
+                on.pop()
+                taken.pop()
+            elif w == 'define' and on[-1]:
+                m = re.match(r'(\w+)(?:\(([^)]*)\))?\s*(.*)', rest)
+                if m[2] is not None:
+                    macros[m[1]] = ([a.strip() for a in m[2].split(',')], m[3])
+                else:
+                    defines.setdefault(m[1], m[3])
+            continue
+        if not on[-1]:
+            continue
+        for k, (args, body) in macros.items():
+            if k in line:
+                line = re.sub(r'\b%s\(([^()]*)\)' % k, lambda m: re.sub(r'\b(\w+)\b', lambda w: dict(zip(args, (x.strip() for x in m[1].split(',')))).get(w[1], w[1]), body), line)
+        for k, v in defines.items():
+            if v and k in line and k not in v:
+                line = re.sub(r'\b%s\b' % k, lambda m: v, line)
+        out.append(line)
+    return '\n'.join(out)
+
+
+def tokens(text):
+    out, at = [], 0
+    while at < len(text):
+        m = TOKEN.match(text, at)
+        if not m:
+            raise Unsupported(f'character {text[at]!r}')
+        if m.lastgroup:
+            out.append(m[0])
+        at = m.end()
+    return out
+
+
+@dataclass
+class Resource:
+    name: str
+    kind: str                       # tex, sampler, buffer, raw, uniform, block
+    text: str
+    rw: bool = False
+
+
+@dataclass
+class Port:
+    name: str                       # variable in the program
+    semantic: str
+    t: T
+    how: str = ''                   # nointerpolation, centroid ...
+    order: int = 0
+
+
+class Program:
+    """One stage's text, translated. `hlsl(entry)` gives the file."""
+
+    def __init__(self, text, stage, defines=None):
+        self.stage = stage
+        self.tok = tokens(preprocess(text, defines or {}))
+        self.at = 0
+        self.structs, self.scope, self.functions = {}, [{}], {}
+        self.resources, self.inputs, self.outputs = {}, [], []
+        self.lines, self.globals, self.helpers = [], [], set()
+        self.depth, self.compare, self.sampled = 0, set(), set()
+        self.used, self.group = set(), None
+        self.builtin = {}
+
+    # ---- tokens
+    def peek(self, k=0):
+        return self.tok[self.at + k] if self.at + k < len(self.tok) else ''
+
+    def next(self):
+        self.at += 1
+        return self.tok[self.at - 1] if self.at <= len(self.tok) else ''
+
+    def take(self, x):
+        if self.peek() == x:
+            self.at += 1
+            return True
+        return False
+
+    def need(self, x):
+        got = self.next()
+        if got != x:
+            raise Unsupported(f'{got!r} where {x!r} was expected, before {" ".join(self.tok[self.at:self.at + 8])}')
+
+    def look(self, name):
+        for s in reversed(self.scope):
+            if name in s:
+                return s[name]
+        return None
+
+    def skip_group(self, a, b):
+        depth = 0
+        while True:
+            t = self.next()
+            depth += (t == a) - (t == b)
+            if not depth:
+                return
+            if not t:
+                raise Unsupported('unbalanced brackets')
+
+    # ---- types
+    def type_of(self, word):
+        t = number_type(word)
+        if t:
+            return t
+        if word in self.structs:
+            return T(word, 1, (), 'struct')
+        if word == 'void':
+            return T('void', 1, (), 'void')
+        if word in ('sampler', 'samplerState'):
+            return T('SamplerState', 1, (), 'sampler')
+        m = SAMPLER.match(word)
+        if m:
+            d = {'2d': '2D', '3d': '3D', 'cube': 'Cube'}.get(m['d'], m['d'])
+            return T(word, 1, (), 'tex', dict(dim=d, array=bool(m['a']), ms=bool(m['ms']), shadow=bool(m['s']) or m['w'] == 'depth', image=m['w'] == 'image', base={'i': 'int', 'u': 'uint'}.get(m['k'], 'float')))
+        return None
+
+    def dims(self):
+        out = []
+        while self.take('['):
+            if self.take(']'):
+                out.append(0)
+                continue
+            e = self.expression()
+            self.need(']')
+            try:
+                out.append(int(re.sub(r'[uU]$', '', e.text), 0))
+            except ValueError:
+                raise Unsupported(f'array size {e.text}') from None
+        return tuple(out)
+
+    def field(self, name, t):
+        """HLSL declaration of a member or variable, matrices put back together."""
+        m = re.fullmatch(r'hlslcc_mtx(\d)x(\d)(\w+)', name)
+        if m:
+            rows, cols = int(m[1]), int(m[2])
+            count = t.dims[0] // cols if t.dims else 1
+            return f'{t.base}{rows}x{cols} {m[3]}' + (f'[{count}]' if count > 1 else ''), m[3]
+        return f'{t.text} {name}' + ''.join(f'[{d}]' for d in t.dims), name
+
+    # ---- expressions
+    def expression(self):
+        e = self.binary(0)
+        if self.take('?'):
+            a = self.expression()
+            self.need(':')
+            b = self.expression()
+            n = max(a.t.n, b.t.n)
+            return E(f'{e.p} ? {a.p} : {b.p}', num(a.t.base, n), False)
+        return e
+
+    def binary(self, level):
+        if level == len(BINARY):
+            return self.unary()
+        a = self.binary(level + 1)
+        while self.peek() in BINARY[level]:
+            op = self.next()
+            b = self.binary(level + 1)
+            n = max(a.t.n, b.t.n)
+            base = 'bool' if op in ('==', '!=', '<', '>', '<=', '>=', '&&', '||') else a.t.base
+            a = E(f'{a.p} {op} {b.p}', num(base, n), False)
+        return a
+
+    def unary(self):
+        op = self.peek()
+        if op in ('-', '+', '!', '~'):
+            self.next()
+            e = self.unary()
+            return E(f'{op}{e.p}', num('bool' if op == '!' else e.t.base, e.t.n), False)
+        if op in ('++', '--'):
+            self.next()
+            e = self.unary()
+            return E(f'{op}{e.p}', e.t, False)
+        if op == '(' and self.peek(2) == ')' and number_type(self.peek(1)):          # a cast, Metal
+            self.next()
+            t = number_type(self.next())
+            self.next()
+            e = self.unary()
+            return E(f'({t.text}){e.p}', t, False)
+        return self.postfix(self.primary())
+
+    def args(self, close=')'):
+        out = []
+        if self.take(close):
+            return out
+        while True:
+            out.append(self.expression())
+            if self.take(close):
+                return out
+            self.need(',')
+
+    def primary(self):
+        t = self.next()
+        if t == '(':
+            e = self.expression()
+            self.need(')')
+            return E(e.text, e.t, e.atom, e.special) if e.atom else E(f'({e.text})', e.t)
+        if t == '{':
+            items = self.args('}')
+            return E('{' + ', '.join(i.text for i in items) + '}', items[0].t if items else num('float'))
+        if t and (t[0].isdigit() or t[0] == '.'):
+            low = t.lower()
+            if low.startswith('0x'):
+                return E(low, num('uint' if low.endswith('u') else 'int'))
+            if low.endswith('u'):
+                return E(low, num('uint'))
+            if re.search(r'[.e]', low) or low[-1] in 'fh':
+                low = low.rstrip('fh')
+                return E(low if re.search(r'[.e]', low) else low + '.0', num('float'))
+            return E(low, num('int'))
+        if not re.match(r'[A-Za-z_]', t):
+            raise Unsupported(f'{t!r} in an expression, before {" ".join(self.tok[self.at:self.at + 8])}')
+        if t in ('true', 'false'):
+            return E(t, num('bool'))
+        if t == 'as_type':
+            self.need('<')
+            to = number_type(self.next())
+            self.need('>')
+            self.need('(')
+            e, = self.args()
+            if to == num('half', 2) and e.t.base == 'uint' or to == num('uint') and e.t == num('half', 2):
+                h = 'gl_unpack_half' if to.n == 2 else 'gl_pack_half'
+                self.helpers.add(h)
+                return E(f'{h}({e.text})', to)
+            if to is None or to.n != e.t.n:
+                raise Unsupported('as_type between sizes')
+            return e if to.base == e.t.base else E(f'as{to.base}({e.text})', num(to.base, e.t.n))
+        if self.peek() == '(':
+            self.next()
+            to = number_type(t)
+            return self.built(to, self.args()) if to else self.call(t, self.args())
+        v = self.look(t)
+        if v is None:
+            if '::' in t:
+                return E(t, T(t, 1, (), 'void'))
+            raise Unsupported(f'unknown name {t}')
+        self.used.add(t)
+        return v
+
+    def built(self, to, args):
+        if len(args) == 1:
+            a = args[0]
+            if a.t.base == to.base and a.t.n == to.n:
+                return a
+            return E(f'({to.text}){a.p}', to, False)
+        have = 0
+        for i, a in enumerate(args):
+            have += a.t.n
+        if have > to.n:                                    # GLSL lets the last argument be longer
+            last = args[-1]
+            keep = to.n - (have - last.t.n)
+            args = [*args[:-1], E(f'{last.p}.{AXES[:keep]}', num(last.t.base, keep))]
+        elif have < to.n:
+            raise Unsupported('constructor with too few values')
+        return E(f'{to.text}({", ".join(a.text for a in args)})', to)
+
+    def postfix(self, e):
+        while True:
+            t = self.peek()
+            if t == '[':
+                self.next()
+                i = self.expression()
+                self.need(']')
+                e = self.index(e, i)
+            elif t == '.':
+                self.next()
+                e = self.member(e, self.next())
+            elif t in ('++', '--'):
+                self.next()
+                e = E(f'{e.p}{t}', e.t)
+            else:
+                return e
+
+    def index(self, e, i):
+        if e.special and e.special[0] == 'matrix':
+            _, rows, cols, count = e.special
+            if re.fullmatch(r'\d+|0x[0-9a-f]+', i.text):
+                k = int(i.text, 0)
+                m = e.text + (f'[{k // cols}]' if count > 1 else '')
+                pick = f'{m}.' + ''.join(f'_m{r}{k % cols}' for r in range(rows))
+                return E(pick if rows == 4 else f'float4({pick}, {", ".join(["0.0"] * (4 - rows))})', num('float', 4))
+            if rows != 4 or cols != 4:
+                raise Unsupported('computed column of a small matrix')
+            self.helpers.add('gl_column')
+            m = f'{e.text}[uint({i.text}) / 4u]' if count > 1 else e.text
+            return E(f'gl_column({m}, uint({i.text}) % 4u)', num('float', 4))
+        if e.special and e.special[0] == 'raw':
+            return E(f'{e.text}.Load(int({i.text}) * 4)', num('uint'), True, ('rawitem', e.text, f'int({i.text}) * 4'))
+        if e.t.dims:
+            return E(f'{e.text}[{i.text}]', T(e.t.base, e.t.n, e.t.dims[1:], e.t.kind, e.t.info), True, ('at',))
+        if e.t.n > 1:
+            return E(f'{e.p}[{i.text}]', num(e.t.base))
+        raise Unsupported(f'index into {e.text}')
+
+    def member(self, e, name):
+        if name == 'length' and e.t.dims and self.peek() == '(':
+            self.need('(')
+            self.need(')')
+            if e.t.dims[0]:
+                return E(str(e.t.dims[0]), num('int'))
+            return E(f'int({self.count_helper(e.text)})', num('int'))
+        if e.t.kind == 'struct':
+            f = self.structs[e.t.base].get(name)
+            if f is None:
+                raise Unsupported(f'field {name} of {e.t.base}')
+            if e.special and e.special[0] == 'flat':
+                return self.special_member(e, name, f)
+            text = self.field(name, f)[1]
+            return self.value(f'{e.text}.{text}' if e.text else text, name, f)
+        if e.t.kind == 'tex':
+            self.need('(')
+            return self.method(e, name, self.args())
+        if e.t.kind == 'num' and not e.t.dims and re.fullmatch('[xyzw]{1,4}|[rgba]{1,4}', name):
+            return E(f'{e.p}.{name}', num(e.t.base, len(name)))
+        raise Unsupported(f'.{name} of {e.text}')
+
+    def value(self, text, name, t):
+        m = re.fullmatch(r'hlslcc_mtx(\d)x(\d)(\w+)', name)
+        if m:
+            cols = int(m[2])
+            return E(text, t, True, ('matrix', int(m[1]), cols, (t.dims[0] // cols if t.dims else 1)))
+        return E(text, t)
+
+    def special_member(self, e, name, f):
+        raise Unsupported('member')
+
+    # ---- calls
+    def call(self, name, a):
+        if name in self.functions:
+            return E(f'{name}({", ".join(x.text for x in a)})', self.functions[name])
+        if name in COMPARED:
+            return E(f'({a[0].p} {COMPARED[name]} {a[1].p})', num('bool', a[0].t.n))
+        if name in BITS:
+            to, base = BITS[name]
+            return E(f'{to}({a[0].text})', num(base, a[0].t.n))
+        if name in ('dot', 'length', 'distance'):
+            return E(f'{name}({", ".join(x.text for x in a)})', num(a[0].t.base))
+        if name in ('any', 'all'):
+            return E(f'{name}({a[0].text})', num('bool'))
+        if name in ('not', 'select'):
+            return E(f'!{a[0].p}', a[0].t, False) if name == 'not' else E(f'{a[2].p} ? {a[1].p} : {a[0].p}', a[0].t, False)
+        if name == 'mix' and a[2].t.base == 'bool':
+            return E(f'{a[2].p} ? {a[1].p} : {a[0].p}', a[0].t, False)
+        if name == 'atan' and len(a) == 2:
+            return E(f'atan2({a[0].text}, {a[1].text})', a[0].t)
+        if name == 'mod':
+            self.helpers.add('gl_mod')
+            return E(f'({a[0].t.text})gl_mod({a[0].text}, {a[1].text})', a[0].t, False)
+        if name in ('packHalf2x16', 'unpackHalf2x16'):
+            h = 'gl_pack_half' if name[0] == 'p' else 'gl_unpack_half'
+            self.helpers.add(h)
+            return E(f'{h}({a[0].text})', num('uint') if name[0] == 'p' else num('float', 2))
+        if name in ('bitfieldInsert', 'bitFieldInsert', 'bitfieldExtract', 'extract_bits', 'insert_bits') and a[0].t.n == 1:
+            h = 'gl_insert' if 'nsert' in name else 'gl_extract'
+            self.helpers.add(h)
+            return E(f'{h}({", ".join(x.text for x in a)})', a[0].t)
+        if name in RENAMED or name in SAME:
+            n = max(x.t.n for x in a)
+            base = 'bool' if name in ('isnan', 'isinf') else 'uint' if 'irstbit' in RENAMED.get(name, '') and a[0].t.base == 'uint' else a[0].t.base
+            return E(f'{RENAMED.get(name, name)}({", ".join(x.text for x in a)})', num(base, n))
+        got = self.dialect_call(name, a)
+        if got is None:
+            raise Unsupported(f'function {name}')
+        return got
+
+    def dialect_call(self, name, a):
+        return None
+
+    def method(self, e, name, a):
+        raise Unsupported(f'method {name}')
+
+    # ---- texture calls shared by both languages
+    def cut(self, e, a, b):
+        return E(f'{e.p}.{AXES[a:b]}', num(e.t.base, b - a)) if e.t.n != b - a else e
+
+    def sampler_for(self, tex, compare=False):
+        name = f'sampler{tex}'
+        (self.compare if compare else self.sampled).add(tex)
+        return name
+
+    def tex_call(self, how, e, sampler, uv, extra=(), n=4, method=None):
+        args = [x for x in (sampler, uv.text, *(x.text for x in extra)) if x]
+        return E(f'{e.text}.{method or how}({", ".join(args)})', num(e.t.info.get('base', 'float'), 1 if e.t.info.get('single') and not how.startswith('Gather') else n))
+
+    def size_helper(self, e, lod):
+        i = e.t.info
+        shape = ('Texture2DMS' if i['ms'] else 'Texture' + i['dim']) + ('Array' if i['array'] else '')
+        kind = f'RW{shape}<{self.item(i)}>' if i['image'] else 'Buffer<float4>' if i['dim'] == 'Buffer' else f'{shape}<{i["base"]}{"" if i.get("single") else 4}>'
+        n = (2 if i['dim'] == 'Cube' else COORDS[i['dim']]) + i['array']
+        v = ', '.join('whde'[k] for k in range(n))
+        levels = not (i['ms'] or i['image'] or i['dim'] == 'Buffer')
+        body = f't.GetDimensions({"l, " if levels else ""}{v}{", s" if levels or i["ms"] else ""});'
+        name = 'gl_size'
+        self.helpers.add((name, kind, f'{num("int", n).text} {name}({kind} t, uint l) {{ uint {v}, s; {body} return {num("int", n).text}({v}); }}'))
+        if levels:
+            self.helpers.add(('gl_levels', kind, f'int gl_levels({kind} t) {{ uint {v}, s; t.GetDimensions(0, {v}, s); return s; }}'))
+        return E(f'{name}({e.text}, uint({lod}))', num('int', n))
+
+    def count_helper(self, name):
+        """How many elements a buffer holds. For a raw buffer HLSLcc writes the length of its array of words where the
+        source asked for the size, so the size query is what gives the shipped result again."""
+        kind = self.resources[name].text.rsplit(' ', 1)[0]
+        raw = 'ByteAddress' in kind
+        self.helpers.add(('gl_count', kind, f'uint gl_count({kind} t) {{ uint n{"" if raw else ", s"}; t.GetDimensions(n{"" if raw else ", s"}); return n; }}'))
+        return f'gl_count({name})'
+
+    def item(self, info):
+        return info.get('item') or info['base'] + '4'
+
+    # ---- statements
+    def out(self, text):
+        self.lines.append('\t' * self.depth + text)
+
+    def block(self):
+        self.need('{')
+        self.scope.append({})
+        self.out('{')
+        self.depth += 1
+        while not self.take('}'):
+            self.statement()
+        self.depth -= 1
+        self.out('}')
+        self.scope.pop()
+
+    def body_of(self):
+        if self.peek() == '{':
+            return self.block()
+        self.depth += 1
+        self.statement()
+        self.depth -= 1
+
+    def statement(self):
+        t = self.peek()
+        if t == '{':
+            return self.block()
+        if t == ';':
+            self.next()
+            return None
+        if t in ('if', 'while', 'switch'):
+            self.next()
+            self.need('(')
+            e = self.expression()
+            self.need(')')
+            if e.text == 'false' and t == 'if':
+                keep, self.lines = self.lines, []
+                self.body_of()
+                self.lines = keep
+                return None
+            self.out(f'{t} ({e.text})')
+            if t == 'switch':
+                return self.switch()
+            self.body_of()
+            if t == 'if' and self.take('else'):
+                self.out('else')
+                self.body_of()
+            return None
+        if t == 'do':
+            self.next()
+            self.out('do')
+            self.body_of()
+            self.need('while')
+            self.need('(')
+            e = self.expression()
+            self.need(')')
+            self.need(';')
+            return self.out(f'while ({e.text});')
+        if t == 'for':
+            self.next()
+            self.need('(')
+            self.scope.append({})
+            first = self.simple(';')
+            self.need(';')
+            cond = '' if self.peek() == ';' else self.expression().text
+            self.need(';')
+            step = [] if self.peek() == ')' else [self.assignment()]
+            while self.take(','):
+                step.append(self.assignment())
+            self.need(')')
+            self.out(f'for ({first}; {cond}; {", ".join(step)})')
+            self.body_of()
+            self.scope.pop()
+            return None
+        if t in ('break', 'continue', 'discard'):
+            self.next()
+            self.need(';')
+            return self.out(f'{t};')
+        if t == 'return':
+            self.next()
+            if self.take(';'):
+                return self.out(self.returned(None))
+            e = self.expression()
+            self.need(';')
+            return self.out(self.returned(e))
+        text = self.simple(';')
+        self.need(';')
+        if text:
+            self.out(text + ';')
+        return None
+
+    def returned(self, e):
+        return 'return;' if e is None else f'return {e.text};'
+
+    def switch(self):
+        self.need('{')
+        self.out('{')
+        self.scope.append({})
+        while not self.take('}'):
+            if self.take('case'):
+                e = self.expression()
+                self.need(':')
+                self.out(f'case {e.text}:')
+            elif self.take('default'):
+                self.need(':')
+                self.out('default:')
+            else:
+                self.depth += 1
+                self.statement()
+                self.depth -= 1
+        self.scope.pop()
+        self.out('}')
+
+    def declares(self):
+        k = 0
+        while self.peek(k) in SKIP:
+            k += 1
+        return self.type_of(self.peek(k)) is not None and re.match(r'[A-Za-z_]', self.peek(k + 1)) is not None
+
+    def simple(self, end):
+        """A declaration or an expression statement, as text without the semicolon."""
+        if self.peek() == end:
+            return ''
+        if not self.declares():
+            return self.assignment()
+        constant = False
+        while self.peek() in SKIP:
+            constant |= self.next() == 'const'
+        t = self.type_of(self.next())
+        out = []
+        while True:
+            name = self.next()
+            u = T(t.base, t.n, self.dims(), t.kind, t.info)
+            if self.stage_struct(name, u):
+                return ''
+            decl = name + ''.join(f'[{d}]' for d in u.dims)
+            if self.take('='):
+                if u.dims and self.type_of(self.peek()) is not None:             # int[4](1, 2, 3, 4)
+                    while self.next() != '(':
+                        pass
+                    decl += ' = {' + ', '.join(x.text for x in self.args()) + '}'
+                else:
+                    decl += f' = {self.expression().text}'
+            self.scope[-1][name] = E(name, u)
+            out.append(decl)
+            if not self.take(','):
+                break
+        return f'{"const " if constant and "=" in out[0] else ""}{t.text} ' + ', '.join(out)
+
+    def assignment(self):
+        e = self.expression()
+        op = self.peek()
+        if op == '=' or op in ('+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '<<=', '>>='):
+            self.next()
+            v = self.expression()
+            if e.special and e.special[0] == 'rawitem':
+                if op != '=':
+                    v = E(f'{e.text} {op[:-1]} {v.p}', e.t, False)
+                return f'{e.special[1]}.Store({e.special[2]}, {v.text})'
+            return f'{e.text} {op} {v.text}'
+        return e.text
+
+    def stage_struct(self, name, t):
+        return False
+
+    # ---- writing the file
+    def helper_lines(self):
+        return [HELPERS[h] for h in sorted(x for x in self.helpers if isinstance(x, str))] + [h[2] for h in sorted(x for x in self.helpers if not isinstance(x, str))]
+
+
+ENTRY = {'vertex': 'vert', 'fragment': 'frag', 'compute': 'main'}
+SYSTEM = {'gl_Position': 'SV_Position', 'gl_FragDepth': 'SV_Depth', 'gl_VertexID': 'SV_VertexID', 'gl_InstanceID': 'SV_InstanceID', 'gl_VertexIndex': 'SV_VertexID', 'gl_InstanceIndex': 'SV_InstanceID', 'gl_PrimitiveID': 'SV_PrimitiveID',
+          'gl_SampleID': 'SV_SampleIndex', 'gl_Layer': 'SV_RenderTargetArrayIndex', 'gl_GlobalInvocationID': 'SV_DispatchThreadID', 'gl_LocalInvocationID': 'SV_GroupThreadID', 'gl_WorkGroupID': 'SV_GroupID', 'gl_LocalInvocationIndex': 'SV_GroupIndex'}
+SYSTEM_TYPE = {'gl_Position': num('float', 4), 'gl_FragDepth': num('float'), 'gl_VertexID': num('int'), 'gl_InstanceID': num('int'), 'gl_VertexIndex': num('int'), 'gl_InstanceIndex': num('int'), 'gl_PrimitiveID': num('int'),
+               'gl_SampleID': num('int'), 'gl_Layer': num('int'), 'gl_GlobalInvocationID': num('uint', 3), 'gl_LocalInvocationID': num('uint', 3), 'gl_WorkGroupID': num('uint', 3), 'gl_LocalInvocationIndex': num('uint')}
+STORED = {'gl_VertexID': 'uint', 'gl_InstanceID': 'uint', 'gl_VertexIndex': 'uint', 'gl_InstanceIndex': 'uint', 'gl_PrimitiveID': 'uint', 'gl_SampleID': 'uint', 'gl_Layer': 'uint'}          # what Direct3D declares them as
+FORMATS = {'r32f': 'float', 'r32i': 'int', 'r32ui': 'uint', 'r16f': 'float', 'r8': 'float', 'rg32f': 'float2', 'rg16f': 'float2', 'rg8': 'float2', 'rg32ui': 'uint2', 'rg32i': 'int2'}
+
+
+def semantic(name):
+    """(name in the program) -> Direct3D semantic: in_TEXCOORD0, vs_TEXCOORD0, SV_Target0."""
+    m = re.fullmatch(r'(?:(?:in|vs|gs|hs|ds)_)?([A-Za-z_]+\d*)', name)
+    if not m:
+        raise Unsupported(f'input or output {name}')
+    return m[1]
+
+
+def between(p):
+    """Whether a port joins the vertex and the fragment stage."""
+    return not p.semantic.startswith('SV_') or p.semantic[-1].isdigit() and not p.semantic.startswith('SV_Target')
+
+
+def fitted(text, t, to):
+    if t.n == to.n and t.base == to.base:
+        return text
+    if t.dims or to.dims:
+        raise Unsupported('varying arrays of two sizes')
+    text = text if t.base == to.base else f'as{to.base}({text})'
+    return f'({text}).{AXES[:to.n]}' if t.n > to.n else text if t.n == to.n else f'{to.text}({text}, {", ".join(["0"] * (to.n - t.n))})'
+
+
+def link(vertex, fragment):
+    """One list of varyings for every program of a pass: Direct3D matches the two stages by position, so all must declare the same."""
+    out = {}
+    for p in vertex:
+        for o in p.outputs:
+            if between(o):
+                have = out.get(o.semantic)
+                out[o.semantic] = Port('', o.semantic, o.t if have is None or o.t.n > have.t.n else have.t, have.how if have else o.how)
+    for p in fragment:
+        for i in p.inputs:
+            if between(i):
+                have = out.get(i.semantic)
+                out[i.semantic] = Port('', i.semantic, i.t if have is None or i.t.n > have.t.n else have.t, i.how or (have.how if have else ''))
+    return list(out.values())
+
+
+SM5 = re.compile(r'\b(StructuredBuffer|ByteAddressBuffer|RW\w+<|firstbit(?:low|high)|countbits|reversebits|f16tof32|f32tof16|mad|ddx_(?:fine|coarse)|ddy_(?:fine|coarse)|Gather\w*|CalculateLevelOfDetail\w*|SV_SampleIndex|SV_Coverage|InterlockedAdd)\b')
+
+
+class Writer(Program):
+    """The parts both languages end with: resources, the ports, and an entry that fills and returns them."""
+
+    def finish(self, link=None):
+        """The HLSL file. `link`: the varyings between the stages (see `link`), so both declare the same ones."""
+        entry = ENTRY[self.stage]
+        head = []
+        for name, t in self.structs.items():
+            if name in self.shown:
+                head += [f'struct {name}', '{'] + [f'\t{self.field(n, f)[0]};' for n, f in t.items()] + ['};']
+        for r in self.resources.values():
+            if r.kind != 'uniform' or r.name in self.used:
+                head.append(r.text)
+        both = self.compare & self.sampled
+        for tex in sorted(self.sampled):
+            head.append(f'SamplerState sampler{tex};')
+        for tex in sorted(self.compare):
+            head.append(f'SamplerComparisonState {"sampler_LinearClampCompare" if tex in both else "sampler" + tex};')
+        body = '\n'.join(self.lines)
+        for tex in both:
+            body = body.replace(f'compare(sampler{tex}', 'compare(sampler_LinearClampCompare')
+        body = body.replace('compare(', '(')
+        head += [f'static {t.text} {n}{"".join(f"[{d}]" for d in t.dims)};' for n, t in self.private.items()]
+        ins, outs = list(self.inputs), list(self.outputs)
+        own = {}
+        if link is not None and self.stage in ('vertex', 'fragment'):
+            side = outs if self.stage == 'vertex' else ins
+            own = {p.semantic: p for p in side}
+            side[:] = [Port(own[o.semantic].name if o.semantic in own else '', o.semantic, o.t, o.how) for o in link] + [p for p in side if p.semantic.startswith('SV_') and not between(p)]
+        rank = lambda p: (p.semantic.startswith('SV_') and not (self.stage == 'fragment' and p.semantic[-1].isdigit()), p.semantic.startswith('SV_Is'))
+        ins.sort(key=rank)
+        outs.sort(key=lambda p: p.semantic.startswith('SV_Pos'))
+        head += self.helper_lines()
+        if self.stage == 'compute':
+            sig = ', '.join(f'{p.t.text} {p.name}_in : {p.semantic}' for p in ins)
+            wrap = [f'[numthreads({", ".join(map(str, self.group))})]', f'void {entry}({sig})', '{'] + [f'\t{p.name} = {p.name}_in;' for p in ins] + ['\tgl_main();', '}']
+            return '\n'.join(head) + '\n\n' + body + '\n\n' + '\n'.join(wrap) + '\n'
+        member = lambda p, i: f'\t{p.how + " " if p.how else ""}{STORED.get(p.name) or p.t.text} m{i}{"".join(f"[{d}]" for d in p.t.dims)} : {p.semantic};'
+        wrap = ['struct StageIn', '{'] + [member(p, i) for i, p in enumerate(ins)] + ['};'] if ins else []
+        wrap += ['struct StageOut', '{'] + [member(p, i) for i, p in enumerate(outs)] + ['};'] if outs else []
+        wrap += [f'{"StageOut" if outs else "void"} {entry}({"StageIn i" if ins else ""})', '{']
+        for i, p in enumerate(ins):
+            if p.name:
+                want = own[p.semantic].t if p.semantic in own and self.stage == 'fragment' else p.t
+                wrap.append(f'\t{p.name} = float4(i.m{i}.xyz, 1.0 / i.m{i}.w);' if p.name == 'gl_FragCoord' else f'\t{p.name} = {"int(" if p.name in STORED else ""}{fitted(f"i.m{i}", p.t, want)}{")" if p.name in STORED else ""};')
+        wrap.append('\tgl_main();')
+        if outs:
+            wrap += ['\tStageOut o;'] + [f'\to.m{i} = {fitted(p.name, own[p.semantic].t if p.semantic in own else p.t, p.t)};' if p.name else f'\to.m{i} = ({p.t.text})0;' for i, p in enumerate(outs)] + ['\treturn o;']
+        return '\n'.join(head) + '\n\n' + body + '\n\n' + '\n'.join([*wrap, '}']) + '\n'
+
+    def port(self, name, sem, t, how, out, order=0):
+        (self.outputs if out else self.inputs).append(Port(name, sem, t, how, order))
+        self.private[name] = t
+        self.scope[0][name] = E(name, t)
+
+    def system(self, name):
+        """A gl_ variable, declared when it is first used."""
+        if name in ('gl_Position', 'gl_FragDepth'):
+            self.port(name, SYSTEM[name], SYSTEM_TYPE[name], '', True)
+        elif name == 'gl_FragCoord':
+            self.port(name, 'SV_Position', num('float', 4), '', False)
+        elif name == 'gl_FrontFacing':
+            self.port(name, 'SV_IsFrontFace', num('bool'), '', False)
+        elif name in SYSTEM:
+            self.port(name, SYSTEM[name], SYSTEM_TYPE[name], '', False)
+        else:
+            raise Unsupported(f'built-in {name}')
+
+    def texture(self, name, t):
+        i = t.info
+        shape = ('Texture2DMS' if i['ms'] else 'Texture' + i['dim']) + ('Array' if i['array'] else '')
+        if i['image']:
+            text = f'RW{"Buffer" if i["dim"] == "Buffer" else shape}<{self.item(i)}> {name};'
+        else:
+            text = f'{"Buffer" if i["dim"] == "Buffer" else shape}<{i["base"]}{"" if i.get("single") else 4}> {name};'
+        self.resources[name] = Resource(name, 'tex', text, i['image'])
+
+    def compared(self, e, tex, how, uv, ref, offset, n):
+        s = self.sampler_for(tex, True)
+        args = ', '.join([uv.text, ref, *(x.text for x in offset)])
+        return E(f'{e.text}.{how}compare({s}, {args})', num('float', n))
+
+
+class OpenGL(Writer):
+    """One stage of an OpenGL, OpenGL ES 3 or ES 2 program."""
+
+    def __init__(self, text, stage, defines=None):
+        super().__init__(text, stage, defines)
+        self.private, self.shown, self.renamed = {}, set(), {}
+        self.top()
+
+    def look(self, name):
+        if name.startswith('gl_') and name not in self.scope[0]:
+            if name == 'gl_FragData':
+                self.port('gl_FragData', 'SV_Target', T('float', 4, (4,)), '', True)
+            else:
+                self.system(name)
+        return super().look(name)
+
+    def layout(self):
+        got = {}
+        self.need('(')
+        while not self.take(')'):
+            k = self.next()
+            if self.take('='):
+                got[k] = self.expression().text
+            elif k != ',':
+                got[k] = True
+        return got
+
+    def top(self):
+        while self.at < len(self.tok):
+            lay, how, place = {}, '', ''
+            while True:
+                t = self.peek()
+                if t == 'layout':
+                    self.next()
+                    lay.update(self.layout())
+                elif t in ('flat', 'centroid', 'noperspective', 'sample'):
+                    how = {'flat': 'nointerpolation'}.get(self.next(), t)
+                elif t in SKIP or t == 'precision':
+                    lay[t] = True
+                    self.next()
+                elif t in ('uniform', 'in', 'out', 'buffer', 'shared', 'attribute', 'varying', 'patch', 'inout'):
+                    place = self.next()
+                else:
+                    break
+            if lay.get('precision'):
+                while self.next() != ';':
+                    pass
+                continue
+            if self.take(';'):                                      # layout(local_size_x = 8, ...) in;
+                if 'local_size_x' in lay:
+                    self.group = [int(str(lay.get(f'local_size_{a}', '1')).rstrip('uU'), 0) for a in 'xyz']
+                continue
+            if place == 'shared' and self.peek() == 'struct' and self.peek(1) == '{':
+                self.next()
+                name = f'Shared{len(self.structs)}'
+                self.structure(name)
+                self.shown.add(name)
+                self.variable(self.next(), T(name, 1, self.dims(), 'struct'), place, how, lay)
+                self.need(';')
+                continue
+            if self.peek() == 'atomic_uint':                        # the hidden counter of an append or consume buffer
+                self.next()
+                name = self.next()
+                self.scope[0][name] = E(name, num('uint'), True, ('counter', name.removesuffix('_counter')))
+                self.need(';')
+                continue
+            if self.peek() == 'struct':
+                self.next()
+                self.structure(self.next())
+                self.need(';')
+                continue
+            if place in ('uniform', 'buffer') and self.peek(1) == '{':
+                self.interface(self.next(), place, lay)
+                continue
+            if self.peek() == 'struct' or not self.peek():
+                raise Unsupported('unnamed struct')
+            t = self.type_of(self.next())
+            if t is None:
+                raise Unsupported(f'declaration {" ".join(self.tok[self.at - 1:self.at + 5])}')
+            before = self.dims()
+            name = self.next()
+            if self.peek() == '(':
+                self.function(t, name)
+                continue
+            u = T(t.base, t.n, before + self.dims(), t.kind, dict(t.info))
+            self.variable(name, u, place, how, lay)
+            while self.take(','):
+                name = self.next()
+                self.variable(name, T(t.base, t.n, self.dims(), t.kind, dict(t.info)), place, how, lay)
+            self.need(';')
+        if 'main' not in self.functions:
+            raise Unsupported('no main')
+        if self.stage == 'fragment' and self.private.get('gl_FragData'):
+            top = max([int(k) for l in self.lines for k in re.findall(r'gl_FragData\[(\d)\]', l)] or [0])
+            self.private['gl_FragData'].dims = (top + 1,)
+        if self.stage == 'vertex':
+            self.outputs.sort(key=lambda p: p.order)
+
+    def structure(self, name):
+        self.need('{')
+        fields = {}
+        while not self.take('}'):
+            while self.peek() in SKIP:
+                self.next()
+            t = self.type_of(self.next())
+            if t is None:
+                raise Unsupported(f'struct {name}')
+            d = self.dims()
+            n = self.next()
+            fields[n] = T(t.base, t.n, d + self.dims(), t.kind)
+            self.need(';')
+        self.structs[name] = fields
+        return fields
+
+    def interface(self, name, place, lay):
+        fields = self.structure(name)
+        self.structs.pop(name)
+        inst = self.next() if self.peek() != ';' else ''
+        self.need(';')
+        if place == 'uniform':
+            rows = []
+            for n, t in fields.items():
+                text, short = self.field(n, t)
+                rows.append(f'\t{text};')
+                self.scope[0][n] = self.value(short, n, t)
+                self.shown |= {t.base} if t.kind == 'struct' else set()
+            self.resources[name] = Resource(name, 'block', '\n'.join([f'cbuffer {name}', '{', *rows, '}']))
+            return
+        (n, t), = fields.items() if len(fields) == 1 else [(None, None)]
+        rw = 'readonly' not in lay
+        if t.kind == 'struct':
+            self.shown.add(t.base)
+            self.resources[name] = Resource(name, 'buffer', f'{"RW" if rw else ""}StructuredBuffer<{t.base}> {name};', rw)
+            self.scope[0][n] = E(name, t)
+        elif t.base == 'uint' and t.n == 1:
+            self.resources[name] = Resource(name, 'raw', f'{"RW" if rw else ""}ByteAddressBuffer {name};', rw)
+            self.scope[0][n] = E(name, t, True, ('raw',))
+        else:
+            raise Unsupported(f'buffer {name}')
+
+    def variable(self, name, t, place, how, lay):
+        if t.kind == 'tex':
+            t.info['item'] = next((FORMATS[k] for k in lay if k in FORMATS), None)
+            plain = name[len('hlslcc_zcmp'):] if name.startswith('hlslcc_zcmp') else name
+            t.info['plain'] = plain
+            self.scope[0][name] = E(plain, t)
+            if plain not in self.resources:
+                self.texture(plain, t)
+            return
+        if place == 'uniform':
+            text, short = self.field(name, t)
+            self.resources[name] = Resource(name, 'uniform', f'{text};')
+            self.scope[0][name] = self.value(short, name, t)
+        elif place in ('in', 'attribute', 'out', 'varying'):
+            out = place == 'out' or place == 'varying' and self.stage == 'vertex'
+            order = int(str(lay.get('location', len(self.outputs))))
+            self.port(name, semantic(name), t, how, out, order)
+        elif place == 'shared':
+            self.scope[0][name] = E(name, t)
+            self.shown |= {t.base} if t.kind == 'struct' else set()
+            self.resources[name] = Resource(name, 'shared', f'groupshared {t.text} {name}{"".join(f"[{d}]" for d in t.dims)};')
+        elif place:
+            raise Unsupported(f'{place} variable')
+        else:
+            if self.take('='):
+                if t.dims and self.type_of(self.peek()) is not None:
+                    while self.next() != '(':
+                        pass
+                    v = '{' + ', '.join(x.text for x in self.args()) + '}'
+                else:
+                    v = self.expression().text
+                self.lines.append(f'static const {t.text} {name}{"".join(f"[{d}]" for d in t.dims)} = {v};')
+            else:
+                self.private[name] = t
+            self.scope[0][name] = E(name, t)
+
+    def function(self, t, name):
+        self.need('(')
+        self.functions[name] = t
+        self.scope.append({})
+        args = []
+        while not self.take(')'):
+            way = ''
+            while self.peek() in SKIP or self.peek() in ('in', 'out', 'inout', 'void'):
+                w = self.next()
+                way = w + ' ' if w in ('out', 'inout') else way
+            if self.take(')'):
+                break
+            u = self.type_of(self.next())
+            n = self.next()
+            u = T(u.base, u.n, self.dims(), u.kind, u.info)
+            self.scope[-1][n] = E(n, u)
+            args.append(f'{way}{u.text} {n}{"".join(f"[{d}]" for d in u.dims)}')
+            self.take(',')
+        if self.take(';'):
+            self.scope.pop()
+            return
+        self.out(f'{t.text} {"gl_main" if name == "main" else name}({", ".join(args)})')
+        self.block()
+        self.scope.pop()
+
+    def dialect_call(self, name, a):
+        first = a[0] if a else None
+        tex = first is not None and first.t.kind == 'tex'
+        if tex and first.t.info['image']:
+            return self.image(name, first, a[1:])
+        if tex:
+            return self.sample(name, first, a[1:])
+        if name in ('barrier', 'memoryBarrierShared', 'groupMemoryBarrier', 'memoryBarrier', 'memoryBarrierBuffer', 'memoryBarrierImage', 'memoryBarrierAtomicCounter'):
+            void = T('void', 1, (), 'void')
+            return E({'barrier': 'GroupMemoryBarrierWithGroupSync()', 'memoryBarrierShared': 'GroupMemoryBarrier()', 'groupMemoryBarrier': 'AllMemoryBarrier()', 'memoryBarrier': 'AllMemoryBarrier()'}.get(name, 'DeviceMemoryBarrier()'), void)
+        if name in ('atomicCounterIncrement', 'atomicCounterDecrement') and first is not None and first.special:
+            return E(f'{first.special[1]}.{name[13:]}Counter()', num('uint'))
+        if name.startswith('atomic') and first is not None:
+            return self.atomic(name[6:], first, a[1:])
+        return None
+
+    ATOMIC = {'Add': 'Add', 'And': 'And', 'Or': 'Or', 'Xor': 'Xor', 'Min': 'Min', 'Max': 'Max', 'Exchange': 'Exchange', 'CompSwap': 'CompareExchange'}
+
+    def atomic(self, what, at, rest):
+        how = self.ATOMIC.get(what)
+        if how is None:
+            raise Unsupported(f'atomic{what}')
+        self.temps = getattr(self, 'temps', 0) + 1
+        old = f'atomic_{self.temps}'
+        args = ', '.join(x.text for x in rest)
+        if at.special and at.special[0] == 'rawitem':
+            call = f'{at.special[1]}.Interlocked{how}({at.special[2]}, {args}, {old})'
+        else:
+            call = f'Interlocked{how}({at.text}, {args}, {old})'
+        self.out(f'{at.t.text} {old}; {call};')
+        return E(old, at.t)
+
+    def image(self, name, e, a):
+        item = self.item(e.t.info)
+        n = int(item[-1]) if item[-1].isdigit() else 1
+        base = e.t.info['base']
+        c = a[0].text if a else ''
+        k = a[0].t.n if a else 0
+        at = E(f'{e.text}[({num("uint", k).text}){a[0].p}]' if a else '', num(base, n))
+        if name == 'imageStore':
+            return E(f'{at.text} = {self.cut(a[1], 0, n).text if n < 4 else a[1].text}', num(base, n))
+        if name == 'imageLoad':
+            fill = {1: '0, 0, 1', 2: '0, 1', 3: '1'}.get(n)
+            return E(at.text if n == 4 else f'{num(base, 4).text}({at.text}, {fill})', num(base, 4))
+        if name == 'imageSize':
+            return self.size_helper(e, '0')
+        if name.startswith('imageAtomic'):
+            return self.atomic(name[11:], at, a[1:])
+        raise Unsupported(name + c)
+
+    def sample(self, name, e, a):
+        i = e.t.info
+        tex, uv = i['plain'], a[0] if a else None
+        n = COORDS[i['dim']] + i['array']
+        if name in ('textureSize', 'textureQueryLevels'):
+            r = self.size_helper(e, a[0].text if a else '0')
+            return r if name == 'textureSize' else E(f'gl_levels({e.text})', num('int'))
+        if name == 'texelFetch' or name == 'texelFetchOffset':
+            if i['dim'] == 'Buffer':
+                return self.tex_call('Load', e, '', uv)
+            if i['ms']:
+                return self.tex_call('Load', e, '', uv, a[1:2])
+            return self.tex_call('Load', e, '', E(f'{num("int", n + 1).text}({uv.text}, {a[1].text})', num('int', n + 1)), a[2:3])
+        offset = [a.pop()] if 'Offset' in name and not name.startswith('textureGather') else []
+        kind = name.replace('Offset', '').replace('EXT', '').replace('ARB', '')
+        kind = re.sub(r'^texture(2D|3D|Cube)', 'texture', kind) if i and re.match(r'texture(2D|3D|Cube)', kind) else kind
+        if 'Proj' in kind:
+            uv = E(f'{uv.p}.{AXES[:n]} / {uv.p}.{AXES[uv.t.n - 1]}', num('float', n), False)
+            kind = kind.replace('Proj', '')
+        if kind == 'textureGather':
+            offsets = [a.pop(1)] if 'Offset' in name and not i['shadow'] else [a.pop(2)] if 'Offset' in name else []
+            if i['shadow']:
+                return self.compared(e, tex, 'GatherCmp', uv, a[1].text, offsets, 4)
+            part = int(re.sub(r'\D', '', a[1].text) or 0) if len(a) > 1 else 0
+            return self.tex_call('Gather' + ('Red', 'Green', 'Blue', 'Alpha')[part], e, self.sampler_for(tex), uv, offsets)
+        if kind in ('textureQueryLod', 'textureQueryLOD'):
+            s = self.sampler_for(tex)
+            return E(f'float2({e.text}.CalculateLevelOfDetail({s}, {uv.text}), {e.text}.CalculateLevelOfDetailUnclamped({s}, {uv.text}))', num('float', 2))
+        if i['shadow']:
+            if uv.t.n > n:
+                c, r = self.cut(uv, 0, n), f'{uv.p}.{AXES[n]}'
+            else:
+                c, r = uv, a[1].text
+            if kind == 'textureLod' and a[1].text not in ('0.0', '0'):
+                raise Unsupported('shadow lookup in a chosen mip level')
+            return self.compared(e, tex, 'SampleCmpLevelZero' if kind != 'texture' or self.stage != 'fragment' else 'SampleCmp', c, r, offset, 1)
+        uv = self.cut(uv, 0, n)
+        s = self.sampler_for(tex)
+        if kind == 'texture':
+            if self.stage != 'fragment':
+                return self.tex_call('SampleLevel', e, s, uv, [E('0.0', num('float')), *offset])
+            return self.tex_call('SampleBias', e, s, uv, [a[1], *offset]) if len(a) > 1 else self.tex_call('Sample', e, s, uv, offset)
+        if kind == 'textureLod':
+            return self.tex_call('SampleLevel', e, s, uv, [a[1], *offset])
+        if kind == 'textureGrad':
+            return self.tex_call('SampleGrad', e, s, uv, [a[1], a[2], *offset])
+        raise Unsupported(name)
+
+
+def opengl(text):
+    """{stage: program} of a whole OpenGL program."""
+    out = {}
+    for name, stage in (('VERTEX', 'vertex'), ('FRAGMENT', 'fragment')):
+        part = section(text, name)
+        if part:
+            out[stage] = OpenGL(part, stage)
+    if any(section(text, n) for n in ('GEOMETRY', 'HULL', 'DOMAIN')):
+        raise Unsupported('geometry and tessellation programs')
+    if not out and 'local_size_x' in text:
+        return {'compute': OpenGL(text, 'compute')}
+    return out
+
+
+class Metal(Writer):
+    """One Metal program."""
+
+    KNOWN = {'has_base_vertex_instance': 'false', 'has_lod_query': 'true'}                # Direct3D counts vertices and instances from zero
+    SYSTEM = {'position': 'gl_FragCoord', 'front_facing': 'gl_FrontFacing', 'vertex_id': 'gl_VertexID', 'instance_id': 'gl_InstanceID', 'primitive_id': 'gl_PrimitiveID', 'sample_id': 'gl_SampleID'}
+
+    def __init__(self, text, stage):
+        # a query newer Metal has, with a stand-in after it: `if(...) query; else #else stand-in; #endif`
+        text = re.sub(r'#if __METAL_VERSION__ >= \d+\s*if\(has_lod_query\)\s*([^;]*;)\s*else\s*#else.*?#endif', r'\1', text, flags=re.S)
+        start = text.index('#include <metal_stdlib>')
+        super().__init__(text[start:text.rindex('}') + 1], stage)
+        self.private, self.shown = {}, set()
+        for k, v in self.KNOWN.items():
+            self.scope[0][k] = E(v, num('bool'))
+        self.how = {}
+        self.top()
+
+    def attributes(self):
+        out = []
+        while self.take('[['):
+            depth, words = 1, []
+            while depth:
+                t = self.next()
+                depth += (t == '[[') - (t == ']]')
+                words.append(t)
+                if not t:
+                    raise Unsupported('attribute')
+            out.append(' '.join(words[:-1]))
+        return out
+
+    def template(self):
+        """<float, access::sample> after a texture type."""
+        self.need('<')
+        inside = []
+        while not self.take('>'):
+            inside.append(self.next())
+        return inside
+
+    def top(self):
+        while self.at < len(self.tok):
+            t = self.peek()
+            if t == 'using':
+                while self.next() != ';':
+                    pass
+            elif t == 'template':
+                while self.peek() != '{':
+                    self.next()
+                self.skip_group('{', '}')
+                self.take(';')
+            elif t == 'struct':
+                self.next()
+                name = self.next()
+                if self.take(';'):
+                    continue
+                self.structure(name)
+                self.need(';')
+            elif t in ('vertex', 'fragment', 'kernel'):
+                self.next()
+                self.program()
+            elif t == '[[':
+                self.attributes()
+            elif t == ';':
+                self.next()
+            elif t in ('constant', 'constexpr') or self.type_of(t) or t in SKIP or t in ('static', 'inline'):
+                self.global_or_function()
+            else:
+                raise Unsupported(f'{t} at the top')
+        if 'main' not in self.functions:
+            raise Unsupported('no main')
+
+    def structure(self, name):
+        self.need('{')
+        fields = {}
+        while not self.take('}'):
+            while self.peek() in SKIP:
+                self.next()
+            t = self.type_of(self.next())
+            if t is None:
+                raise Unsupported(f'struct {name}')
+            d = self.dims()
+            n = self.next()
+            d += self.dims()
+            marks = self.attributes()
+            fields[n] = T(t.base, t.n, d, t.kind)
+            if any('flat' in m for m in marks):
+                self.how[n] = 'nointerpolation'
+            elif any(m.startswith('centroid') for m in marks):
+                self.how[n] = 'centroid'
+            elif any('no_perspective' in m for m in marks):
+                self.how[n] = 'noperspective'
+            self.need(';')
+        self.structs[name] = fields
+
+    def global_or_function(self):
+        k = 0
+        while self.peek(k) in SKIP or self.peek(k) in ('static', 'inline', 'constexpr'):
+            k += 1
+        name = self.peek(k + 1)
+        if self.peek(k + 2) == '(':
+            self.at += k
+            t = self.type_of(self.next())
+            self.next()
+            return OpenGL.function(self, t, name)
+        while self.next() != ';':                                    # function constants
+            if not self.peek():
+                raise Unsupported('constant')
+        if name not in self.scope[0]:
+            self.scope[0][name] = E('0', num('int'))
+        return None
+
+    def stage_struct(self, name, t):
+        """`Mtl_VertexOut output;` becomes one variable for each member."""
+        if t.kind != 'struct' or not t.base.startswith('Mtl_'):
+            return False
+        self.ports(name, t, True)
+        return True
+
+    def ports(self, name, t, out):
+        names = {}
+        for n, f in self.structs[t.base].items():
+            sem = {'mtl_Position': 'SV_Position', 'mtl_Depth': 'SV_Depth', 'mtl_CoverageMask': 'SV_Coverage', 'mtl_Layer': 'SV_RenderTargetArrayIndex'}.get(n) or semantic(n)
+            if n in ('mtl_PointSize',):
+                continue
+            v = {'mtl_Position': 'gl_Position', 'mtl_Depth': 'gl_FragDepth'}.get(n, f'{"out" if out else "in"}_{n}')
+            self.port(v, sem, f, self.how.get(n, '') if not out or self.stage == 'vertex' else '', out)
+            names[n] = E(v, f)
+        self.scope[-1 if out else 0][name] = E(name, t, True, ('flat', names))
+
+    def special_member(self, e, name, f):
+        return e.special[1][name]
+
+    def returned(self, e):
+        return 'return;' if e is None or e.special[:1] == ('flat',) else f'return {e.text};'
+
+    def program(self):
+        self.next()                                                 # result type: its struct is declared again inside
+        self.next()
+        self.need('(')
+        while not self.take(')'):
+            words = []
+            while self.peek() in SKIP or self.peek() == 'threadgroup':
+                words.append(self.next())
+            word = self.next()
+            if word.startswith(('texture', 'depth')):
+                inside = self.template()
+                t = self.type_of(word)
+                t.info.update(base=inside[0] if inside[0] != 'half' else 'float', image=any('write' in w for w in inside), single=word.startswith('depth'), plain='', shadow=False)
+            else:
+                t = self.type_of(word)
+            if t is None:
+                raise Unsupported(f'parameter {word}')
+            ref = self.next() if self.peek() in ('&', '*') else ''
+            name = self.next()
+            marks = self.attributes()
+            self.parameter(name, t, ref, words, marks)
+            self.take(',')
+        self.functions['main'] = T('void', 1, (), 'void')
+        self.out('void gl_main()')
+        self.block()
+
+    def parameter(self, name, t, ref, words, marks):
+        if t.kind == 'tex':
+            t.info['plain'] = name
+            self.texture(name, t)
+            self.scope[0][name] = E(name, t)
+        elif t.kind == 'sampler':
+            self.scope[0][name] = E(name, t)
+        elif ref == '&' and t.kind == 'struct':
+            rows = []
+            for n, f in self.structs[t.base].items():
+                text, short = self.field(n, f)
+                rows.append((text, short, n, f))
+                self.shown |= {f.base} if f.kind == 'struct' else set()
+            if name in ('VGlobals', 'FGlobals', 'Globals'):
+                for text, short, n, f in rows:
+                    self.resources[n] = Resource(n, 'uniform', f'{text};')
+                    self.used.add(n)
+            else:
+                self.resources[name] = Resource(name, 'block', '\n'.join([f'cbuffer {name}', '{', *(f'\t{r[0]};' for r in rows), '}']))
+            self.scope[0][name] = E('', t)
+        elif ref == '*' and f'{name}_Type' in self.structs and self.structs[f'{name}_Type'] and t.base != f'{name}_Type':
+            (n, f), = self.structs[f'{name}_Type'].items()                                # an instancing buffer: an array in a constant buffer
+            self.shown |= {f.base}
+            self.resources[name] = Resource(name, 'block', '\n'.join([f'cbuffer {name}', '{', f'\t{self.field(n, f)[0]};', '}']))
+            self.scope[0][name] = E(n, f)
+        elif ref == '*':
+            rw = 'const' not in words and 'device' in words
+            if t.kind == 'struct':
+                self.shown.add(t.base)
+                self.resources[name] = Resource(name, 'buffer', f'{"RW" if rw else ""}StructuredBuffer<{t.base}> {name};', rw)
+                self.scope[0][name] = E(name, T(t.base, 1, (0,), 'struct'))
+            else:
+                self.resources[name] = Resource(name, 'raw', f'{"RW" if rw else ""}ByteAddressBuffer {name};', rw)
+                self.scope[0][name] = E(name, T('uint', 1, (0,)), True, ('raw',))
+        elif t.kind == 'struct' and marks and marks[0].startswith('stage_in'):
+            self.ports(name, t, False)
+        elif marks:
+            mark = marks[0].split()[0]
+            if mark in self.SYSTEM:
+                self.system(self.SYSTEM[mark])
+                self.scope[0][name] = E(self.SYSTEM[mark], self.scope[0][self.SYSTEM[mark]].t)
+                if mark in ('vertex_id', 'instance_id'):
+                    self.private[self.SYSTEM[mark]] = t
+                    self.scope[0][name].t = t
+                    self.inputs[-1].t = t
+            elif mark in ('base_vertex', 'base_instance'):
+                self.scope[0][name] = E('0', num('uint'))
+            else:
+                raise Unsupported(f'parameter {marks[0]}')
+        else:
+            raise Unsupported(f'parameter {name}')
+
+    def dialect_call(self, name, a):
+        if name == 'discard_fragment':
+            return E('discard', T('void', 1, (), 'void'))
+        if name == 'firstBit_hi' or name == 'clz':
+            return E(f'31 - firstbithigh({a[0].text})', a[0].t, False)
+        if name == 'firstBit_lo' or name == 'ctz':
+            return E(f'firstbitlow({a[0].text})', a[0].t)
+        if name in ('level', 'bias', 'gradient2d', 'gradient3d', 'gradientcube', 'min_lod_clamp'):
+            return E(name, T(name, 1, (), 'option', {'args': a}))
+        return None
+
+    def call(self, name, a):
+        if name == 'bitFieldInsert':                                # (width, offset, inserted, base)
+            a = [a[3], a[2], a[1], a[0]]
+        return super().call(name, a)
+
+    def method(self, e, name, a):
+        i = e.t.info
+        if name.startswith('get_'):
+            what = name[4:]
+            if what == 'num_mip_levels':
+                self.size_helper(e, '0')
+                return E(f'uint(gl_levels({e.text}))', num('uint'))
+            part = {'width': 'x', 'height': 'y', 'depth': 'z', 'array_size': 'z'}.get(what)
+            if part is None:
+                raise Unsupported(name)
+            return E(f'uint({self.size_helper(e, a[0].text if a else "0").text}.{part})', num('uint'))
+        option = {x.t.base: x.t.info['args'] for x in a if x.t.kind == 'option'}
+        channel = [x for x in a if x.t.base.startswith('component::')]
+        a = [x for x in a if x.t.kind != 'option' and x not in channel]
+        plain = COORDS[i['dim']]
+        if name in ('read', 'write'):
+            value = a.pop(0) if name == 'write' else None
+            at = a.pop(0)
+            if i['array']:
+                at = E(f'uint{plain + 1}({at.text}, {a.pop(0).text})', num('uint', plain + 1))
+            if i['image']:
+                return E(f'{e.text}[{at.text}]' + (f' = {value.text}' if value else ''), num(i['base'], 4))
+            if i['ms']:
+                return self.tex_call('Load', e, '', at, a[:1])
+            if i['dim'] == 'Buffer':
+                return self.tex_call('Load', e, '', at)
+            return self.tex_call('Load', e, '', E(f'int{at.t.n + 1}({at.text}, {a[0].text if a else "0"})', num('int', at.t.n + 1)))
+        s, uv = a.pop(0).text, a.pop(0)
+        if i['array']:
+            k = a.pop(0)
+            uv = E(f'{num("float", uv.t.n + 1).text}({uv.text}, {k.text})', num('float', uv.t.n + 1))
+        tex = i['plain']
+        own = s == f'sampler{tex}'
+        if name in ('sample_compare', 'gather_compare'):
+            zero = 'level' in option and not (self.stage == 'fragment' and 'Cube' in i['dim'])  # GL has no such cube lookup
+            how = 'GatherCmp' if name[0] == 'g' else 'SampleCmpLevelZero' if zero else 'SampleCmp'
+            self.compare.add(s[7:] if s.startswith('sampler') else tex)
+            args = ', '.join([uv.text, a[0].text, *(x.text for x in a[1:])])
+            return E(f'{e.text}.{how}compare({s}, {args})', num('float', 4 if name[0] == 'g' else 1))
+        if not s.startswith('sampler'):
+            raise Unsupported(f'sampler {s}')
+        self.sampled.add(tex if own else s[7:])
+        if name == 'gather':
+            part = channel[0].text[-1] if channel else 'x'
+            if a and a[0].text.replace(' ', '') == 'int2(0,0)':
+                a = a[1:]
+            return self.tex_call('Gather' + {'x': 'Red', 'y': 'Green', 'z': 'Blue', 'w': 'Alpha'}[part], e, s, uv, a)
+        if name in ('calculate_clamped_lod', 'calculate_unclamped_lod'):
+            return E(f'{e.text}.CalculateLevelOfDetail{"Unclamped" if "un" in name else ""}({s}, {uv.text})', num('float'))
+        if name != 'sample':
+            raise Unsupported(name)
+        if 'level' in option:
+            return self.tex_call('SampleLevel', e, s, uv, [*option['level'], *a])
+        if 'bias' in option:
+            return self.tex_call('SampleBias', e, s, uv, [*option['bias'], *a])
+        grad = next((v for k, v in option.items() if k.startswith('gradient')), None)
+        if grad:
+            return self.tex_call('SampleGrad', e, s, uv, [*grad, *a])
+        return self.tex_call('Sample' if self.stage == 'fragment' else 'SampleLevel', e, s, uv, a if self.stage == 'fragment' else [E('0.0', num('float')), *a])

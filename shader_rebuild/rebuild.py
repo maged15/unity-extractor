@@ -27,6 +27,7 @@ import UnityPy
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import cross  # noqa: E402
 import naming  # noqa: E402
 import plan as planning  # noqa: E402
 import shaderlab as sl  # noqa: E402
@@ -37,6 +38,12 @@ CACHE = Path(os.environ.get('SHADER_CACHE') or Path.home() / '.cache/unity-extra
 UnityPy.config.FALLBACK_UNITY_VERSION = '2022.3.62f2'
 PREFIX = {'progVertex': 'vs', 'progFragment': 'ps', 'progGeometry': 'gs', 'progHull': 'hs',
           'progDomain': 'ds'}
+
+
+CUBE_SHADOWS = '''#if !defined(SHADER_API_D3D11) && defined(SHADER_STAGE_FRAGMENT) // OpenGL, Vulkan and Metal lack this lookup for cube maps
+#define SampleCmpLevelZero SampleCmp
+#endif
+'''
 
 
 class RebuildError(Exception):
@@ -99,16 +106,31 @@ def guid_for(path: str) -> str:
 
 def rebuild(tree: dict, shader_path: Path, assets: Path, stamp: str) -> dict:
     """Write `shader_path` (.shader) and its programs folder. Returns the whitelist entry."""
+    failed = []
+    for platform in us.platforms(tree):
+        if platform == us.D3D11 and stamp is None:
+            failed.append('Direct3D 11 programs need d3dasm')
+            continue
+        try:
+            return rebuild_from(tree, shader_path, assets, stamp, platform)
+        except Exception as e:  # noqa: BLE001
+            failed.append(f'{us.PLATFORMS[platform]}: {type(e).__name__} {e}')
+    raise RebuildError('; '.join(failed) or f'no programs for a known graphics API ({tree["platforms"]})')
+
+
+def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platform: int) -> dict:
     pf = tree['m_ParsedForm']
-    blob = us.ShaderBlob(tree)
+    blob = us.ShaderBlob(tree, platform)
+    api = us.PLATFORMS[platform]
     names, flags = pf['m_KeywordNames'], pf['m_KeywordFlags']
     stem = shader_path.stem
     folder_name = f'{stem}_programs'
     folder = shader_path.parent / folder_name
     files: dict[str, str] = {}
     lines = [f'Shader {sl.quote(pf["m_Name"])}', '{']
-    lines += ['\t// Rebuilt from the shipped game by tools/shader-rebuild: every program is the shipped',
-              '\t// DXBC decompiled by d3dasm (proven equivalent) with Unity\'s parameter names restored.']
+    lines += ['\t// Rebuilt from the shipped game: every program is the shipped Direct3D code',
+              '\t// decompiled by d3dasm (proven equivalent) with Unity\'s parameter names restored.'] if platform == us.D3D11 else \
+             [f'\t// Rebuilt from the shipped game: every program is translated from the shipped {api} code.']
     lines += ['\tProperties', '\t{'] + [f'\t\t{sl.prop_line(p)}' for p in pf['m_PropInfo']['m_Props']] + ['\t}']
     whitelist = {'name': pf['m_Name'], 'passes': []}
     plans = {}
@@ -150,16 +172,28 @@ def rebuild(tree: dict, shader_path: Path, assets: Path, stamp: str) -> dict:
                 inner += plan.targets + plan.declarations + unused
                 unused = []
                 first = True
+                shared = None
+                if platform != us.D3D11:
+                    shared = cross.link(*({id(v.program): v.program for v in plan.stages.get(s, ())}.values() for s in ('progVertex', 'progFragment')))
+                    written = {}
                 for stage, variants in plan.stages.items():
                     inner.append(f'#{"if" if first else "elif"} defined({sl.STAGE_MACRO[stage]})')
                     first = False
                     chosen = {}
                     for v in variants:
-                        named, report = naming.name_program(decompile(v.dxbc, stamp), v.params)
+                        if v.program is not None:
+                            if id(v.program) not in written:
+                                written[id(v.program)] = v.program.finish(shared)
+                            named = written[id(v.program)]
+                        else:
+                            named, report = naming.name_program(decompile(v.dxbc, stamp), v.params)
+                            if re.search(r'^TextureCube\w*<[^;]*> (\w+)[^;]*;(?=[\s\S]*\b\1\.SampleCmpLevelZero\()', named, re.M):
+                                named = CUBE_SHADOWS + named
                         header = (f'// {pf["m_Name"]}, pass {si}.{pi} {state["m_Name"] or ""} {stage[4:].lower()} '
                                   f'program for keywords [{" ".join(sorted(v.keywords))}]\n'
-                                  f'// shipped DXBC sha256 {v.digest}; decompiled by d3dasm, names from Unity\n')
-                        text = body(named, stage, header)
+                                  + (f'// shipped DXBC sha256 {v.digest}; decompiled by d3dasm, names from Unity\n' if v.program is None else
+                                     f'// translated from {api} code, sha256 {v.digest}\n'))
+                        text = body(named, stage, header) if v.program is None else header + named
                         key = hashlib.sha256(text.split('\n', 2)[2].encode()).hexdigest()[:16]
                         fname = f'{PREFIX[stage]}_{key}.hlsl'
                         files.setdefault(fname, text)
@@ -201,4 +235,5 @@ def rebuild(tree: dict, shader_path: Path, assets: Path, stamp: str) -> dict:
         (folder / (fname + '.meta')).write_text(meta_include(guid_for(f'{rel_folder}/{fname}')))
     shader_path.write_text('\n'.join(lines) + '\n')
     whitelist['programs'] = len(files)
+    whitelist['api'] = api
     return whitelist

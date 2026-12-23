@@ -146,7 +146,11 @@ def plan_pass(blob, pass_tree: dict, keyword_names: list, keyword_flags: list) -
 
     # shader model: 4.0 unless a variant needs 5.0; a mixed pass gets 5.0 only where it shipped it
     kinds = {v.gpu_type for vs in stages.values() for v in vs}
-    if kinds <= SM4:
+    if blob.platform != us.D3D11:
+        import cross
+        newer = any(cross.SM5.search('\n'.join([*v.program.lines, *(r.text for r in v.program.resources.values())])) for vs in stages.values() for v in vs)
+        plan.targets = ['#pragma target 5.0' if newer else '#pragma target 4.0']
+    elif kinds <= SM4:
         plan.targets = ['#pragma target 4.0']
     elif kinds <= SM5 or not (kinds & SM4):
         plan.targets = ['#pragma target 5.0']

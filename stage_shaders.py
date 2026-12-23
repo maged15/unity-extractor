@@ -75,7 +75,8 @@ def main():
                     plan = rebuild.planning.plan_pass(blob, p, tree['m_ParsedForm']['m_KeywordNames'], tree['m_ParsedForm']['m_KeywordFlags'])
                     for vs in (plan.stages.values() if plan else ()):
                         for v in vs:
-                            (dump / f'{v.digest}.dxbc').write_bytes(v.dxbc)
+                            if v.dxbc:
+                                (dump / f'{v.digest}.dxbc').write_bytes(v.dxbc)
         report['rebuilt'] += 1
         print(f'rebuilt {rel}: {entry["programs"]} programs, {time.time() - t0:.0f}s', flush=True)
     rel = convert.WHITELIST.relative_to(convert.PROJECT)

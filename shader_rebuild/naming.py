@@ -297,7 +297,9 @@ def _dynamic_read(bmap: BufferMap, index_expr: str, register: int, swizzle: str,
             element = _element_index(text, index_expr, s.stride)
             return _struct_read(bmap, s, element, register - s.base, swizzle)
     p = bmap.array_at(register)
-    if p is None or p.matrix:
+    if p is not None and p.matrix:
+        return _dynamic_column(p, index_expr, register - p.offset // 16, swizzle, text)
+    if p is None:
         raise NamingError(f'{bmap.buffer.name}: dynamic read at c{register} is not a vector array')
     base = p.offset // 16
     delta = register - base
@@ -309,6 +311,21 @@ def _dynamic_read(bmap: BufferMap, index_expr: str, register: int, swizzle: str,
     if not (p.cols == 1 and len(swizzle) == 1):
         text += f'.{letters}'
     return _view(text, p)
+
+
+def _dynamic_column(p, index: str, delta: int, swizzle: str, text: str) -> str:
+    """A computed register of a matrix (or an array of them): one column."""
+    if any(LANES.index(c) >= p.rows for c in swizzle):
+        raise NamingError(f'dynamic read .{swizzle} beyond the rows of {p.name}')
+    if p.array and delta < p.cols:
+        try:
+            element = _element_index(text, index, p.cols)
+            return _view(f'{p.name}[{element}].' + ''.join(f'_m{LANES.index(c)}{delta}' for c in swizzle), p)
+        except NamingError:
+            pass
+    at = f'uint({index} + {delta})' if delta else f'uint({index})'
+    whole = f'{p.name}[{at} / {p.cols}u]' if p.array else p.name
+    return _view(f'transpose({whole})[{at} % {p.cols}u].{swizzle}', p)
 
 
 def _match_bracket(text, start):

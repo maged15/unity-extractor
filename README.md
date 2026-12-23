@@ -23,7 +23,7 @@ A third mode exports chosen assets with everything they need:
 
 | | |
 |---|---|
-| **Shaders** | Every shipped program is decompiled to readable HLSL inside a ShaderLab file, with Unity's own names put back. A build step keeps exactly the shipped variants. Compute shaders too. Needs [d3dasm](#shader-decompiler); Direct3D 11 only |
+| **Shaders** | Every shipped program becomes readable HLSL inside a ShaderLab file, with Unity's own names put back, from Direct3D 11, Vulkan, Metal, OpenGL or OpenGL ES code. Compute shaders too, except from Metal. A build step keeps exactly the shipped variants. Direct3D needs [d3dasm](#shader-decompiler), the others nothing extra |
 | **Static meshes** | Objects merged by static batching get their original mesh back when the game still ships it. Otherwise their part is cut out of the merged mesh and shared by every object that has the same geometry |
 | **Prefab instances** | A build turns every prefab in a scene into loose objects. They are matched with the game's prefabs again, and only the values that differ are kept, as overrides. `--new-prefabs` also makes a prefab for anything that repeats in the scenes and has none |
 | **Duplicate assets** | Copies that several bundles contain become one file, but only when type, name, size and complete content agree |
@@ -51,7 +51,9 @@ Not there yet:
   game converted for testing, 87 % of the methods of its main assembly came back; the rest throw an exception that says
   why. Tested only on libraries built with Clang for Linux, not yet on a released game or a whole recovery
 - **Nested prefabs**: a prefab that contained other prefabs comes back as one
-- Shaders for anything other than Direct3D 11
+- **Shaders**: geometry and tessellation programs come back from Direct3D 11 only; from the other graphics APIs such a
+  shader keeps just its properties. A game that ships only OpenGL or OpenGL ES code has OpenGL's depth direction built
+  into some programs (shadow casters, mobile fog), so those are right on OpenGL and can be off elsewhere
 
 ## Setup
 
@@ -64,21 +66,25 @@ Python 3.11 or newer, then:
 | The Unity editor version the game was made with | Recovering code as source |
 | [ILSpy's command line tool](https://www.nuget.org/packages/ilspycmd) (`ilspycmd`) | Recovering code as source |
 | `ffmpeg` with libvorbis | Vorbis sounds |
-| `d3dasm` | Shaders |
+| `d3dasm` | Direct3D 11 shaders |
 
 Without one of them the rest still works, and the report says what is missing.
 
 ### Shader decompiler
 
-The shaders need [d3dasm](https://github.com/coconutbird/d3dasm) with the changes in `d3dasm/changes.patch`. You need
-Rust to build it:
+Direct3D 11 shaders need [d3dasm](https://github.com/coconutbird/d3dasm) and the
+[cfglib](https://github.com/napbat/cfglib) it is built on, both with the changes in `d3dasm/`. The two folders have to
+sit beside each other as below. You need Rust to build it:
 
-    git clone https://github.com/coconutbird/d3dasm && cd d3dasm
-    git checkout a292206a15daf0723d945a475c6254413eda8551
-    git apply <this repository>/d3dasm/changes.patch
-    cargo build --release
+    git clone https://github.com/coconutbird/d3dasm coconutbird/d3dasm
+    git clone https://github.com/napbat/cfglib napbat/cfglib
+    git -C coconutbird/d3dasm checkout a292206a15daf0723d945a475c6254413eda8551
+    git -C napbat/cfglib checkout 1a81fbeafc2e64c42134416ff6ece2b8e5926bcc
+    git -C coconutbird/d3dasm apply <this repository>/d3dasm/changes.patch
+    git -C napbat/cfglib apply <this repository>/d3dasm/cfglib.patch
+    cargo build --release --manifest-path coconutbird/d3dasm/Cargo.toml
 
-Then set `D3DASM` to `target/release/d3dasm`, or put it on your `PATH`. d3dasm is MIT licensed, see `d3dasm/LICENSE`.
+Then set `D3DASM` to `coconutbird/d3dasm/target/release/d3dasm`, or put it on your `PATH`. d3dasm is MIT licensed, see `d3dasm/LICENSE`.
 A shader that cannot be decompiled is written with its properties only, so materials still keep every value.
 
 ## Use

@@ -1,8 +1,26 @@
 diff --git a/crates/decompiler/src/dialect.rs b/crates/decompiler/src/dialect.rs
-index 77a07a8..42ce717 100644
+index 77a07a8..490cb22 100644
 --- a/crates/decompiler/src/dialect.rs
 +++ b/crates/decompiler/src/dialect.rs
-@@ -195,6 +195,14 @@ pub enum RtlOp {
+@@ -85,6 +85,8 @@ pub enum RegFile {
+     Sampler,
+     /// `u#` unordered access views.
+     Uav,
++    /// `g#` memory shared by a thread group.
++    Shared,
+     /// `vpc#` tessellation patch-constant inputs.
+     PatchConstant,
+     /// System-value input registers (thread ids, coverage, primitive id).
+@@ -100,6 +102,8 @@ pub enum SystemInput {
+     ThreadGroupId,
+     /// `vThreadIDInGroup`.
+     ThreadIdInGroup,
++    /// `vThreadIDInGroupFlattened`.
++    ThreadIndexInGroup,
+     /// `vCoverage`.
+     Coverage,
+     /// `vPrim` (primitive id).
+@@ -195,6 +199,14 @@ pub enum RtlOp {
          /// Mapped lanes selected by the read.
          lanes: Vec<u8>,
      },
@@ -17,7 +35,20 @@ index 77a07a8..42ce717 100644
      /// A scalar zero test producing a boolean.
      Test {
          /// Polarity: `true` is non-zero.
-@@ -239,6 +247,17 @@ pub enum EffectOp {
+@@ -213,7 +225,11 @@ pub(crate) fn resinfo_application(value: &Expr) -> Option<(&AluHead, &[Expr])> {
+     else {
+         return None;
+     };
+-    (head.opcode == Opcode::Resinfo).then_some((head, operands.as_slice()))
++    (matches!(
++        head.opcode,
++        Opcode::Resinfo | Opcode::SampleInfo | Opcode::BufInfo
++    ) || is_exchange(head.opcode))
++    .then_some((head, operands.as_slice()))
+ }
+ 
+ /// Effect-bearing RTL operations.
+@@ -239,6 +255,37 @@ pub enum EffectOp {
          /// Written lanes in value order.
          lanes: Vec<u8>,
      },
@@ -29,13 +60,33 @@ index 77a07a8..42ce717 100644
 +        register: Register,
 +        /// Written lanes in value order.
 +        lanes: Vec<u8>,
-+        /// The immediate byte offset, in dwords.
++        /// The immediate byte offset, in dwords. A third operand, when
++        /// present, is a computed byte offset instead.
 +        offset: u32,
++    },
++    /// An atomic operation without a result; operands are the address
++    /// (then the byte offset, in a structured target), the comparison
++    /// value of a compare-and-store, and the value.
++    Atomic {
++        /// The operation.
++        opcode: Opcode,
++        /// The UAV or shared-memory register.
++        register: Register,
++    },
++    /// `sync` with its flags.
++    Barrier(u8),
++    /// A raw UAV store (`store_raw`); operands are the byte address and
++    /// the value. Lane `l` of the mask writes the dword `4 * l` further.
++    StoreRaw {
++        /// The UAV register.
++        register: Register,
++        /// Written lanes in value order.
++        lanes: Vec<u8>,
 +    },
      /// A geometry-shader vertex emit to stream 0.
      Emit,
      /// A geometry-shader strip cut on stream 0.
-@@ -281,6 +300,7 @@ impl rtl::Dialect for ShaderDialect {
+@@ -281,6 +328,7 @@ impl rtl::Dialect for ShaderDialect {
              RtlOp::LoadMem(_) => "load",
              RtlOp::LoadInput { .. } => "load_input",
              RtlOp::LoadInputDynamic { .. } => "load_input_dynamic",
@@ -43,47 +94,205 @@ index 77a07a8..42ce717 100644
              RtlOp::Test { .. } => "test",
          }
      }
-@@ -290,6 +310,7 @@ impl rtl::Dialect for ShaderDialect {
+@@ -290,6 +338,10 @@ impl rtl::Dialect for ShaderDialect {
              EffectOp::StoreMem(_) => "store",
              EffectOp::StoreOutput { .. } => "store_output",
              EffectOp::StoreUav { .. } => "store_uav",
 +            EffectOp::StoreStructured { .. } => "store_structured",
++            EffectOp::StoreRaw { .. } => "store_raw",
++            EffectOp::Atomic { opcode, .. } => opcode.name(),
++            EffectOp::Barrier(_) => "sync",
              EffectOp::Emit => "emit",
              EffectOp::Cut => "cut",
              EffectOp::Discard => "discard",
-@@ -363,7 +384,9 @@ impl Dialect for ShaderDialect {
+@@ -363,7 +415,13 @@ impl Dialect for ShaderDialect {
                      add_read_effects(operand, &mut effects);
                  }
                  let base = match operation {
 -                    EffectOp::StoreMem(_) | EffectOp::StoreUav { .. } => Effect::Write,
 +                    EffectOp::StoreMem(_)
 +                    | EffectOp::StoreUav { .. }
++                    | EffectOp::StoreRaw { .. }
++                    | EffectOp::Atomic { .. }
++                    // Nothing may move across a barrier.
++                    | EffectOp::Barrier(_)
 +                    | EffectOp::StoreStructured { .. } => Effect::Write,
                      EffectOp::StoreOutput { .. } | EffectOp::Emit | EffectOp::Cut => Effect::Export,
                      EffectOp::Discard | EffectOp::Bare(_) => Effect::Control,
                  };
+@@ -418,6 +476,9 @@ fn add_read_effects(value: &Expr, effects: &mut Vec<Effect>) {
+         if reads && !effects.contains(&Effect::Read) {
+             effects.push(Effect::Read);
+         }
++        if name.starts_with("imm_atomic") && !effects.contains(&Effect::Write) {
++            effects.push(Effect::Write);
++        }
+     });
+ }
+ 
+@@ -564,3 +625,38 @@ impl hlil::LiftDialect for ShaderDialect {
+         read_only(moved_effects) && read_only(crossed_effects)
+     }
+ }
++
++/// Whether an opcode is an atomic operation that returns the old value.
++#[must_use]
++pub fn is_exchange(opcode: Opcode) -> bool {
++    matches!(
++        opcode,
++        Opcode::ImmAtomicIAdd
++            | Opcode::ImmAtomicAnd
++            | Opcode::ImmAtomicOr
++            | Opcode::ImmAtomicXor
++            | Opcode::ImmAtomicExch
++            | Opcode::ImmAtomicCmpExch
++            | Opcode::ImmAtomicIMax
++            | Opcode::ImmAtomicIMin
++            | Opcode::ImmAtomicUMax
++            | Opcode::ImmAtomicUMin
++    )
++}
++
++/// Whether an opcode is an atomic operation without a result.
++#[must_use]
++pub fn is_atomic(opcode: Opcode) -> bool {
++    matches!(
++        opcode,
++        Opcode::AtomicAnd
++            | Opcode::AtomicOr
++            | Opcode::AtomicXor
++            | Opcode::AtomicCmpStore
++            | Opcode::AtomicIAdd
++            | Opcode::AtomicIMax
++            | Opcode::AtomicIMin
++            | Opcode::AtomicUMax
++            | Opcode::AtomicUMin
++    )
++}
 diff --git a/crates/decompiler/src/interp.rs b/crates/decompiler/src/interp.rs
-index 0fd0112..b2943be 100644
+index 0fd0112..18d02a1 100644
 --- a/crates/decompiler/src/interp.rs
 +++ b/crates/decompiler/src/interp.rs
-@@ -158,6 +158,8 @@ struct Machine<'a> {
+@@ -158,6 +158,14 @@ struct Machine<'a> {
      dimensions: BTreeMap<u32, &'static str>,
      /// Declared UAV dimensions by register.
      uav_dimensions: BTreeMap<u32, &'static str>,
 +    /// Hidden UAV counters (`imm_atomic_alloc`), by register.
 +    counters: BTreeMap<u32, u32>,
++    /// Thread-group shared memory, by register and dword.
++    shared: BTreeMap<(u32, u64), u32>,
++    /// Raw UAV slots.
++    raw_uavs: Vec<u32>,
++    /// Dwords per element of each structured buffer in group memory.
++    shared_strides: BTreeMap<u32, u32>,
      keys: &'a IoKeys,
      outputs: Outputs,
      trace: Option<Vec<TraceEntry>>,
-@@ -312,6 +314,7 @@ fn run(
+@@ -180,20 +188,25 @@ struct FlowMap {
+     else_skip: BTreeMap<usize, usize>,
+     /// `endloop` index → its `loop` index.
+     loop_back: BTreeMap<usize, usize>,
+-    /// `loop` index → `endloop` + 1.
++    /// `loop` index → `endloop` + 1, `switch` index → `endswitch` + 1.
+     loop_exit: BTreeMap<usize, usize>,
++    /// `switch` index → its label values with their targets, and the
++    /// target of `default`.
++    cases: BTreeMap<usize, (Vec<(u32, usize)>, Option<usize>)>,
+ }
+ 
+ fn flow_map(program: &Program) -> Result<FlowMap, Halt> {
+     enum Open {
+         If { at: usize, else_at: Option<usize> },
+         Loop { at: usize },
++        Switch { at: usize },
+     }
+     let mut map = FlowMap {
+         if_skip: BTreeMap::new(),
+         else_skip: BTreeMap::new(),
+         loop_back: BTreeMap::new(),
+         loop_exit: BTreeMap::new(),
++        cases: BTreeMap::new(),
+     };
+     let mut stack: Vec<Open> = Vec::new();
+     for (index, instruction) in program.instructions.iter().enumerate() {
+@@ -227,7 +240,34 @@ fn flow_map(program: &Program) -> Result<FlowMap, Halt> {
+                 }
+                 _ => return Err(Halt::Malformed("endloop outside loop".into())),
+             },
+-            Opcode::Switch => return Err(Halt::Unsupported("switch".into())),
++            Opcode::Switch => {
++                map.cases.insert(index, (Vec::new(), None));
++                stack.push(Open::Switch { at: index });
++            }
++            Opcode::Case | Opcode::Default => {
++                let Some(Open::Switch { at }) = stack.last() else {
++                    return Err(Halt::Malformed("case outside switch".into()));
++                };
++                let (cases, default) = map
++                    .cases
++                    .get_mut(at)
++                    .ok_or_else(|| Halt::Malformed("case outside switch".into()))?;
++                if instruction.opcode == Opcode::Default {
++                    *default = Some(index + 1);
++                } else if let InstructionKind::Generic { operands, .. } = &instruction.kind {
++                    let value = operands
++                        .first()
++                        .and_then(|operand| operand.immediate_values.first())
++                        .ok_or_else(|| Halt::Malformed("case without a value".into()))?;
++                    cases.push((*value, index + 1));
++                }
++            }
++            Opcode::EndSwitch => match stack.pop() {
++                Some(Open::Switch { at }) => {
++                    map.loop_exit.insert(at, index + 1);
++                }
++                _ => return Err(Halt::Malformed("endswitch outside switch".into())),
++            },
+             _ => {}
+         }
+     }
+@@ -283,6 +323,8 @@ fn run(
+         .unwrap_or(&[]);
+     let mut dimensions = BTreeMap::new();
+     let mut uav_dimensions = BTreeMap::new();
++    let mut shared_strides = BTreeMap::new();
++    let mut raw_uavs = Vec::new();
+     for instruction in &program.instructions {
+         if let InstructionKind::DclResource {
+             dimension,
+@@ -294,6 +336,20 @@ fn run(
+         {
+             dimensions.insert(*register, *dimension);
+         }
++        if let InstructionKind::DclUavRaw { operands, .. } = &instruction.kind
++            && let Some(operand) = operands.first()
++            && let Some(OperandIndex::Imm32(register)) = operand.indices.first()
++        {
++            raw_uavs.push(*register);
++        }
++        if let InstructionKind::DclThreadGroupSharedMemoryStructured {
++            operands, stride, ..
++        } = &instruction.kind
++            && let Some(operand) = operands.first()
++            && let Some(OperandIndex::Imm32(register)) = operand.indices.first()
++        {
++            shared_strides.insert(*register, stride.div_ceil(4));
++        }
+         if let InstructionKind::DclUavTyped {
+             dimension,
+             operands,
+@@ -312,6 +368,10 @@ fn run(
          immediate_constants,
          dimensions,
          uav_dimensions,
 +        counters: BTreeMap::new(),
++        shared: BTreeMap::new(),
++        raw_uavs,
++        shared_strides,
          keys,
          outputs: Outputs::default(),
          trace: traced.then(Vec::new),
-@@ -349,6 +352,27 @@ fn run_hull(machine: &mut Machine<'_>, program: &Program, map: &FlowMap) -> Resu
+@@ -349,6 +409,27 @@ fn run_hull(machine: &mut Machine<'_>, program: &Program, map: &FlowMap) -> Resu
              .get(position + 1)
              .map_or(program.instructions.len(), |&(_, start)| start - 1)
      };
@@ -111,16 +320,80 @@ index 0fd0112..b2943be 100644
      for (position, &(opcode, start)) in phases.iter().enumerate() {
          let end = end_of(position);
          if opcode == Opcode::HsControlPointPhase {
-@@ -466,6 +490,7 @@ fn run_span(
+@@ -422,6 +503,29 @@ fn run_span(
+             }
+             Opcode::EndIf | Opcode::Nop | Opcode::DclStream => {}
+             Opcode::Loop => loop_stack.push(pc),
++            Opcode::Switch => {
++                let selector = machine.selector(operands)?;
++                let (cases, default) = map
++                    .cases
++                    .get(&pc)
++                    .ok_or_else(|| Halt::Malformed("switch without cases".into()))?;
++                let target = cases
++                    .iter()
++                    .find(|(value, _)| *value == selector)
++                    .map(|(_, target)| *target)
++                    .or(*default);
++                if let Some(target) = target {
++                    loop_stack.push(pc);
++                    pc = target;
++                } else {
++                    pc = exit_of(map, pc)?;
++                }
++                continue;
++            }
++            Opcode::Case | Opcode::Default => {}
++            Opcode::EndSwitch => {
++                loop_stack.pop();
++            }
+             Opcode::EndLoop => {
+                 // The back edge re-enters the body just after `loop`; the
+                 // frame stays on the stack.
+@@ -445,11 +549,13 @@ fn run_span(
+                 }
+             }
+             Opcode::Continue => {
++                leave_switches(&mut loop_stack, map);
+                 pc = exit_of(map, loop_top(&loop_stack)?)? - 1;
+                 continue;
+             }
+             Opcode::Continuec => {
+                 if machine.test(instruction, operands)? {
++                    leave_switches(&mut loop_stack, map);
+                     pc = exit_of(map, loop_top(&loop_stack)?)? - 1;
+                     continue;
+                 }
+@@ -466,6 +572,13 @@ fn run_span(
                  }
              }
              Opcode::StoreUavTyped => machine.store_uav(operands)?,
 +            Opcode::StoreStructured => machine.store_structured(operands)?,
++            Opcode::StoreRaw => machine.store_raw(operands)?,
++            // One thread runs at a time here: nothing to wait for.
++            Opcode::Sync => {}
++            opcode if crate::dialect::is_atomic(opcode) => {
++                machine.atomic(opcode, operands)?;
++            }
              Opcode::Emit | Opcode::EmitStream => {
                  let snapshot = machine.outputs.outputs.clone();
                  machine.outputs.vertices.push(snapshot);
+@@ -490,6 +603,13 @@ fn run_span(
+     Ok(())
+ }
+ 
++/// A `continue` inside a `switch` belongs to the loop around it.
++fn leave_switches(stack: &mut Vec<usize>, map: &FlowMap) {
++    while stack.last().is_some_and(|start| map.cases.contains_key(start)) {
++        stack.pop();
++    }
++}
++
+ fn loop_top(stack: &[usize]) -> Result<usize, Halt> {
+     stack
+         .last()
 diff --git a/crates/decompiler/src/interp/machine.rs b/crates/decompiler/src/interp/machine.rs
-index 51473d3..66ea6c8 100644
+index 51473d3..feb4ca3 100644
 --- a/crates/decompiler/src/interp/machine.rs
 +++ b/crates/decompiler/src/interp/machine.rs
 @@ -18,6 +18,13 @@ impl Machine<'_> {
@@ -155,7 +428,33 @@ index 51473d3..66ea6c8 100644
          if operand.abs {
              for lane in &mut lanes {
                  *lane &= 0x7fff_ffff;
-@@ -172,6 +190,33 @@ impl Machine<'_> {
+@@ -148,12 +166,14 @@ impl Machine<'_> {
+             RegisterType::ThreadID
+             | RegisterType::ThreadGroupID
+             | RegisterType::ThreadIDInGroup
++            | RegisterType::ThreadIDInGroupFlattened
+             | RegisterType::Coverage
+             | RegisterType::InputPrimitiveID => {
+                 let tag = match operand.reg_type {
+                     RegisterType::ThreadID => 0,
+                     RegisterType::ThreadGroupID => 1,
+                     RegisterType::ThreadIDInGroup => 2,
++                    RegisterType::ThreadIDInGroupFlattened => 9,
+                     RegisterType::Coverage => 3,
+                     _ => 4,
+                 };
+@@ -162,7 +182,9 @@ impl Machine<'_> {
+                 // both sides read the same bits through any component.
+                 if matches!(
+                     operand.reg_type,
+-                    RegisterType::Coverage | RegisterType::InputPrimitiveID
++                    RegisterType::Coverage
++                        | RegisterType::InputPrimitiveID
++                        | RegisterType::ThreadIDInGroupFlattened
+                 ) {
+                     return Ok([value[0]; 4]);
+                 }
+@@ -172,6 +194,154 @@ impl Machine<'_> {
          }
      }
  
@@ -176,6 +475,11 @@ index 51473d3..66ea6c8 100644
 +        for lane in 0..4u32 {
 +            if mask & (1 << lane) != 0 {
 +                let dword = offset / 4 + lane;
++                if uav.reg_type == RegisterType::ThreadGroupSharedMemory {
++                    let cell = self.shared_cell(slot, element, dword);
++                    self.shared.insert((slot, cell), value[lane as usize]);
++                    continue;
++                }
 +                self.outputs.uav_stores.push((
 +                    slot,
 +                    [element, dword, 0, 0],
@@ -186,10 +490,126 @@ index 51473d3..66ea6c8 100644
 +        Ok(())
 +    }
 +
++    /// The value a `switch` selects on.
++    pub(super) fn selector(&mut self, operands: &[Operand]) -> Result<u32, Halt> {
++        let operand = operands.first().ok_or_else(|| missing("switch selector"))?;
++        Ok(self.read_as(operand, true)?[0])
++    }
++
++    /// Where one dword of an element lies in structured group memory.
++    fn shared_cell(&self, slot: u32, element: u32, dword: u32) -> u64 {
++        let stride = self.shared_strides.get(&slot).copied().unwrap_or(1);
++        u64::from(element) * u64::from(stride) + u64::from(dword)
++    }
++
++    /// The value of one dword of group memory: what was stored, or a
++    /// seeded one that stands for the other threads' work.
++    fn shared_value(&self, slot: u32, cell: u64) -> u32 {
++        self.shared
++            .get(&(slot, cell))
++            .copied()
++            .unwrap_or_else(|| self.world.mix(u64::from(slot).wrapping_add(2039), cell, 0, 23))
++    }
++
++    /// Runs one atomic operation and returns the old value. Group memory
++    /// is updated; a UAV operation is recorded as an observable output.
++    pub(super) fn atomic(&mut self, opcode: Opcode, operands: &[Operand]) -> Result<u32, Halt> {
++        let at = operands
++            .iter()
++            .position(|operand| {
++                matches!(
++                    operand.reg_type,
++                    RegisterType::Uav | RegisterType::ThreadGroupSharedMemory
++                )
++            })
++            .ok_or_else(|| missing("atomic target"))?;
++        let target = &operands[at];
++        let slot = self.dynamic_index(target, 0)?;
++        let address = self.read(operands.get(at + 1).ok_or_else(|| missing("address"))?)?;
++        let first = self.read(operands.get(at + 2).ok_or_else(|| missing("value"))?)?[0];
++        let second = match operands.get(at + 3) {
++            Some(operand) => self.read(operand)?[0],
++            None => 0,
++        };
++        if target.reg_type == RegisterType::Uav {
++            let lanes = match self.uav_dimensions.get(&slot).copied() {
++                Some("texture1d" | "buffer") => 1,
++                Some("texture3d" | "texture2darray") => 3,
++                Some(_) => 2,
++                // Raw buffers have one lane that counts, structured two;
++                // the others are whatever the register held.
++                None if self.raw_uavs.contains(&slot) => 1,
++                None => 2,
++            };
++            let mut place: Lanes = [0; 4];
++            place[..lanes].copy_from_slice(&address[..lanes]);
++            self.outputs
++                .uav_stores
++                .push((slot, place, [first, second, atomic_kind(opcode), 1]));
++            let order = self.outputs.uav_stores.len() as u64;
++            return Ok(self.world.mix(
++                u64::from(slot).wrapping_add(3067),
++                u64::from(place[0]) << 32 | u64::from(place[1]),
++                u64::from(place[2]),
++                order,
++            ));
++        }
++        let cell = if self.shared_strides.contains_key(&slot) {
++            self.shared_cell(slot, address[0], address[1] / 4)
++        } else {
++            u64::from(address[0] / 4)
++        };
++        let old = self.shared_value(slot, cell);
++        let new = match atomic_kind(opcode) {
++            0 => old & first,
++            1 => old | first,
++            2 => old ^ first,
++            3 if old == first => second,
++            3 => old,
++            4 => old.wrapping_add(first),
++            5 => unsigned(signed(old).max(signed(first))),
++            6 => unsigned(signed(old).min(signed(first))),
++            7 => old.max(first),
++            8 => old.min(first),
++            _ => first,
++        };
++        self.shared.insert((slot, cell), new);
++        Ok(old)
++    }
++
++    /// Records one raw UAV store, dword by dword.
++    pub(super) fn store_raw(&mut self, operands: &[Operand]) -> Result<(), Halt> {
++        let [uav, address, value] = operands else {
++            return Err(Halt::Unsupported("store_raw operand shape".into()));
++        };
++        let slot = self.dynamic_index(uav, 0)?;
++        let mask = match &uav.components {
++            ComponentSelect::Mask(mask) => *mask,
++            _ => 0b1111,
++        };
++        let address = self.read(address)?[0];
++        let value = self.read(value)?;
++        for lane in 0..4u32 {
++            if mask & (1 << lane) != 0 {
++                if uav.reg_type == RegisterType::ThreadGroupSharedMemory {
++                    let cell = u64::from((address / 4).wrapping_add(lane));
++                    self.shared.insert((slot, cell), value[lane as usize]);
++                    continue;
++                }
++                self.outputs.uav_stores.push((
++                    slot,
++                    [(address / 4).wrapping_add(lane), 0, 0, 0],
++                    [value[lane as usize], 0, 0, 0],
++                ));
++            }
++        }
++        Ok(())
++    }
++
      /// Writes one destination operand through its mask, with saturation.
      /// Records one typed UAV store as an observable output.
      pub(super) fn store_uav(&mut self, operands: &[Operand]) -> Result<(), Halt> {
-@@ -297,9 +342,10 @@ impl Machine<'_> {
+@@ -297,9 +467,10 @@ impl Machine<'_> {
      ) -> Result<(), Halt> {
          let opcode = instruction.opcode;
          let (dests, sources) = split_operands(opcode, operands);
@@ -201,7 +621,36 @@ index 51473d3..66ea6c8 100644
          };
          // Dual-destination opcodes write both halves and finish here.
          match opcode {
-@@ -420,6 +466,30 @@ impl Machine<'_> {
+@@ -334,6 +505,28 @@ impl Machine<'_> {
+                 }
+                 return Ok(());
+             }
++            Opcode::Swapc => {
++                let condition = read(self, 0)?;
++                let a = read(self, 1)?;
++                let b = read(self, 2)?;
++                let pick = |yes: &Lanes, no: &Lanes| -> Lanes {
++                    core::array::from_fn(|lane| {
++                        if condition[lane] == 0 {
++                            no[lane]
++                        } else {
++                            yes[lane]
++                        }
++                    })
++                };
++                let mut halves = dests.iter();
++                if let Some(first) = halves.next() {
++                    self.write(first, pick(&b, &a), instruction.saturate)?;
++                }
++                if let Some(second) = halves.next() {
++                    self.write(second, pick(&a, &b), instruction.saturate)?;
++                }
++                return Ok(());
++            }
+             Opcode::Sincos => {
+                 let input = read(self, 0)?;
+                 let sine = input.map(|bits| canonical(f32::from_bits(bits).sin().to_bits()));
+@@ -420,6 +613,30 @@ impl Machine<'_> {
                      (insert[lane].wrapping_shl(o) & bits) | (base[lane] & !bits)
                  })
              }
@@ -232,17 +681,43 @@ index 51473d3..66ea6c8 100644
              Opcode::IMad | Opcode::UMad => {
                  let a = read(self, 0)?;
                  let b = read(self, 1)?;
-@@ -482,10 +552,28 @@ impl Machine<'_> {
+@@ -439,6 +656,20 @@ impl Machine<'_> {
+             Opcode::Or => lanes2(read(self, 0)?, read(self, 1)?, |a, b| a | b),
+             Opcode::Xor => lanes2(read(self, 0)?, read(self, 1)?, |a, b| a ^ b),
+             Opcode::Not => read(self, 0)?.map(|bits| !bits),
++            Opcode::Countbits => read(self, 0)?.map(u32::count_ones),
++            Opcode::Bfrev => read(self, 0)?.map(u32::reverse_bits),
++            Opcode::FirstbitLo => read(self, 0)?.map(|bits| {
++                if bits == 0 { u32::MAX } else { bits.trailing_zeros() }
++            }),
++            Opcode::FirstbitHi => read(self, 0)?.map(|bits| {
++                if bits == 0 { u32::MAX } else { bits.leading_zeros() }
++            }),
++            Opcode::FirstbitShi => read(self, 0)?.map(|bits| {
++                let folded = if bits >> 31 == 1 { !bits } else { bits };
++                if folded == 0 { u32::MAX } else { folded.leading_zeros() }
++            }),
++            Opcode::F32tof16 => read(self, 0)?.map(half_from_float),
++            Opcode::F16tof32 => read(self, 0)?.map(float_from_half),
+             Opcode::Ishl => lanes2(read(self, 0)?, read(self, 1)?, |a, b| {
+                 a.wrapping_shl(b & 31)
+             }),
+@@ -482,10 +713,56 @@ impl Machine<'_> {
              Opcode::Sample
              | Opcode::SampleL
              | Opcode::SampleB
 +            | Opcode::SampleC
 +            | Opcode::SampleCLz
 +            | Opcode::SampleD
++            | Opcode::Lod
              | Opcode::Ld
              | Opcode::LdMs
              | Opcode::Gather4
++            | Opcode::Gather4C
++            | Opcode::Gather4Po
++            | Opcode::Gather4PoC
 +            | Opcode::LdUavTyped
++            | Opcode::LdRaw
              | Opcode::LdStructured => self.resource_fetch(instruction, &sources, operands)?,
 +            Opcode::ImmAtomicAlloc => {
 +                // The counter a UAV hides: a seeded base, then one more per
@@ -258,10 +733,33 @@ index 51473d3..66ea6c8 100644
 +                *count += 1;
 +                [value; 4]
 +            }
++            opcode if crate::dialect::is_exchange(opcode) => [self.atomic(opcode, operands)?; 4],
++            Opcode::BufInfo | Opcode::SampleInfo => {
++                let resource = operands
++                    .iter()
++                    .find(|operand| {
++                        matches!(operand.reg_type, RegisterType::Resource | RegisterType::Uav)
++                    })
++                    .ok_or_else(|| missing("queried resource"))?;
++                let slot = self.dynamic_index(resource, 0)?;
++                let space = u64::from(resource.reg_type == RegisterType::Uav);
++                let real = instruction.opcode == Opcode::SampleInfo
++                    && instruction.resinfo_return_type != Some(1);
++                let count = 1 + self.world.mix(u64::from(slot) + 5021, space, 0, 29) % 8;
++                #[expect(clippy::cast_precision_loss, reason = "a small count")]
++                let count = if real { (count as f32).to_bits() } else { count };
++                let known: Lanes = [count, self.world.mix(u64::from(slot) + 5023, space, 0, 31), 0, 0];
++                match &resource.components {
++                    ComponentSelect::Swizzle(swizzle) => {
++                        core::array::from_fn(|lane| known[usize::from(swizzle[lane])])
++                    }
++                    _ => known,
++                }
++            }
              Opcode::Resinfo => resinfo_value(self, instruction, &sources, operands)?,
              Opcode::DerivRtx
              | Opcode::DerivRty
-@@ -496,15 +584,23 @@ impl Machine<'_> {
+@@ -496,15 +773,23 @@ impl Machine<'_> {
                  // Derivatives need quad context the interpreter does not
                  // model; a deterministic pure function of the operand
                  // stands in — identical on both sides by construction.
@@ -292,7 +790,21 @@ index 51473d3..66ea6c8 100644
                      #[expect(clippy::cast_precision_loss, reason = "modulus bounds the value")]
                      let value = (raw % 64) as f32 / 256.0;
                      value.to_bits()
-@@ -535,7 +631,15 @@ impl Machine<'_> {
+@@ -529,20 +814,38 @@ impl Machine<'_> {
+     ) -> Result<Lanes, Halt> {
+         let resource = operands
+             .iter()
+-            .find(|operand| matches!(operand.reg_type, RegisterType::Resource | RegisterType::Uav))
++            .find(|operand| {
++                matches!(
++                    operand.reg_type,
++                    RegisterType::Resource
++                        | RegisterType::Uav
++                        | RegisterType::ThreadGroupSharedMemory
++                )
++            })
+             .ok_or_else(|| Halt::Unsupported("fetch without resource".into()))?;
+         let Some(OperandIndex::Imm32(index)) = resource.indices.first() else {
              return Err(Halt::Unsupported("computed resource index".into()));
          };
          let index = *index;
@@ -309,26 +821,49 @@ index 51473d3..66ea6c8 100644
          let values: Vec<&Operand> = sources
              .iter()
              .copied()
-@@ -554,7 +658,13 @@ impl Machine<'_> {
+             .filter(|operand| {
+                 !matches!(
+                     operand.reg_type,
+-                    RegisterType::Resource | RegisterType::Sampler | RegisterType::Uav
++                    RegisterType::Resource
++                        | RegisterType::Sampler
++                        | RegisterType::Uav
++                        | RegisterType::ThreadGroupSharedMemory
+                 )
+             })
+             .collect();
+@@ -554,7 +857,24 @@ impl Machine<'_> {
          };
          let mut address: Vec<u32> = Vec::new();
          match instruction.opcode {
 -            Opcode::Sample | Opcode::SampleB | Opcode::SampleL | Opcode::Gather4 => {
++            Opcode::Lod => {
++                let lanes: usize = match dimension {
++                    "texture1d" | "texture1darray" => 1,
++                    "texture3d" | "texturecube" | "texturecubearray" => 3,
++                    _ => 2,
++                };
++                address.extend_from_slice(&coordinate[..lanes]);
++            }
 +            Opcode::Sample
 +            | Opcode::SampleB
 +            | Opcode::SampleL
 +            | Opcode::SampleC
 +            | Opcode::SampleCLz
 +            | Opcode::SampleD
-+            | Opcode::Gather4 => {
++            | Opcode::Gather4
++            | Opcode::Gather4C
++            | Opcode::Gather4Po
++            | Opcode::Gather4PoC => {
                  let lanes: usize = match dimension {
                      "texture1d" => 1,
                      "texture3d" | "texturecube" | "texture2darray" => 3,
-@@ -563,7 +673,23 @@ impl Machine<'_> {
+@@ -563,8 +883,35 @@ impl Machine<'_> {
                  };
                  address.extend_from_slice(&coordinate[..lanes]);
                  match instruction.opcode {
 -                    Opcode::SampleL | Opcode::SampleB => address.push(extra(self)?),
+-                    Opcode::Gather4 => {
 +                    Opcode::SampleL | Opcode::SampleB | Opcode::SampleC | Opcode::SampleCLz => {
 +                        address.push(extra(self)?);
 +                    }
@@ -346,10 +881,22 @@ index 51473d3..66ea6c8 100644
 +                            address.extend_from_slice(&self.read(operand)?[..axes]);
 +                        }
 +                    }
-                     Opcode::Gather4 => {
++                    Opcode::Gather4C => address.push(extra(self)?),
++                    Opcode::Gather4PoC => {
++                        let offset = *values.get(1).ok_or_else(|| missing("offset"))?;
++                        address.extend_from_slice(&self.read(offset)?[..2]);
++                        let reference = *values.get(2).ok_or_else(|| missing("reference"))?;
++                        address.push(self.read(reference)?[0]);
++                    }
++                    Opcode::Gather4 | Opcode::Gather4Po => {
++                        if instruction.opcode == Opcode::Gather4Po {
++                            let offset = *values.get(1).ok_or_else(|| missing("offset"))?;
++                            address.extend_from_slice(&self.read(offset)?[..2]);
++                        }
                          // The gathered channel comes from the sampler
                          // operand's swizzle.
-@@ -596,6 +722,14 @@ impl Machine<'_> {
+                         let channel = operands
+@@ -596,6 +943,36 @@ impl Machine<'_> {
                  address.extend_from_slice(&coordinate[..2]);
                  address.push(extra(self)?);
              }
@@ -361,10 +908,45 @@ index 51473d3..66ea6c8 100644
 +                };
 +                address.extend_from_slice(&coordinate[..lanes]);
 +            }
++            Opcode::LdRaw => {
++                let dword = coordinate[0] / 4;
++                let swizzle = match &resource.components {
++                    ComponentSelect::Swizzle(swizzle) => *swizzle,
++                    _ => [0, 1, 2, 3],
++                };
++                if resource.reg_type == RegisterType::ThreadGroupSharedMemory {
++                    return Ok(core::array::from_fn(|lane| {
++                        let cell = dword.wrapping_add(u32::from(swizzle[lane]));
++                        self.shared_value(index, u64::from(cell))
++                    }));
++                }
++                let space = if unordered { 1 << 32 } else { 0 };
++                return Ok(core::array::from_fn(|lane| {
++                    self.world.mix(
++                        (u64::from(index) | space).wrapping_add(1021),
++                        u64::from(dword.wrapping_add(u32::from(swizzle[lane]))),
++                        0,
++                        17,
++                    )
++                }));
++            }
              Opcode::LdStructured => {
                  // Per-dword model: result lane `l` reads dword
                  // `offset/4 + swizzle[l]` of the addressed element, the
-@@ -626,7 +760,14 @@ impl Machine<'_> {
+@@ -606,6 +983,12 @@ impl Machine<'_> {
+                     ComponentSelect::Swizzle(swizzle) => *swizzle,
+                     _ => [0, 1, 2, 3],
+                 };
++                if resource.reg_type == RegisterType::ThreadGroupSharedMemory {
++                    return Ok(core::array::from_fn(|lane| {
++                        let dword = (offset / 4) + u32::from(swizzle[lane]);
++                        self.shared_value(index, self.shared_cell(index, element, dword))
++                    }));
++                }
+                 return Ok(core::array::from_fn(|lane| {
+                     let dword = (offset / 4) + u32::from(swizzle[lane]);
+                     self.world.mix(
+@@ -626,7 +1009,20 @@ impl Machine<'_> {
              }
          }
          address.push(instruction.opcode.to_u32());
@@ -377,10 +959,68 @@ index 51473d3..66ea6c8 100644
 +            // resource swizzle may name carries it.
 +            return Ok([fetched[0]; 4]);
 +        }
++        let fetched = if instruction.opcode == Opcode::Lod {
++            // Clamped level, unclamped level, and nothing else.
++            [fetched[0], fetched[1], 0, 0]
++        } else {
++            fetched
++        };
          // The resource swizzle selects among the fetched lanes.
          Ok(match &resource.components {
              ComponentSelect::Swizzle(swizzle) => {
-@@ -813,3 +954,41 @@ fn f32_max(a: u32, b: u32) -> u32 {
+@@ -637,6 +1033,42 @@ impl Machine<'_> {
+     }
+ }
+ 
++/// `f32tof16`: the half nearest to zero of the value (D3D truncates).
++fn half_from_float(bits: u32) -> u32 {
++    let sign = (bits >> 16) & 0x8000;
++    let exponent = (bits >> 23) & 0xff;
++    let mantissa = bits & 0x007f_ffff;
++    if exponent == 0xff {
++        return sign | 0x7c00 | if mantissa == 0 { 0 } else { 0x200 | (mantissa >> 13) };
++    }
++    if exponent >= 143 {
++        return sign | 0x7bff;
++    }
++    if exponent >= 113 {
++        return sign | ((exponent - 112) << 10) | (mantissa >> 13);
++    }
++    if exponent < 102 {
++        return sign;
++    }
++    sign | ((mantissa | 0x0080_0000) >> (126 - exponent))
++}
++
++/// `f16tof32`: the exact value of the half in the low bits.
++fn float_from_half(bits: u32) -> u32 {
++    let sign = (bits & 0x8000) << 16;
++    let exponent = (bits >> 10) & 0x1f;
++    let mantissa = bits & 0x3ff;
++    match (exponent, mantissa) {
++        (0, 0) => sign,
++        (0, _) => {
++            let shift = mantissa.leading_zeros() - 21;
++            sign | ((113 - shift) << 23) | (((mantissa << shift) & 0x3ff) << 13)
++        }
++        (31, _) => sign | 0x7f80_0000 | (mantissa << 13),
++        _ => sign | ((exponent + 112) << 23) | (mantissa << 13),
++    }
++}
++
+ /// The `resinfo` result: deterministic fake dimensions, swizzled by the
+ /// resource operand.
+ fn resinfo_value(
+@@ -663,7 +1095,7 @@ fn resinfo_value(
+     let dims = [encode(width), encode(height), encode(0), encode(mips)];
+     let resource = operands
+         .iter()
+-        .find(|operand| operand.reg_type == RegisterType::Resource)
++        .find(|operand| matches!(operand.reg_type, RegisterType::Resource | RegisterType::Uav))
+         .ok_or_else(|| Halt::Unsupported("resinfo without resource".into()))?;
+     Ok(match &resource.components {
+         ComponentSelect::Swizzle(swizzle) => {
+@@ -813,3 +1245,63 @@ fn f32_max(a: u32, b: u32) -> u32 {
          b
      })
  }
@@ -417,10 +1057,32 @@ index 51473d3..66ea6c8 100644
 +            | Opcode::Or
 +            | Opcode::Xor
 +            | Opcode::Not
++            | Opcode::Countbits
++            | Opcode::Bfrev
++            | Opcode::FirstbitHi
++            | Opcode::FirstbitLo
++            | Opcode::FirstbitShi
++            | Opcode::F16tof32
 +            | Opcode::Bfi
 +            | Opcode::Ubfe
 +            | Opcode::Ibfe
 +    )
++}
++
++/// The operation behind an atomic opcode, with or without a result.
++fn atomic_kind(opcode: Opcode) -> u32 {
++    match opcode {
++        Opcode::AtomicAnd | Opcode::ImmAtomicAnd => 0,
++        Opcode::AtomicOr | Opcode::ImmAtomicOr => 1,
++        Opcode::AtomicXor | Opcode::ImmAtomicXor => 2,
++        Opcode::AtomicCmpStore | Opcode::ImmAtomicCmpExch => 3,
++        Opcode::AtomicIAdd | Opcode::ImmAtomicIAdd => 4,
++        Opcode::AtomicIMax | Opcode::ImmAtomicIMax => 5,
++        Opcode::AtomicIMin | Opcode::ImmAtomicIMin => 6,
++        Opcode::AtomicUMax | Opcode::ImmAtomicUMax => 7,
++        Opcode::AtomicUMin | Opcode::ImmAtomicUMin => 8,
++        _ => 9,
++    }
 +}
 diff --git a/crates/decompiler/src/lib.rs b/crates/decompiler/src/lib.rs
 index 6693ad2..ed1a94e 100644
@@ -464,15 +1126,27 @@ index 6693ad2..ed1a94e 100644
      }
      if let Some(signature) = shader.patch_constant_signature() {
 diff --git a/crates/decompiler/src/lift.rs b/crates/decompiler/src/lift.rs
-index 0667f27..c8d8297 100644
+index 0667f27..4b9c55b 100644
 --- a/crates/decompiler/src/lift.rs
 +++ b/crates/decompiler/src/lift.rs
-@@ -56,6 +56,13 @@ pub struct Declarations {
+@@ -56,6 +56,25 @@ pub struct Declarations {
      pub immediate_constants: Vec<[f32; 4]>,
      /// `dcl_resource_structured` entries: register and byte stride.
      pub structured: Vec<(u32, u32)>,
 +    /// `dcl_uav_structured` entries: register and byte stride.
 +    pub structured_uavs: Vec<(u32, u32)>,
++    /// Raw (byte-addressed) resource slots.
++    pub raw: Vec<u32>,
++    /// Raw (byte-addressed) UAV slots.
++    pub raw_uavs: Vec<u32>,
++    /// `g#` memory: register, dwords per element (zero when raw), count.
++    pub shared: Vec<(u32, u32, u32)>,
++    /// Typed UAV slots an atomic operation targets: their element is one
++    /// integer.
++    pub scalar_uavs: Vec<u32>,
++    /// Structured or group memory whose atomic minimum or maximum is a
++    /// signed one: its elements are declared `int`.
++    pub signed_memory: Vec<Register>,
 +    /// `dcl_indexRange` over inputs: first register and register count.
 +    pub input_ranges: Vec<(u32, u32)>,
 +    /// A hull shader without a control-point phase: every output control
@@ -481,7 +1155,7 @@ index 0667f27..c8d8297 100644
      /// `dcl_uav_typed` entries: register, dimension, return types.
      pub uavs: Vec<(u32, &'static str, [dxbc::shex::ReturnType; 4])>,
      /// `dcl_thread_group` sizes for compute shaders.
-@@ -171,6 +178,8 @@ struct Walk {
+@@ -171,9 +190,12 @@ struct Walk {
      structure: StructuredWalk<BlockId>,
      blocks: u32,
      ret_block: Option<BlockId>,
@@ -490,7 +1164,11 @@ index 0667f27..c8d8297 100644
  }
  
  mod declarations;
-@@ -259,11 +268,13 @@ fn operand_scalar(opcode: Opcode) -> ScalarType {
++mod switches;
+ mod walk;
+ 
+ use declarations::collect_declaration;
+@@ -259,11 +281,13 @@ fn operand_scalar(opcode: Opcode) -> ScalarType {
      match opcode {
          Opcode::Iadd
          | Opcode::IMad
@@ -504,7 +1182,7 @@ index 0667f27..c8d8297 100644
          | Opcode::ILt
          | Opcode::IGe
          | Opcode::IEq
-@@ -274,6 +285,8 @@ fn operand_scalar(opcode: Opcode) -> ScalarType {
+@@ -274,6 +298,8 @@ fn operand_scalar(opcode: Opcode) -> ScalarType {
          | Opcode::Xor
          | Opcode::Not
          | Opcode::UMad
@@ -513,7 +1191,21 @@ index 0667f27..c8d8297 100644
          | Opcode::UMin
          | Opcode::UMax
          | Opcode::Ushr
-@@ -292,17 +305,21 @@ fn result_scalar(opcode: Opcode, bindings: &[&Operand], declarations: &Declarati
+@@ -281,7 +307,13 @@ fn operand_scalar(opcode: Opcode) -> ScalarType {
+         | Opcode::UGe
+         | Opcode::UDiv
+         | Opcode::Bfi
++        | Opcode::Countbits
++        | Opcode::FirstbitHi
++        | Opcode::FirstbitLo
++        | Opcode::Bfrev
++        | Opcode::F16tof32
+         | Opcode::Utof => ScalarType::U32,
++        Opcode::FirstbitShi => ScalarType::I32,
+         Opcode::Mov => ScalarType::Bits,
+         _ => ScalarType::F32,
+     }
+@@ -292,17 +324,21 @@ fn result_scalar(opcode: Opcode, bindings: &[&Operand], declarations: &Declarati
      match opcode {
          Opcode::Iadd
          | Opcode::IMad
@@ -535,16 +1227,28 @@ index 0667f27..c8d8297 100644
          | Opcode::UMin
          | Opcode::UMax
          | Opcode::Ushr
-@@ -319,6 +336,7 @@ fn result_scalar(opcode: Opcode, bindings: &[&Operand], declarations: &Declarati
+@@ -319,18 +355,74 @@ fn result_scalar(opcode: Opcode, bindings: &[&Operand], declarations: &Declarati
          | Opcode::ULt
          | Opcode::UGe
          | Opcode::Bfi
++        | Opcode::Countbits
++        | Opcode::FirstbitHi
++        | Opcode::FirstbitLo
++        | Opcode::FirstbitShi
++        | Opcode::Bfrev
++        | Opcode::F32tof16
 +        | Opcode::ImmAtomicAlloc
++        | Opcode::LdRaw
++        | Opcode::BufInfo
++        | Opcode::ImmAtomicConsume
          | Opcode::LdStructured => ScalarType::U32,
++        Opcode::SampleInfo => ScalarType::U32,
++        exchange if crate::dialect::is_exchange(exchange) => ScalarType::U32,
          Opcode::Mov | Opcode::Movc => ScalarType::Bits,
          Opcode::Ld
-@@ -326,11 +344,54 @@ fn result_scalar(opcode: Opcode, bindings: &[&Operand], declarations: &Declarati
+         | Opcode::LdMs
          | Opcode::Gather4
++        | Opcode::Gather4Po
          | Opcode::Sample
          | Opcode::SampleL
 -        | Opcode::SampleB => resource_scalar(bindings, declarations),
@@ -599,7 +1303,7 @@ index 0667f27..c8d8297 100644
  /// The element interpretation of the resource a fetch reads.
  fn resource_scalar(bindings: &[&Operand], declarations: &Declarations) -> ScalarType {
      let Some(index) = bindings.iter().find_map(|operand| {
-@@ -356,13 +417,10 @@ fn resource_scalar(bindings: &[&Operand], declarations: &Declarations) -> Scalar
+@@ -356,13 +448,10 @@ fn resource_scalar(bindings: &[&Operand], declarations: &Declarations) -> Scalar
          })
  }
  
@@ -617,7 +1321,7 @@ index 0667f27..c8d8297 100644
          .iter()
          .find_map(|operand| {
              (operand.reg_type == RegisterType::Resource)
-@@ -379,7 +437,16 @@ fn coordinate_lanes(
+@@ -379,7 +468,16 @@ fn coordinate_lanes(
                  .find(|(declared, ..)| *declared == index)
                  .map(|(_, dimension, _)| *dimension)
          })
@@ -635,7 +1339,7 @@ index 0667f27..c8d8297 100644
      if load {
          match dimension {
              "texture1d" => &[0, 3],
-@@ -397,6 +464,16 @@ fn coordinate_lanes(
+@@ -397,6 +495,16 @@ fn coordinate_lanes(
      }
  }
  
@@ -652,27 +1356,60 @@ index 0667f27..c8d8297 100644
  /// Maps a variable-backed register file, or `None` for files that
  /// materialize differently.
  fn variable_file(register: RegisterType) -> Option<RegFile> {
-@@ -453,6 +530,9 @@ pub fn lift_program(program: &Program) -> Result<LiftedShader, Unsupported> {
+@@ -409,6 +517,9 @@ fn variable_file(register: RegisterType) -> Option<RegFile> {
+         RegisterType::ThreadID => Some(RegFile::System(SystemInput::ThreadId)),
+         RegisterType::ThreadGroupID => Some(RegFile::System(SystemInput::ThreadGroupId)),
+         RegisterType::ThreadIDInGroup => Some(RegFile::System(SystemInput::ThreadIdInGroup)),
++        RegisterType::ThreadIDInGroupFlattened => {
++            Some(RegFile::System(SystemInput::ThreadIndexInGroup))
++        }
+         RegisterType::Coverage => Some(RegFile::System(SystemInput::Coverage)),
+         RegisterType::InputPrimitiveID => Some(RegFile::System(SystemInput::PrimitiveId)),
+         RegisterType::DomainLocation => Some(RegFile::System(SystemInput::DomainPoint)),
+@@ -437,9 +548,11 @@ fn operand_register(operand: &Operand) -> Result<Register, Unsupported> {
+ /// # Errors
+ ///
+ /// Returns [`Unsupported`] for shader shapes outside the modeled subset
+-/// (switch flow, subroutines, exotic operand addressing) and for
++/// (subroutines, exotic operand addressing) and for
+ /// construction failures.
+ pub fn lift_program(program: &Program) -> Result<LiftedShader, Unsupported> {
++    let lowered = switches::lower(program)?;
++    let program = lowered.as_ref().unwrap_or(program);
+     let source = format!(
+         "{}_{}_{}",
+         program.shader_type, program.major_version, program.minor_version
+@@ -453,6 +566,14 @@ pub fn lift_program(program: &Program) -> Result<LiftedShader, Unsupported> {
          indexable_temps: Vec::new(),
          immediate_constants: Vec::new(),
          structured: Vec::new(),
 +        structured_uavs: Vec::new(),
++        raw: Vec::new(),
++        raw_uavs: Vec::new(),
++        shared: Vec::new(),
++        scalar_uavs: Vec::new(),
++        signed_memory: Vec::new(),
 +        input_ranges: Vec::new(),
 +        hull_pass_through: false,
          uavs: Vec::new(),
          thread_group: None,
          geometry: None,
-@@ -499,6 +579,9 @@ fn walk_range(
+@@ -499,6 +620,14 @@ fn walk_range(
                  indexable_temps: Vec::new(),
                  immediate_constants: Vec::new(),
                  structured: Vec::new(),
 +                structured_uavs: Vec::new(),
++        raw: Vec::new(),
++        raw_uavs: Vec::new(),
++        shared: Vec::new(),
++        scalar_uavs: Vec::new(),
++        signed_memory: Vec::new(),
 +                input_ranges: Vec::new(),
 +                hull_pass_through: false,
                  uavs: Vec::new(),
                  thread_group: None,
                  geometry: None,
-@@ -508,6 +591,7 @@ fn walk_range(
+@@ -508,6 +637,7 @@ fn walk_range(
          structure: StructuredWalk::new(entry),
          blocks: 0,
          ret_block: None,
@@ -680,7 +1417,7 @@ index 0667f27..c8d8297 100644
      };
      for index in range {
          let instruction = &program.instructions[index];
-@@ -597,8 +681,21 @@ fn lift_hull(
+@@ -597,8 +727,21 @@ fn lift_hull(
              _ => constants.push((instances, function)),
          }
      }
@@ -705,10 +1442,19 @@ index 0667f27..c8d8297 100644
          function,
          declarations,
 diff --git a/crates/decompiler/src/lift/declarations.rs b/crates/decompiler/src/lift/declarations.rs
-index fd86364..2373062 100644
+index fd86364..40300d9 100644
 --- a/crates/decompiler/src/lift/declarations.rs
 +++ b/crates/decompiler/src/lift/declarations.rs
-@@ -156,6 +156,24 @@ pub(super) fn collect_declaration(
+@@ -1,7 +1,7 @@
+ //! Declaration collection for the rendering header.
+ 
+ use dxbc::shex::{
+-    ComponentSelect, Instruction, InstructionKind, Operand, OperandIndex, RegisterType,
++    ComponentSelect, Instruction, InstructionKind, Opcode, Operand, OperandIndex, RegisterType,
+ };
+ 
+ use crate::dialect::{RegFile, Register};
+@@ -156,6 +156,96 @@ pub(super) fn collect_declaration(
              });
              geometry.max_vertices = *count;
          }
@@ -730,15 +1476,340 @@ index fd86364..2373062 100644
 +                declarations.structured_uavs.push((*index, *stride));
 +            }
 +        }
++        InstructionKind::DclResourceRaw { operands, .. } => {
++            if let Some(operand) = operands.first()
++                && let Some(OperandIndex::Imm32(index)) = operand.indices.first()
++            {
++                declarations.raw.push(*index);
++            }
++        }
++        InstructionKind::DclUavRaw { operands, .. } => {
++            if let Some(operand) = operands.first()
++                && let Some(OperandIndex::Imm32(index)) = operand.indices.first()
++            {
++                declarations.raw_uavs.push(*index);
++            }
++        }
++        InstructionKind::DclThreadGroupSharedMemoryRaw {
++            operands,
++            byte_count,
++        } => {
++            if let Some(operand) = operands.first()
++                && let Some(OperandIndex::Imm32(index)) = operand.indices.first()
++            {
++                declarations.shared.push((*index, 0, byte_count.div_ceil(4)));
++            }
++        }
++        InstructionKind::DclThreadGroupSharedMemoryStructured {
++            operands,
++            stride,
++            count,
++        } => {
++            if let Some(operand) = operands.first()
++                && let Some(OperandIndex::Imm32(index)) = operand.indices.first()
++            {
++                declarations
++                    .shared
++                    .push((*index, stride.div_ceil(4).max(1), *count));
++            }
++        }
++        InstructionKind::Generic { operands, .. }
++            if crate::dialect::is_atomic(instruction.opcode)
++                || crate::dialect::is_exchange(instruction.opcode) =>
++        {
++            let signed = matches!(
++                instruction.opcode,
++                Opcode::AtomicIMax
++                    | Opcode::AtomicIMin
++                    | Opcode::ImmAtomicIMax
++                    | Opcode::ImmAtomicIMin
++            );
++            for operand in operands {
++                let file = match operand.reg_type {
++                    RegisterType::Uav => RegFile::Uav,
++                    RegisterType::ThreadGroupSharedMemory => RegFile::Shared,
++                    _ => continue,
++                };
++                if signed && let Some(OperandIndex::Imm32(index)) = operand.indices.first() {
++                    let register = Register {
++                        file,
++                        index: *index,
++                    };
++                    if !declarations.signed_memory.contains(&register) {
++                        declarations.signed_memory.push(register);
++                    }
++                }
++                if operand.reg_type == RegisterType::Uav
++                    && let Some(OperandIndex::Imm32(index)) = operand.indices.first()
++                    && declarations.uavs.iter().any(|(uav, ..)| uav == index)
++                    && !declarations.scalar_uavs.contains(index)
++                {
++                    declarations.scalar_uavs.push(*index);
++                }
++            }
++        }
          InstructionKind::DclUavTyped {
              dimension,
              return_type,
+diff --git a/crates/decompiler/src/lift/switches.rs b/crates/decompiler/src/lift/switches.rs
+new file mode 100644
+index 0000000..a31f6ee
+--- /dev/null
++++ b/crates/decompiler/src/lift/switches.rs
+@@ -0,0 +1,240 @@
++//! `switch` flow, rewritten as `if` chains before the walk.
++//!
++//! The compiler never emits a fall through out of a label with statements,
++//! so every group of labels is one arm. An arm that leaves the switch from
++//! inside a nested `if` needs a target for its `break`: the chain then sits
++//! in a loop that runs once.
++
++use dxbc::shex::{
++    ComponentSelect, Indices, Instruction, InstructionKind, Opcode, Operand, OperandIndex,
++    Program, RegisterType, SmallU32Vec,
++};
++
++use super::Unsupported;
++
++struct Arm {
++    /// The label values; empty with `default` set for the default alone.
++    values: Vec<Operand>,
++    default: bool,
++    body: Vec<Instruction>,
++}
++
++/// The program with every `switch` replaced, or `None` when it has none.
++pub(super) fn lower(program: &Program) -> Result<Option<Program>, Unsupported> {
++    if !program
++        .instructions
++        .iter()
++        .any(|instruction| instruction.opcode == Opcode::Switch)
++    {
++        return Ok(None);
++    }
++    let mut lowered = program.clone();
++    let mut fresh = 1 + highest_temp(program);
++    while let Some((start, end)) = innermost(&lowered.instructions)? {
++        let chain = rewrite(&lowered.instructions[start..=end], &mut fresh)?;
++        lowered.instructions.splice(start..=end, chain);
++    }
++    Ok(Some(lowered))
++}
++
++fn operands(instruction: &Instruction) -> &[Operand] {
++    match &instruction.kind {
++        InstructionKind::Generic { operands, .. } => operands,
++        _ => &[],
++    }
++}
++
++fn highest_temp(program: &Program) -> u32 {
++    fn visit(operand: &Operand, highest: &mut u32) {
++        for (position, index) in operand.indices.iter().enumerate() {
++            match index {
++                OperandIndex::Imm32(value)
++                    if position == 0 && operand.reg_type == RegisterType::Temp =>
++                {
++                    *highest = (*highest).max(*value);
++                }
++                OperandIndex::Relative(inner)
++                | OperandIndex::RelativePlusImm(_, inner)
++                | OperandIndex::RelativePlusImm64(_, inner) => visit(inner, highest),
++                _ => {}
++            }
++        }
++    }
++    let mut highest = 0;
++    for instruction in &program.instructions {
++        for operand in operands(instruction) {
++            visit(operand, &mut highest);
++        }
++    }
++    highest
++}
++
++/// The first `switch` without another one inside, as inclusive bounds.
++fn innermost(instructions: &[Instruction]) -> Result<Option<(usize, usize)>, Unsupported> {
++    let mut start = None;
++    for (index, instruction) in instructions.iter().enumerate() {
++        match instruction.opcode {
++            Opcode::Switch => start = Some(index),
++            Opcode::EndSwitch => {
++                return match start {
++                    Some(start) => Ok(Some((start, index))),
++                    None => Err(Unsupported("endswitch outside switch".into())),
++                };
++            }
++            _ => {}
++        }
++    }
++    if start.is_some() {
++        return Err(Unsupported("unclosed switch".into()));
++    }
++    Ok(None)
++}
++
++fn plain(opcode: Opcode, operands: Vec<Operand>) -> Instruction {
++    Instruction {
++        opcode,
++        saturate: false,
++        test_nonzero: true,
++        precise_mask: 0,
++        resinfo_return_type: None,
++        sync_flags: 0,
++        tex_offsets: None,
++        resource_dim: None,
++        resource_return_type: None,
++        kind: InstructionKind::Generic {
++            operands: operands.into_iter().collect(),
++            trailing_tokens: SmallU32Vec::new(),
++        },
++    }
++}
++
++fn temp(like: &Operand, register: u32, components: ComponentSelect) -> Operand {
++    let mut operand = like.clone();
++    operand.reg_type = RegisterType::Temp;
++    operand.components = components;
++    operand.negate = false;
++    operand.abs = false;
++    operand.indices = [OperandIndex::Imm32(register)].into_iter().collect::<Indices>();
++    operand.immediate_values = core::iter::empty().collect();
++    operand
++}
++
++fn arms(region: &[Instruction]) -> Result<Vec<Arm>, Unsupported> {
++    let mut arms: Vec<Arm> = Vec::new();
++    let mut depth = 0usize;
++    for instruction in region {
++        match instruction.opcode {
++            Opcode::Case | Opcode::Default if depth == 0 => {
++                if arms.last().is_none_or(|arm| !arm.body.is_empty()) {
++                    arms.push(Arm {
++                        values: Vec::new(),
++                        default: false,
++                        body: Vec::new(),
++                    });
++                }
++                let arm = arms.last_mut().expect("an arm was just opened");
++                if instruction.opcode == Opcode::Default {
++                    arm.default = true;
++                } else {
++                    let value = operands(instruction)
++                        .first()
++                        .ok_or_else(|| Unsupported("case without a value".into()))?;
++                    arm.values.push(value.clone());
++                }
++                continue;
++            }
++            Opcode::If | Opcode::Loop => depth += 1,
++            Opcode::EndIf | Opcode::EndLoop => depth = depth.saturating_sub(1),
++            _ => {}
++        }
++        arms.last_mut()
++            .ok_or_else(|| Unsupported("statement before the first case".into()))?
++            .body
++            .push(instruction.clone());
++    }
++    Ok(arms)
++}
++
++fn rewrite(region: &[Instruction], fresh: &mut u32) -> Result<Vec<Instruction>, Unsupported> {
++    let selector = operands(&region[0])
++        .first()
++        .ok_or_else(|| Unsupported("switch without a selector".into()))?
++        .clone();
++    let mut arms = arms(&region[1..region.len() - 1])?;
++    let last = arms.len().saturating_sub(1);
++    let (mut breaks, mut continues) = (false, false);
++    for (position, arm) in arms.iter_mut().enumerate() {
++        match arm.body.last().map(|instruction| instruction.opcode) {
++            Some(Opcode::Break) => {
++                arm.body.pop();
++            }
++            Some(Opcode::Ret | Opcode::Continue) | None => {}
++            Some(_) if position == last => {}
++            Some(_) => return Err(Unsupported("switch case that falls through".into())),
++        }
++        let mut loops = 0usize;
++        for instruction in &arm.body {
++            match instruction.opcode {
++                Opcode::Loop => loops += 1,
++                Opcode::EndLoop => loops = loops.saturating_sub(1),
++                Opcode::Break | Opcode::Breakc if loops == 0 => breaks = true,
++                Opcode::Continue | Opcode::Continuec if loops == 0 => continues = true,
++                _ => {}
++            }
++        }
++    }
++    if breaks && continues {
++        return Err(Unsupported("switch with both early break and continue".into()));
++    }
++    let mut chain = Vec::new();
++    if breaks {
++        chain.push(plain(Opcode::Loop, Vec::new()));
++    }
++    // The default arm runs when no label matched, wherever it stood.
++    let default = arms
++        .iter()
++        .position(|arm| arm.default)
++        .map(|position| arms.remove(position));
++    let mut open = 0usize;
++    for arm in arms {
++        let register = *fresh;
++        *fresh += 1;
++        for (position, value) in arm.values.iter().enumerate() {
++            let lane = u8::from(position != 0);
++            chain.push(plain(
++                Opcode::IEq,
++                vec![
++                    temp(&selector, register, ComponentSelect::Mask(1 << lane)),
++                    selector.clone(),
++                    value.clone(),
++                ],
++            ));
++            if position != 0 {
++                chain.push(plain(
++                    Opcode::Or,
++                    vec![
++                        temp(&selector, register, ComponentSelect::Mask(1)),
++                        temp(&selector, register, ComponentSelect::Scalar(0)),
++                        temp(&selector, register, ComponentSelect::Scalar(1)),
++                    ],
++                ));
++            }
++        }
++        chain.push(plain(
++            Opcode::If,
++            vec![temp(&selector, register, ComponentSelect::Scalar(0))],
++        ));
++        chain.extend(arm.body);
++        chain.push(plain(Opcode::Else, Vec::new()));
++        open += 1;
++    }
++    if let Some(arm) = default {
++        chain.extend(arm.body);
++    }
++    chain.extend((0..open).map(|_| plain(Opcode::EndIf, Vec::new())));
++    if breaks {
++        chain.push(plain(Opcode::Break, Vec::new()));
++        chain.push(plain(Opcode::EndLoop, Vec::new()));
++    }
++    Ok(chain)
++}
 diff --git a/crates/decompiler/src/lift/walk.rs b/crates/decompiler/src/lift/walk.rs
-index 51ac834..5737054 100644
+index 51ac834..fcc5821 100644
 --- a/crates/decompiler/src/lift/walk.rs
 +++ b/crates/decompiler/src/lift/walk.rs
-@@ -6,8 +6,8 @@ use dxbc::shex::{ComponentSelect, Instruction, Opcode, Operand, OperandIndex, Re
- use crate::dialect::{AluHead, Binding, EffectOp, MemRef, RegFile, Register, RtlOp, ShaderDialect};
+@@ -3,11 +3,14 @@
+ use cfglib::ir::rtl::{Expr, Place, ScalarType, Statement, ValueShape};
+ use dxbc::shex::{ComponentSelect, Instruction, Opcode, Operand, OperandIndex, RegisterType};
+ 
+-use crate::dialect::{AluHead, Binding, EffectOp, MemRef, RegFile, Register, RtlOp, ShaderDialect};
++use crate::dialect::{
++    AluHead, Binding, EffectOp, MemRef, RegFile, Register, RtlOp, ShaderDialect, is_atomic,
++    is_exchange,
++};
  
  use super::{
 -    LiftExpr, Unsupported, Walk, coordinate_lanes, map_lanes, mask_lanes, modified,
@@ -748,7 +1819,7 @@ index 51ac834..5737054 100644
  };
  
  impl Walk {
-@@ -18,6 +18,14 @@ impl Walk {
+@@ -18,6 +21,14 @@ impl Walk {
          lanes: &[u8],
          scalar: ScalarType,
      ) -> Result<LiftExpr, Unsupported> {
@@ -763,7 +1834,7 @@ index 51ac834..5737054 100644
          // Immediates carry no swizzle: their lanes are the destination
          // lanes themselves.
          let mapped = if matches!(
-@@ -105,6 +113,41 @@ impl Walk {
+@@ -105,6 +116,41 @@ impl Walk {
                      _ => return unsupported("computed control-point index"),
                  }
              }
@@ -805,7 +1876,7 @@ index 51ac834..5737054 100644
              RegisterType::Input if operand.indices.len() == 2 => {
                  // A geometry-shader input: v[vertex][register].
                  let (Some(OperandIndex::Imm32(vertex)), Some(OperandIndex::Imm32(register))) =
-@@ -187,6 +230,26 @@ impl Walk {
+@@ -187,6 +233,26 @@ impl Walk {
          operands: &[Operand],
          span: (u32, u32),
      ) -> Result<(), Unsupported> {
@@ -832,15 +1903,33 @@ index 51ac834..5737054 100644
          match instruction.opcode {
              Opcode::If => self.open_if(instruction, operands, span),
              Opcode::Else => self.open_else(),
-@@ -229,6 +292,7 @@ impl Walk {
+@@ -229,6 +295,8 @@ impl Walk {
                  Ok(())
              }
              Opcode::StoreUavTyped => self.store_uav(instruction, operands, span),
 +            Opcode::StoreStructured => self.store_structured(operands, span),
++            Opcode::StoreRaw => self.store_raw(operands, span),
              Opcode::DclStream => {
                  // Stream declarations carry no code; only stream 0 is
                  // modeled.
-@@ -296,6 +360,55 @@ impl Walk {
+@@ -253,7 +321,7 @@ impl Walk {
+             Opcode::Sync => {
+                 self.emit(
+                     Statement::Effect {
+-                        operation: EffectOp::Bare(instruction.opcode),
++                        operation: EffectOp::Barrier(instruction.sync_flags),
+                         operands: Vec::new(),
+                         effects: Vec::new(),
+                         may_throw: false,
+@@ -262,6 +330,7 @@ impl Walk {
+                 );
+                 Ok(())
+             }
++            opcode if is_atomic(opcode) => self.atomic(opcode, operands, span),
+             _ => self.alu(instruction, operands, span),
+         }
+     }
+@@ -296,6 +365,171 @@ impl Walk {
          Ok(())
      }
  
@@ -860,10 +1949,12 @@ index 51ac834..5737054 100644
 +            Some(OperandIndex::Imm32(index)) => *index,
 +            _ => return unsupported("uav with a computed index"),
 +        };
-+        if offset.reg_type != RegisterType::Immediate32 {
-+            return unsupported("computed structured offset");
-+        }
-+        let bytes = offset.immediate_values.first().copied().unwrap_or(0);
++        let (bytes, computed) = if offset.reg_type == RegisterType::Immediate32 {
++            (offset.immediate_values.first().copied().unwrap_or(0), None)
++        } else {
++            let lane = select_lane(&offset.components);
++            (0, Some(self.source(offset, &[lane], ScalarType::U32)?))
++        };
 +        if bytes % 4 != 0 {
 +            return unsupported("unaligned structured offset");
 +        }
@@ -878,13 +1969,127 @@ index 51ac834..5737054 100644
 +            Statement::Effect {
 +                operation: EffectOp::StoreStructured {
 +                    register: Register {
-+                        file: RegFile::Uav,
++                        file: memory_file(uav),
 +                        index,
 +                    },
 +                    lanes,
 +                    offset: bytes / 4,
 +                },
-+                operands: vec![element, value],
++                operands: [element, value].into_iter().chain(computed).collect(),
++                effects: Vec::new(),
++                may_throw: false,
++            },
++            span,
++        );
++        Ok(())
++    }
++
++    /// The operands that address one atomic target: a typed coordinate, a
++    /// byte address, or an element index and a byte offset.
++    fn atomic_address(
++        &mut self,
++        target: &Operand,
++        address: &Operand,
++    ) -> Result<Vec<LiftExpr>, Unsupported> {
++        let index = match target.indices.first() {
++            Some(OperandIndex::Imm32(index)) => *index,
++            _ => return unsupported("atomic target with a computed index"),
++        };
++        let shared = target.reg_type == RegisterType::ThreadGroupSharedMemory;
++        let structured = if shared {
++            self.declarations
++                .shared
++                .iter()
++                .any(|(slot, stride, _)| *slot == index && *stride != 0)
++        } else {
++            self.declarations
++                .structured_uavs
++                .iter()
++                .any(|(slot, _)| *slot == index)
++        };
++        if structured {
++            // `source` maps destination lanes itself, so immediates and
++            // registers both take the plain lane number here.
++                return Ok(vec![
++                self.source(address, &[0], ScalarType::U32)?,
++                self.source(address, &[1], ScalarType::U32)?,
++            ]);
++        }
++        if shared || self.declarations.raw_uavs.contains(&index) {
++            return Ok(vec![self.source(address, &[0], ScalarType::U32)?]);
++        }
++        let lanes = uav_address_lanes(&[target], &self.declarations);
++        Ok(vec![self.source(address, lanes, ScalarType::U32)?])
++    }
++
++    /// Lowers one atomic operation without a result.
++    fn atomic(
++        &mut self,
++        opcode: Opcode,
++        operands: &[Operand],
++        span: (u32, u32),
++    ) -> Result<(), Unsupported> {
++        let [target, address, values @ ..] = operands else {
++            return unsupported("atomic operand shape");
++        };
++        let mut arguments = self.atomic_address(target, address)?;
++        for value in values {
++            arguments.push(self.source(value, &[0], atomic_scalar(opcode))?);
++        }
++        let Some(OperandIndex::Imm32(index)) = target.indices.first() else {
++            return unsupported("atomic target with a computed index");
++        };
++        self.emit(
++            Statement::Effect {
++                operation: EffectOp::Atomic {
++                    opcode,
++                    register: Register {
++                        file: memory_file(target),
++                        index: *index,
++                    },
++                },
++                operands: arguments,
++                effects: Vec::new(),
++                may_throw: false,
++            },
++            span,
++        );
++        Ok(())
++    }
++
++    /// Lowers one raw UAV store.
++    pub(super) fn store_raw(
++        &mut self,
++        operands: &[Operand],
++        span: (u32, u32),
++    ) -> Result<(), Unsupported> {
++        let [uav, address, value] = operands else {
++            return unsupported("store_raw operand shape");
++        };
++        let ComponentSelect::Mask(mask) = uav.components else {
++            return unsupported("store_raw without a mask");
++        };
++        let index = match uav.indices.first() {
++            Some(OperandIndex::Imm32(index)) => *index,
++            _ => return unsupported("uav with a computed index"),
++        };
++        let lanes = mask_lanes(mask);
++        let address = self.source(
++            address,
++            &[select_lane(&address.components)],
++            ScalarType::U32,
++        )?;
++        let value = self.source(value, &lanes, ScalarType::Bits)?;
++        self.emit(
++            Statement::Effect {
++                operation: EffectOp::StoreRaw {
++                    register: Register {
++                        file: memory_file(uav),
++                        index,
++                    },
++                    lanes,
++                },
++                operands: vec![address, value],
 +                effects: Vec::new(),
 +                may_throw: false,
 +            },
@@ -896,7 +2101,78 @@ index 51ac834..5737054 100644
      /// Lowers one typed UAV store.
      pub(super) fn store_uav(
          &mut self,
-@@ -659,7 +772,13 @@ impl Walk {
+@@ -414,15 +648,22 @@ impl Walk {
+ 
+     pub(super) fn close_loop(&mut self) -> Result<(), Unsupported> {
+         let (walk, mut sink) = self.parts();
++        // A body that ends in an `endif` still needs its latch block.
++        if walk.has_pending() {
++            walk.landing(&mut sink);
++        }
+         Ok(walk.close_loop(&mut sink)?)
+     }
+ 
+     /// A `break`/`breakc`: `conditional` when the branch just landed.
+     pub(super) fn transfer_break(&mut self, conditional: bool) -> Result<(), Unsupported> {
++        // The first statement of an arm has no block of its own yet.
++        self.landing();
+         Ok(self.structure.break_out(conditional)?)
+     }
+ 
+     pub(super) fn transfer_continue(&mut self, conditional: bool) -> Result<(), Unsupported> {
++        self.landing();
+         let (walk, mut sink) = self.parts();
+         Ok(walk.continue_loop(&mut sink, conditional)?)
+     }
+@@ -457,11 +698,17 @@ impl Walk {
+         let mut dests: Vec<(&Operand, Vec<u8>, usize)> = Vec::new();
+         let mut sources: Vec<&Operand> = Vec::new();
+         let mut bindings: Vec<&Operand> = Vec::new();
+-        let dual = matches!(instruction.opcode, Opcode::Sincos | Opcode::UDiv);
++        let dual = matches!(
++            instruction.opcode,
++            Opcode::Sincos | Opcode::UDiv | Opcode::Swapc
++        );
+         for (position, operand) in operands.iter().enumerate() {
+             match operand.reg_type {
+                 RegisterType::Null => {}
+-                RegisterType::Resource | RegisterType::Sampler | RegisterType::Uav => {
++                RegisterType::Resource
++                | RegisterType::Sampler
++                | RegisterType::ThreadGroupSharedMemory
++                | RegisterType::Uav => {
+                     bindings.push(operand);
+                 }
+                 RegisterType::Immediate32 | RegisterType::Immediate64 => sources.push(operand),
+@@ -512,7 +759,26 @@ impl Walk {
+         let mut assignments: Vec<(Place<ShaderDialect>, LiftExpr)> = Vec::new();
+         let mut effects: Vec<(EffectOp, Vec<LiftExpr>)> = Vec::new();
+         for (operand, lanes, position) in &dests {
+-            let value = self.alu_value(instruction, &bindings, &sources, lanes, *position)?;
++            let value = if instruction.opcode == Opcode::Swapc {
++                // A conditional swap is two selections: where the condition
++                // holds the first half takes the last source, the second
++                // half the one before it, and the other way round elsewhere.
++                let [condition, first, second] = sources[..] else {
++                    return unsupported("swapc operands");
++                };
++                let select = Instruction {
++                    opcode: Opcode::Movc,
++                    ..instruction.clone()
++                };
++                let picked = if *position == 0 {
++                    [condition, second, first]
++                } else {
++                    [condition, first, second]
++                };
++                self.alu_value(&select, &bindings, &picked, lanes, 0)?
++            } else {
++                self.alu_value(instruction, &bindings, &sources, lanes, *position)?
++            };
+             match operand.reg_type {
+                 RegisterType::IndexableTemp => {
+                     let (reference, address) =
+@@ -659,7 +925,13 @@ impl Walk {
                  operands.push(source(self, 1, ScalarType::Bits)?);
                  operands.push(source(self, 2, ScalarType::Bits)?);
              }
@@ -911,10 +2187,19 @@ index 51ac834..5737054 100644
                  let coordinates = coordinate_lanes(bindings, &self.declarations, false);
                  let operand = sources
                      .first()
-@@ -670,6 +789,22 @@ impl Walk {
+@@ -670,6 +942,31 @@ impl Walk {
                      operands.push(scalar_arg(self, 1, ScalarType::F32)?);
                  }
              }
++            Opcode::Lod => {
++                // The level of detail ignores the array slice.
++                let coordinates = gradient_lanes(bindings, &self.declarations);
++                let operand = sources
++                    .first()
++                    .copied()
++                    .ok_or_else(|| Unsupported("lod without a coordinate".into()))?;
++                operands.push(self.source(operand, coordinates, ScalarType::F32)?);
++            }
 +            Opcode::SampleD => {
 +                let coordinates = coordinate_lanes(bindings, &self.declarations, false);
 +                let gradients = gradient_lanes(bindings, &self.declarations);
@@ -934,7 +2219,37 @@ index 51ac834..5737054 100644
              Opcode::Ld => {
                  let coordinates = coordinate_lanes(bindings, &self.declarations, true);
                  let operand = sources
-@@ -697,6 +832,14 @@ impl Walk {
+@@ -686,20 +983,54 @@ impl Walk {
+                 operands.push(self.source(operand, &[0, 1], ScalarType::I32)?);
+                 operands.push(scalar_arg(self, 1, ScalarType::I32)?);
+             }
+-            Opcode::Gather4 => {
++            Opcode::Gather4 | Opcode::Gather4C | Opcode::Gather4Po | Opcode::Gather4PoC => {
+                 let operand = sources
+                     .first()
+                     .copied()
+                     .ok_or_else(|| Unsupported("gather4 without a coordinate".into()))?;
+-                operands.push(self.source(operand, &[0, 1], ScalarType::F32)?);
++                let coordinates = coordinate_lanes(bindings, &self.declarations, false);
++                operands.push(self.source(operand, coordinates, ScalarType::F32)?);
++                // Then the computed offset, then the comparison reference.
++                let mut next = 1;
++                if matches!(opcode, Opcode::Gather4Po | Opcode::Gather4PoC) {
++                    let offset = sources
++                        .get(next)
++                        .copied()
++                        .ok_or_else(|| Unsupported("gather4_po without an offset".into()))?;
++                    operands.push(self.source(offset, &[0, 1], ScalarType::I32)?);
++                    next += 1;
++                }
++                if matches!(opcode, Opcode::Gather4C | Opcode::Gather4PoC) {
++                    operands.push(scalar_arg(self, next, ScalarType::F32)?);
++                }
++            }
++            Opcode::LdRaw => {
++                operands.push(scalar_arg(self, 0, ScalarType::U32)?);
+             }
+             Opcode::LdStructured => {
                  operands.push(scalar_arg(self, 0, ScalarType::U32)?);
                  operands.push(scalar_arg(self, 1, ScalarType::U32)?);
              }
@@ -949,6 +2264,49 @@ index 51ac834..5737054 100644
              Opcode::Resinfo => {
                  operands.push(scalar_arg(self, 0, ScalarType::U32)?);
              }
++            exchange if is_exchange(exchange) => {
++                let (Some(target), [address, values @ ..]) = (bindings.first(), sources) else {
++                    return unsupported("atomic operand shape");
++                };
++                operands.extend(self.atomic_address(target, address)?);
++                for value in values {
++                    operands.push(self.source(value, &[0], atomic_scalar(exchange))?);
++                }
++            }
+             _ => {
+                 for position in 0..sources.len() {
+                     operands.push(source(self, position, operand_scalar)?);
+@@ -733,6 +1064,7 @@ impl Walk {
+                 let file = match operand.reg_type {
+                     RegisterType::Resource => RegFile::Resource,
+                     RegisterType::Sampler => RegFile::Sampler,
++                    RegisterType::ThreadGroupSharedMemory => RegFile::Shared,
+                     _ => RegFile::Uav,
+                 };
+                 let index = match operand.indices.first() {
+@@ -755,3 +1087,22 @@ impl Walk {
+             .collect()
+     }
+ }
++
++/// The file a buffer operand of a store or an atomic operation names.
++fn memory_file(operand: &Operand) -> RegFile {
++    if operand.reg_type == RegisterType::ThreadGroupSharedMemory {
++        RegFile::Shared
++    } else {
++        RegFile::Uav
++    }
++}
++
++/// How an atomic operation interprets its values.
++fn atomic_scalar(opcode: Opcode) -> ScalarType {
++    match opcode {
++        Opcode::AtomicIMax | Opcode::AtomicIMin | Opcode::ImmAtomicIMax | Opcode::ImmAtomicIMin => {
++            ScalarType::I32
++        }
++        _ => ScalarType::U32,
++    }
++}
 diff --git a/crates/decompiler/src/render.rs b/crates/decompiler/src/render.rs
 index 3634ac1..689e386 100644
 --- a/crates/decompiler/src/render.rs
@@ -1054,7 +2412,7 @@ index 3634ac1..689e386 100644
          self.line("}");
          Ok(self.out)
 diff --git a/crates/decompiler/src/render/interface.rs b/crates/decompiler/src/render/interface.rs
-index 81105c6..dbec56c 100644
+index 81105c6..0f83a6e 100644
 --- a/crates/decompiler/src/render/interface.rs
 +++ b/crates/decompiler/src/render/interface.rs
 @@ -8,8 +8,8 @@ use cfglib::ir::hlil::ExpressionId;
@@ -1085,7 +2443,7 @@ index 81105c6..dbec56c 100644
          }
          for (index, dimension, return_type) in &self.declarations.resources {
              let texture_type = match *dimension {
-@@ -69,6 +74,30 @@ impl Renderer<'_> {
+@@ -69,6 +74,53 @@ impl Renderer<'_> {
                  "{texture_type}<{element}> {name} : register(t{index});"
              ));
          }
@@ -1105,6 +2463,9 @@ index 81105c6..dbec56c 100644
 +            || !self.declarations.resources.is_empty()
 +            || !self.declarations.structured.is_empty()
 +            || !self.declarations.structured_uavs.is_empty()
++            || !self.declarations.raw.is_empty()
++            || !self.declarations.raw_uavs.is_empty()
++            || !self.declarations.shared.is_empty()
 +            || !self.declarations.uavs.is_empty()
 +        {
 +            self.line("");
@@ -1113,10 +2474,40 @@ index 81105c6..dbec56c 100644
 +
 +    /// Declares the typed and structured UAVs.
 +    fn uav_declarations(&mut self) {
++        for (index, stride, count) in &self.declarations.shared {
++            let kind = self.memory_type(Register {
++                file: RegFile::Shared,
++                index: *index,
++            });
++            if *stride == 0 {
++                self.line(&format!("groupshared {kind} g{index}[{count}];"));
++            } else {
++                self.line(&format!("struct g{index}_element {{ {kind} value[{stride}]; }};"));
++                self.line(&format!("groupshared g{index}_element g{index}[{count}];"));
++            }
++        }
++        for index in &self.declarations.raw {
++            let name = self.texture_name(*index);
++            self.line(&format!("ByteAddressBuffer {name} : register(t{index});"));
++        }
++        for index in &self.declarations.raw_uavs {
++            let name = self.uav_name(*index);
++            self.line(&format!("RWByteAddressBuffer {name} : register(u{index});"));
++        }
          for (index, dimension, return_type) in &self.declarations.uavs {
              let uav_type = match *dimension {
                  "buffer" => "RWBuffer",
-@@ -87,24 +116,16 @@ impl Renderer<'_> {
+@@ -82,29 +134,30 @@ impl Renderer<'_> {
+                 dxbc::shex::ReturnType::Sint => "int4",
+                 _ => "float4",
+             };
++            let element = if self.declarations.scalar_uavs.contains(index) {
++                element.trim_end_matches('4')
++            } else {
++                element
++            };
+             let name = self.uav_name(*index);
+             self.line(&format!(
                  "{uav_type}<{element}> {name} : register(u{index});"
              ));
          }
@@ -1125,8 +2516,13 @@ index 81105c6..dbec56c 100644
              let dwords = stride.div_ceil(4);
 -            let name = self.texture_name(*index);
 +            let name = self.uav_name(*index);
++            let kind = self.memory_type(Register {
++                file: RegFile::Uav,
++                index: *index,
++            });
              self.line(&format!(
-                 "struct {name}_element {{ uint value[{dwords}]; }};"
+-                "struct {name}_element {{ uint value[{dwords}]; }};"
++                "struct {name}_element {{ {kind} value[{dwords}]; }};"
              ));
              self.line(&format!(
 -                "StructuredBuffer<{name}_element> {name} : register(t{index});"
@@ -1144,7 +2540,7 @@ index 81105c6..dbec56c 100644
      }
  
      /// The rendered name of one `t#` binding.
-@@ -123,7 +144,8 @@ impl Renderer<'_> {
+@@ -123,7 +176,8 @@ impl Renderer<'_> {
          self.line("struct HsInput");
          self.line("{");
          for (register, row) in &self.semantics.inputs.clone() {
@@ -1154,7 +2550,7 @@ index 81105c6..dbec56c 100644
              let text = &row.text;
              self.line(&format!("    {declared} v{register} : {text};"));
          }
-@@ -134,9 +156,11 @@ impl Renderer<'_> {
+@@ -134,9 +188,11 @@ impl Renderer<'_> {
              let semantic = self.semantic(*register, *system_value, true);
              let name = Self::register_name(*register);
              let declared = if self.output_integral(*register) {
@@ -1168,7 +2564,7 @@ index 81105c6..dbec56c 100644
              };
              self.line(&format!("    {declared} {name} : {semantic};"));
          }
-@@ -181,6 +205,13 @@ impl Renderer<'_> {
+@@ -181,6 +237,13 @@ impl Renderer<'_> {
          }
          self.line("[patchconstantfunc(\"constants\")]");
          let count = tessellation.input_control_points.max(1);
@@ -1182,7 +2578,7 @@ index 81105c6..dbec56c 100644
          self.line(&format!(
              "HsControlPoint main(InputPatch<HsInput, {count}> patch, \
               uint vOutputControlPointID_raw : SV_OutputControlPointID)"
-@@ -208,7 +239,8 @@ impl Renderer<'_> {
+@@ -208,7 +271,8 @@ impl Renderer<'_> {
          // shader may leave them undeclared (unread), but the patch type
          // must still carry the rows.
          for (register, row) in &self.semantics.inputs.clone() {
@@ -1192,7 +2588,7 @@ index 81105c6..dbec56c 100644
              let text = &row.text;
              self.line(&format!("    {declared} v{register} : {text};"));
          }
-@@ -234,10 +266,20 @@ impl Renderer<'_> {
+@@ -234,10 +298,20 @@ impl Renderer<'_> {
          };
          self.line(&format!("[domain(\"{domain}\")]"));
          let count = tessellation.input_control_points.max(1);
@@ -1215,7 +2611,7 @@ index 81105c6..dbec56c 100644
          );
          self.line(&signature);
          let filler = if location == "float3" {
-@@ -251,19 +293,38 @@ impl Renderer<'_> {
+@@ -251,19 +325,38 @@ impl Renderer<'_> {
      /// The `out` parameter list of ordinary output registers.
      pub(super) fn output_parameters(&self) -> String {
          let mut parameters = String::new();
@@ -1263,7 +2659,7 @@ index 81105c6..dbec56c 100644
      /// Renders one patch-constant read as struct-field accesses.
      pub(super) fn patch_read(
          &self,
-@@ -412,6 +473,20 @@ impl Renderer<'_> {
+@@ -412,6 +505,20 @@ impl Renderer<'_> {
      }
  
      /// Whether one output register's signature row is integer-typed.
@@ -1284,7 +2680,54 @@ index 81105c6..dbec56c 100644
      pub(super) fn output_integral(&self, register: Register) -> bool {
          register.file == RegFile::Output
              && self
-@@ -516,6 +591,11 @@ impl Renderer<'_> {
+@@ -430,6 +537,24 @@ impl Renderer<'_> {
+             .unwrap_or_else(|| format!("u{index}"))
+     }
+ 
++    /// The element type of one writable structured or group memory.
++    pub(super) fn memory_type(&self, register: Register) -> &'static str {
++        if self.declarations.signed_memory.contains(&register) {
++            "int"
++        } else {
++            "uint"
++        }
++    }
++
++    /// The rendered name of one writable buffer.
++    pub(super) fn memory_name(&self, register: Register) -> String {
++        if register.file == RegFile::Shared {
++            format!("g{}", register.index)
++        } else {
++            self.uav_name(register.index)
++        }
++    }
++
+     /// The rendered name of one `s#` binding.
+     pub(super) fn sampler_name(&self, index: u32) -> String {
+         self.resources
+@@ -453,11 +578,13 @@ impl Renderer<'_> {
+             RegFile::Resource => format!("t{}", register.index),
+             RegFile::Sampler => format!("s{}", register.index),
+             RegFile::Uav => format!("u{}", register.index),
++            RegFile::Shared => format!("g{}", register.index),
+             RegFile::PatchConstant => format!("vpc{}", register.index),
+             RegFile::System(system) => match system {
+                 SystemInput::ThreadId => "vThreadID",
+                 SystemInput::ThreadGroupId => "vThreadGroupID",
+                 SystemInput::ThreadIdInGroup => "vThreadIDInGroup",
++                SystemInput::ThreadIndexInGroup => "vThreadIDInGroupFlattened",
+                 SystemInput::Coverage => "vCoverage",
+                 SystemInput::PrimitiveId => "vPrim",
+                 SystemInput::DomainPoint => "vDomain",
+@@ -499,6 +626,7 @@ impl Renderer<'_> {
+             RegFile::System(SystemInput::ThreadId) => "SV_DispatchThreadID".to_owned(),
+             RegFile::System(SystemInput::ThreadGroupId) => "SV_GroupID".to_owned(),
+             RegFile::System(SystemInput::ThreadIdInGroup) => "SV_GroupThreadID".to_owned(),
++            RegFile::System(SystemInput::ThreadIndexInGroup) => "SV_GroupIndex".to_owned(),
+             RegFile::System(SystemInput::PrimitiveId) => "SV_PrimitiveID".to_owned(),
+             _ if output && self.program.shader_type == "ps" => {
+                 format!("SV_Target{}", register.index)
+@@ -516,6 +644,11 @@ impl Renderer<'_> {
              return self.hull_signature();
          }
          let geometry = self.declarations.geometry.clone();
@@ -1296,7 +2739,19 @@ index 81105c6..dbec56c 100644
          if let Some(geometry) = &geometry {
              self.line("struct GsInput");
              self.line("{");
-@@ -625,27 +705,467 @@ impl Renderer<'_> {
+@@ -582,7 +715,10 @@ impl Renderer<'_> {
+                     | SystemInput::ThreadIdInGroup,
+                 ) => Some(3usize),
+                 RegFile::System(
+-                    SystemInput::PrimitiveId | SystemInput::Coverage | SystemInput::ControlPointId,
++                    SystemInput::PrimitiveId
++                    | SystemInput::ThreadIndexInGroup
++                    | SystemInput::Coverage
++                    | SystemInput::ControlPointId,
+                 ) => Some(1),
+                 _ => None,
+             };
+@@ -625,27 +761,467 @@ impl Renderer<'_> {
              }
              parameters.push(format!("{interpolation}float4 {name} : {semantic}"));
          }
@@ -1779,10 +3234,18 @@ index 81105c6..dbec56c 100644
 +    }
  }
 diff --git a/crates/decompiler/src/render/statement.rs b/crates/decompiler/src/render/statement.rs
-index 054613d..1e177f6 100644
+index 054613d..45cb971 100644
 --- a/crates/decompiler/src/render/statement.rs
 +++ b/crates/decompiler/src/render/statement.rs
-@@ -117,7 +117,15 @@ impl<'a> Renderer<'a> {
+@@ -2,6 +2,7 @@
+ 
+ use cfglib::ir::hlil::{ExpressionId, ExpressionKind, StatementId, StatementKind};
+ use cfglib::ir::rtl::{ResolvedRead, ScalarType, VarExpr};
++use dxbc::shex::Opcode;
+ 
+ use crate::dialect::{AluHead, EffectOp, RegFile, RtlOp, resinfo_application};
+ use crate::lift::Unsupported;
+@@ -117,7 +118,15 @@ impl<'a> Renderer<'a> {
              }
              StatementKind::Return { .. } => {
                  match self.hull_mode {
@@ -1799,7 +3262,31 @@ index 054613d..1e177f6 100644
                      HullMode::ControlPoint => self.line("return _cp;"),
                      // The phase bodies concatenate; the single trailing
                      // return is emitted by the orchestrator.
-@@ -412,9 +420,9 @@ impl<'a> Renderer<'a> {
+@@ -143,13 +152,16 @@ impl<'a> Renderer<'a> {
+         let (head, inner) = resinfo_application(assignment.value)
+             .ok_or_else(|| Unsupported("non-expression assignment".into()))?;
+         let mut reads = Reads::new(self.function, assignment.operands);
+-        self.resinfo(
+-            &assignment.place,
+-            assignment.scalar,
+-            head,
+-            inner,
+-            &mut reads,
+-        )
++        let place = assignment.place;
++        let scalar = assignment.scalar;
++        let width = assignment.positions.len();
++        match head.opcode {
++            Opcode::Resinfo => self.resinfo(&place, scalar, head, inner, &mut reads),
++            Opcode::BufInfo | Opcode::SampleInfo => {
++                self.count_query(&place, scalar, head, width)
++            }
++            _ => self.exchange(&place, scalar, head, inner, width, &mut reads),
++        }
+     }
+ 
+     /// Renders any single-expression HLIL assignment, including universal
+@@ -412,9 +424,9 @@ impl<'a> Renderer<'a> {
                      .first()
                      .ok_or_else(|| Unsupported("output store without a value".into()))?;
                  let mut reads = Reads::new(self.function, operands);
@@ -1812,7 +3299,7 @@ index 054613d..1e177f6 100644
                  let wanted = if integral {
                      ScalarType::U32
                  } else {
-@@ -429,10 +437,29 @@ impl<'a> Renderer<'a> {
+@@ -429,10 +441,29 @@ impl<'a> Renderer<'a> {
                      Self::register_name(*register)
                  };
                  let place = if register.file == RegFile::OutputDepth
@@ -1843,7 +3330,16 @@ index 054613d..1e177f6 100644
                  } else {
                      format!("{name}.{}", suffix(lanes))
                  };
-@@ -484,8 +511,63 @@ impl<'a> Renderer<'a> {
+@@ -480,12 +511,126 @@ impl<'a> Renderer<'a> {
+                     .cast_bare(ScalarType::U32);
+                 let rendered = self.value(value, &mut reads, element)?;
+                 let name = self.uav_name(register.index);
+-                let text = rendered.cast_bare(element);
++                let text = if self.declarations.scalar_uavs.contains(&register.index) {
++                    format!("{}.x", rendered.cast(element))
++                } else {
++                    rendered.cast_bare(element)
++                };
                  self.line(&format!("{name}[{coordinate}] = {text};"));
                  Ok(())
              }
@@ -1865,7 +3361,14 @@ index 054613d..1e177f6 100644
 +                let rendered = self
 +                    .value(value, &mut reads, ScalarType::U32)?
 +                    .cast_bare(ScalarType::U32);
-+                let name = self.uav_name(register.index);
++                let name = self.memory_name(*register);
++                let computed = match values.get(2) {
++                    Some(offset) => Some(
++                        self.value(offset, &mut reads, ScalarType::U32)?
++                            .cast(ScalarType::U32),
++                    ),
++                    None => None,
++                };
 +                // Evaluate the value once, then store its lanes to
 +                // consecutive dwords of the element.
 +                let width = lanes.len();
@@ -1877,6 +3380,9 @@ index 054613d..1e177f6 100644
 +                self.line("{");
 +                self.line(&format!("    {keyword} _stored = {rendered};"));
 +                self.line(&format!("    uint _element = {element};"));
++                if let Some(computed) = &computed {
++                    self.line(&format!("    uint _start = {computed} >> 2u;"));
++                }
 +                for (position, lane) in lanes.iter().enumerate() {
 +                    let part = if width == 1 {
 +                        "_stored".to_owned()
@@ -1884,9 +3390,54 @@ index 054613d..1e177f6 100644
 +                        format!("_stored.{}", LANES[position])
 +                    };
 +                    let dword = offset + u32::from(*lane);
-+                    self.line(&format!("    {name}[_element].value[{dword}] = {part};"));
++                    let place = if computed.is_some() {
++                        format!("_start + {dword}u")
++                    } else {
++                        dword.to_string()
++                    };
++                    self.line(&format!("    {name}[_element].value[{place}] = {part};"));
 +                }
 +                self.line("}");
++                Ok(())
++            }
++            EffectOp::StoreRaw { register, lanes } => {
++                let address = values
++                    .first()
++                    .ok_or_else(|| Unsupported("raw store without an address".into()))?;
++                let value = values
++                    .get(1)
++                    .ok_or_else(|| Unsupported("raw store without a value".into()))?;
++                let mut reads = Reads::new(self.function, operands);
++                let address = self
++                    .value(address, &mut reads, ScalarType::U32)?
++                    .cast_bare(ScalarType::U32);
++                let rendered = self
++                    .value(value, &mut reads, ScalarType::U32)?
++                    .cast_bare(ScalarType::U32);
++                let name = self.memory_name(*register);
++                // The mask of a raw store always starts at its first lane.
++                if lanes.iter().enumerate().any(|(at, lane)| at != usize::from(*lane)) {
++                    return Err(Unsupported("raw store with a gap in its mask".into()));
++                }
++                if register.file == RegFile::Shared {
++                    let width = lanes.len();
++                    let keyword = if width == 1 { "uint".to_owned() } else { format!("uint{width}") };
++                    self.line("{");
++                    self.line(&format!("    {keyword} _stored = {rendered};"));
++                    self.line(&format!("    uint _start = ({address}) >> 2u;"));
++                    for position in 0..width {
++                        let part = if width == 1 {
++                            "_stored".to_owned()
++                        } else {
++                            format!("_stored.{}", LANES[position])
++                        };
++                        self.line(&format!("    {name}[_start + {position}u] = {part};"));
++                    }
++                    self.line("}");
++                    return Ok(());
++                }
++                let count = if lanes.len() == 1 { String::new() } else { lanes.len().to_string() };
++                self.line(&format!("{name}.Store{count}({address}, {rendered});"));
 +                Ok(())
 +            }
              EffectOp::Emit => {
@@ -1908,8 +3459,31 @@ index 054613d..1e177f6 100644
                  Ok(())
              }
              EffectOp::Cut => {
+@@ -501,6 +646,22 @@ impl<'a> Renderer<'a> {
+                 self.line(&format!("if ({condition}) discard;"));
+                 Ok(())
+             }
++            EffectOp::Atomic { opcode, register } => {
++                let mut reads = Reads::new(self.function, operands);
++                let (call, _) = self.atomic_call(*opcode, *register, values, None, &mut reads)?;
++                self.line(&format!("{call};"));
++                Ok(())
++            }
++            EffectOp::Barrier(flags) => {
++                let suffix = if flags & 1 != 0 { "WithGroupSync" } else { "" };
++                let kind = match (flags & 2 != 0, flags & 12 != 0) {
++                    (true, true) => "All",
++                    (false, true) => "Device",
++                    _ => "Group",
++                };
++                self.line(&format!("{kind}MemoryBarrier{suffix}();"));
++                Ok(())
++            }
+             EffectOp::Bare(opcode) => Err(Unsupported(format!("opcode {}", opcode.name()))),
+         }
+     }
 diff --git a/crates/decompiler/src/render/value.rs b/crates/decompiler/src/render/value.rs
-index a370bd9..9275471 100644
+index a370bd9..1fafb85 100644
 --- a/crates/decompiler/src/render/value.rs
 +++ b/crates/decompiler/src/render/value.rs
 @@ -9,7 +9,7 @@ use crate::lift::Unsupported;
@@ -1960,7 +3534,7 @@ index a370bd9..9275471 100644
                  let a = arg!(0)?.wrapped();
                  let b = arg!(1)?.wrapped();
                  let c = arg!(2)?.wrapped();
-@@ -421,13 +435,65 @@ impl<'a> Renderer<'a> {
+@@ -421,13 +435,115 @@ impl<'a> Renderer<'a> {
                  let symbol = if head.dest_position == 1 { "%" } else { "/" };
                  binary(&arg!(0)?, symbol, &arg!(1)?, produced)
              }
@@ -1999,10 +3573,36 @@ index a370bd9..9275471 100644
 +            | Opcode::SampleC
 +            | Opcode::SampleCLz
 +            | Opcode::SampleD => self.sample(head, inner, reads, produced)?,
++            Opcode::Lod => self.level_of_detail(head, inner, reads, produced)?,
              Opcode::Ld => self.texel_load(head, inner, reads, produced)?,
              Opcode::LdMs => self.texel_load_ms(head, inner, reads, produced)?,
-             Opcode::Gather4 => self.gather(head, inner, reads, produced)?,
+-            Opcode::Gather4 => self.gather(head, inner, reads, produced)?,
++            Opcode::Gather4 | Opcode::Gather4C | Opcode::Gather4Po | Opcode::Gather4PoC => {
++                self.gather(head, inner, reads, produced)?
++            }
++            Opcode::Countbits => call1("countbits", &arg!(0)?, produced),
++            Opcode::FirstbitLo => call1("firstbitlow", &arg!(0)?, produced),
++            Opcode::Bfrev => call1("reversebits", &arg!(0)?, produced),
++            Opcode::F32tof16 => call1("f32tof16", &arg!(0)?, produced),
++            Opcode::F16tof32 => call1("f16tof32", &arg!(0)?, produced),
++            // The instruction counts from the top bit, the intrinsic from
++            // the bottom one; both give -1 where there is no such bit.
++            Opcode::FirstbitHi | Opcode::FirstbitShi => {
++                let signed = opcode == Opcode::FirstbitShi;
++                let value = arg!(0)?.cast(if signed { ScalarType::I32 } else { ScalarType::U32 });
++                let ones = splat("0xffffffffu", width);
++                let top = splat("31u", width);
++                let kind = if signed { "int" } else { "uint" };
++                let kind = if width == 1 { kind.to_owned() } else { format!("{kind}{width}") };
++                let unsigned = if width == 1 { "uint".to_owned() } else { format!("uint{width}") };
++                let found = format!("{unsigned}(firstbithigh({kind}({value})))");
++                Rendered::composite(
++                    format!("({found} == {ones}) ? {ones} : ({top} - {found})"),
++                    produced,
++                )
++            }
              Opcode::LdStructured => self.structured_load(head, inner, shape, reads)?,
++            Opcode::LdRaw => self.raw_load(head, inner, reads)?,
 +            Opcode::LdUavTyped => {
 +                let [uav] = head.bindings.as_slice() else {
 +                    return Err(Unsupported("ld_uav_typed without a uav".into()));
@@ -2013,10 +3613,28 @@ index a370bd9..9275471 100644
 +                // d3dcompiler_47 loads any typed UAV format (the extended
 +                // typed-UAV-load feature), so the swizzle selects lanes.
 +                let name = self.uav_name(uav.register.index);
-+                Rendered::atom(
-+                    select_vector_lanes(format!("{name}[{address}]"), &uav.lanes),
-+                    produced,
-+                )
++                let text = if self.declarations.scalar_uavs.contains(&uav.register.index) {
++                    // The one channel of the format, or the constants an
++                    // absent channel reads as.
++                    let parts: Vec<String> = uav
++                        .lanes
++                        .iter()
++                        .map(|lane| match lane {
++                            0 => format!("{name}[{address}]"),
++                            3 => "1".to_owned(),
++                            _ => "0".to_owned(),
++                        })
++                        .collect();
++                    if parts.len() == 1 {
++                        parts[0].clone()
++                    } else {
++                        let kind = if produced == ScalarType::I32 { "int" } else { "uint" };
++                        format!("{kind}{}({})", parts.len(), parts.join(", "))
++                    }
++                } else {
++                    select_vector_lanes(format!("{name}[{address}]"), &uav.lanes)
++                };
++                Rendered::atom(text, produced)
 +            }
 +            Opcode::ImmAtomicAlloc => {
 +                let [uav] = head.bindings.as_slice() else {
@@ -2025,10 +3643,17 @@ index a370bd9..9275471 100644
 +                let name = self.uav_name(uav.register.index);
 +                Rendered::atom(format!("{name}.IncrementCounter()"), produced)
 +            }
++            Opcode::ImmAtomicConsume => {
++                let [uav] = head.bindings.as_slice() else {
++                    return Err(Unsupported("imm_atomic_consume without a uav".into()));
++                };
++                let name = self.uav_name(uav.register.index);
++                Rendered::atom(format!("{name}.DecrementCounter()"), produced)
++            }
              other => {
                  return Err(Unsupported(format!("opcode {}", other.name())));
              }
-@@ -442,6 +508,37 @@ impl<'a> Renderer<'a> {
+@@ -442,6 +558,37 @@ impl<'a> Renderer<'a> {
          }
      }
  
@@ -2066,7 +3691,7 @@ index a370bd9..9275471 100644
      pub(super) fn sample(
          &self,
          head: &AluHead,
-@@ -459,25 +556,50 @@ impl<'a> Renderer<'a> {
+@@ -459,25 +606,84 @@ impl<'a> Renderer<'a> {
          let sampler = self.sampler_name(sampler.register.index);
          let dimensions = inner[0].shape().lanes.min(3);
          let offsets = texel_offsets(head, usize::from(dimensions));
@@ -2124,10 +3749,146 @@ index a370bd9..9275471 100644
 +            resource.lanes.clone()
 +        };
 +        Ok(Rendered::atom(select_vector_lanes(call, &lanes), produced))
++    }
++
++    /// `lod`: the clamped level in the first lane, the unclamped one in
++    /// the second, zero in the others.
++    fn level_of_detail(
++        &self,
++        head: &AluHead,
++        inner: &[Expr],
++        reads: &mut Reads<'a>,
++        produced: ScalarType,
++    ) -> Result<Rendered, Unsupported> {
++        let [resource, sampler] = head.bindings.as_slice() else {
++            return Err(Unsupported("lod without resource and sampler".into()));
++        };
++        let coordinate = self
++            .value(&inner[0], reads, ScalarType::F32)?
++            .cast_bare(ScalarType::F32);
++        let texture = self.texture_name(resource.register.index);
++        let sampler = self.sampler_name(sampler.register.index);
++        let parts: Vec<String> = resource
++            .lanes
++            .iter()
++            .map(|lane| match lane {
++                0 => format!("{texture}.CalculateLevelOfDetail({sampler}, {coordinate})"),
++                1 => format!("{texture}.CalculateLevelOfDetailUnclamped({sampler}, {coordinate})"),
++                _ => "0.0".to_owned(),
++            })
++            .collect();
++        let text = if parts.len() == 1 {
++            parts[0].clone()
++        } else {
++            format!("float{}({})", parts.len(), parts.join(", "))
++        };
++        Ok(Rendered::atom(text, produced))
      }
  
      pub(super) fn texel_load(
-@@ -579,22 +701,39 @@ impl<'a> Renderer<'a> {
+@@ -545,15 +751,35 @@ impl<'a> Renderer<'a> {
+             .value(&inner[0], reads, ScalarType::F32)?
+             .cast_bare(ScalarType::F32);
+         let channel = sampler.lanes.first().copied().unwrap_or(0);
++        let computed = matches!(head.opcode, Opcode::Gather4Po | Opcode::Gather4PoC);
++        let compared = matches!(head.opcode, Opcode::Gather4C | Opcode::Gather4PoC);
++        let reference = if compared {
++            let expr = inner
++                .get(1 + usize::from(computed))
++                .ok_or_else(|| Unsupported("gather4_c without a reference".into()))?;
++            let value = self.value(expr, reads, ScalarType::F32)?;
++            format!(", {}", value.cast_bare(ScalarType::F32))
++        } else {
++            String::new()
++        };
+         let intrinsic = match channel {
++            _ if compared => "GatherCmpRed",
+             1 => "GatherGreen",
+             2 => "GatherBlue",
+             3 => "GatherAlpha",
+             _ => "GatherRed",
+         };
+-        let offsets = texel_offsets(head, 2);
++        let offsets = if computed {
++            let expr = inner
++                .get(1)
++                .ok_or_else(|| Unsupported("gather4_po without an offset".into()))?;
++            let value = self.value(expr, reads, ScalarType::I32)?;
++            format!(", {}", value.cast_bare(ScalarType::I32))
++        } else {
++            texel_offsets(head, 2)
++        };
+         let call = format!(
+-            "{}.{intrinsic}({}, {coordinate}{offsets})",
++            "{}.{intrinsic}({}, {coordinate}{reference}{offsets})",
+             self.texture_name(resource.register.index),
+             self.sampler_name(sampler.register.index)
+         );
+@@ -563,6 +789,63 @@ impl<'a> Renderer<'a> {
+         ))
+     }
+ 
++    /// Renders one `ld_raw`: per result lane, the dword the resource
++    /// swizzle names after the byte address.
++    fn raw_load(
++        &self,
++        head: &AluHead,
++        inner: &[Expr],
++        reads: &mut Reads<'a>,
++    ) -> Result<Rendered, Unsupported> {
++        let [resource] = head.bindings.as_slice() else {
++            return Err(Unsupported("ld_raw without a resource".into()));
++        };
++        let address = self.value(&inner[0], reads, ScalarType::U32)?;
++        if resource.register.file == RegFile::Shared {
++            let name = self.memory_name(resource.register);
++            let base = address.cast(ScalarType::U32);
++            let (open, close) = self.unsigned_read(resource.register);
++            let parts: Vec<String> = resource
++                .lanes
++                .iter()
++                .map(|&lane| format!("{open}{name}[({base} >> 2u) + {lane}u]{close}"))
++                .collect();
++            let text = if parts.len() == 1 {
++                parts[0].clone()
++            } else {
++                format!("uint{}({})", parts.len(), parts.join(", "))
++            };
++            return Ok(Rendered::atom(text, ScalarType::U32));
++        }
++        let buffer = if resource.register.file == RegFile::Uav {
++            self.uav_name(resource.register.index)
++        } else {
++            self.texture_name(resource.register.index)
++        };
++        let lanes = &resource.lanes;
++        let text = if lanes.len() > 1
++            && lanes.iter().enumerate().all(|(at, lane)| at == usize::from(*lane))
++        {
++            let bare = address.cast_bare(ScalarType::U32);
++            format!("{buffer}.Load{}({bare})", lanes.len())
++        } else {
++            let base = address.cast(ScalarType::U32);
++            let parts: Vec<String> = lanes
++                .iter()
++                .map(|&lane| match lane {
++                    0 => format!("{buffer}.Load({base})"),
++                    _ => format!("{buffer}.Load({base} + {}u)", 4 * u32::from(lane)),
++                })
++                .collect();
++            if parts.len() == 1 {
++                parts[0].clone()
++            } else {
++                format!("uint{}({})", parts.len(), parts.join(", "))
++            }
++        };
++        Ok(Rendered::atom(text, ScalarType::U32))
++    }
++
+     /// Renders one `ld_structured` element read: per result lane, one
+     /// dword of the element at the byte offset, selected by the resource
+     /// swizzle.
+@@ -579,22 +862,40 @@ impl<'a> Renderer<'a> {
          let element = self
              .value(&inner[0], reads, ScalarType::U32)?
              .cast(ScalarType::U32);
@@ -2150,12 +3911,6 @@ index a370bd9..9275471 100644
 +                    .cast(ScalarType::U32);
 +                (0, Some(format!("({offset} >> 2u)")))
 +            }
-+        };
-+        // ld_structured reads an SRV (t#) or a RWStructuredBuffer (u#).
-+        let texture = if resource.register.file == RegFile::Uav {
-+            self.uav_name(resource.register.index)
-+        } else {
-+            self.texture_name(resource.register.index)
          };
 -        let offset_bits = u32::try_from(bits.first().copied().unwrap_or(0)).unwrap_or(0);
 -        if offset_bits % 4 != 0 {
@@ -2163,6 +3918,13 @@ index a370bd9..9275471 100644
 -        }
 -        let base = offset_bits / 4;
 -        let texture = self.texture_name(resource.register.index);
++        // ld_structured reads an SRV (t#) or a RWStructuredBuffer (u#).
++        let texture = if resource.register.file == RegFile::Resource {
++            self.texture_name(resource.register.index)
++        } else {
++            self.memory_name(resource.register)
++        };
++        let (open, close) = self.unsigned_read(resource.register);
          let rendered: Vec<String> = resource
              .lanes
              .iter()
@@ -2170,10 +3932,266 @@ index a370bd9..9275471 100644
                  let dword = base + u32::from(lane);
 -                format!("{texture}[{element}].value[{dword}]")
 +                match &dynamic {
-+                    Some(start) if dword == 0 => format!("{texture}[{element}].value[{start}]"),
-+                    Some(start) => format!("{texture}[{element}].value[{start} + {dword}u]"),
-+                    None => format!("{texture}[{element}].value[{dword}]"),
++                    Some(start) if dword == 0 => format!("{open}{texture}[{element}].value[{start}]{close}"),
++                    Some(start) => format!("{open}{texture}[{element}].value[{start} + {dword}u]{close}"),
++                    None => format!("{open}{texture}[{element}].value[{dword}]{close}"),
 +                }
              })
              .collect();
          Ok(Rendered::atom(
+@@ -620,19 +921,35 @@ impl<'a> Renderer<'a> {
+         let [resource] = head.bindings.as_slice() else {
+             return Err(Unsupported("resinfo without a resource".into()));
+         };
+-        let dimension = self
+-            .declarations
+-            .resources
++        let writable = resource.register.file == RegFile::Uav;
++        let declared = if writable {
++            &self.declarations.uavs
++        } else {
++            &self.declarations.resources
++        };
++        let dimension = declared
+             .iter()
+             .find(|(index, ..)| *index == resource.register.index)
+             .map_or("texture2d", |(_, dimension, _)| dimension);
+         let mip = self
+             .value(&inner[0], reads, ScalarType::U32)?
+             .cast_bare(ScalarType::U32);
+-        let texture = self.texture_name(resource.register.index);
++        let texture = if writable {
++            self.uav_name(resource.register.index)
++        } else {
++            self.texture_name(resource.register.index)
++        };
++        // Neither writable nor multisampled textures have mip levels.
++        let single = writable || dimension.starts_with("texture2dms");
+         // Result layout: [width, height, depth-or-elements, mip count].
+         let (arguments, filled): (&str, [bool; 4]) = match dimension {
++            "texture1d" if single => ("rw", [true, false, false, false]),
++            "texture3d" | "texture2darray" if single => ("rw, rh, rd", [true, true, true, false]),
++            "texture2dms" => ("rw, rh, rm", [true, true, false, false]),
++            "texture2dmsarray" => ("rw, rh, rd, rm", [true, true, true, false]),
++            _ if single => ("rw, rh", [true, true, false, false]),
+             "texture1d" => ("rw, rm", [true, false, false, true]),
++            "texture1darray" => ("rw, rh, rm", [true, true, false, true]),
+             "texture3d" | "texture2darray" | "texturecubearray" => {
+                 ("rw, rh, rd, rm", [true, true, true, true])
+             }
+@@ -675,13 +992,214 @@ impl<'a> Renderer<'a> {
+         self.indent += 1;
+         self.line("uint rw, rh, rd, rm;");
+         self.line("rd = 0; rw = 0; rh = 0; rm = 0;");
+-        self.line(&format!("{texture}.GetDimensions({mip}, {arguments});"));
++        if single {
++            self.line(&format!("{texture}.GetDimensions({arguments});"));
++        } else {
++            self.line(&format!("{texture}.GetDimensions({mip}, {arguments});"));
++        }
+         self.line(&format!("{place} = {value};"));
+         self.indent -= 1;
+         self.line("}");
+         Ok(())
+     }
+ 
++    /// Renders one `bufinfo` or `sampleinfo`: element count and stride, or
++    /// the number of samples.
++    pub(super) fn count_query(
++        &mut self,
++        place: &str,
++        target_scalar: ScalarType,
++        head: &AluHead,
++        width: usize,
++    ) -> Result<(), Unsupported> {
++        let [resource] = head.bindings.as_slice() else {
++            return Err(Unsupported(format!("{} of the rasterizer", head.opcode.name())));
++        };
++        let index = resource.register.index;
++        let writable = resource.register.file == RegFile::Uav;
++        let name = if writable {
++            self.uav_name(index)
++        } else {
++            self.texture_name(index)
++        };
++        let structured = if writable {
++            &self.declarations.structured_uavs
++        } else {
++            &self.declarations.structured
++        }
++        .iter()
++        .any(|(slot, _)| *slot == index);
++        let samples = head.opcode == Opcode::SampleInfo;
++        let array = self
++            .declarations
++            .resources
++            .iter()
++            .any(|(slot, dimension, _)| *slot == index && *dimension == "texture2dmsarray");
++        let arguments = match (samples, array, structured) {
++            (true, true, _) => "_skip, _skip, _skip, _count",
++            (true, false, _) => "_skip, _skip, _count",
++            (false, _, true) => "_count, _skip",
++            (false, _, false) => "_count",
++        };
++        let real = samples && head.resinfo_return_type != Some(1);
++        let parts: Vec<&str> = resource
++            .lanes
++            .iter()
++            .take(width)
++            .map(|lane| match lane {
++                0 if real => "asuint(float(_count))",
++                0 => "_count",
++                1 if structured => "_skip",
++                _ => "0u",
++            })
++            .collect();
++        let value = if parts.len() == 1 {
++            parts[0].to_owned()
++        } else {
++            format!("uint{}({})", parts.len(), parts.join(", "))
++        };
++        let value = Rendered::atom(value, ScalarType::U32).cast_bare(target_scalar);
++        self.line("{");
++        self.line("    uint _count, _skip;");
++        self.line(&format!("    {name}.GetDimensions({arguments});"));
++        self.line(&format!("    {place} = {value};"));
++        self.line("}");
++        Ok(())
++    }
++
++    /// Renders one atomic operation that returns the old value.
++    pub(super) fn exchange(
++        &mut self,
++        place: &str,
++        target_scalar: ScalarType,
++        head: &AluHead,
++        inner: &[Expr],
++        width: usize,
++        reads: &mut Reads<'a>,
++    ) -> Result<(), Unsupported> {
++        let [target] = head.bindings.as_slice() else {
++            return Err(Unsupported("atomic operation without a target".into()));
++        };
++        let (call, scalar) =
++            self.atomic_call(head.opcode, target.register, inner, Some("_old"), reads)?;
++        let old = if width == 1 {
++            "_old".to_owned()
++        } else {
++            format!("_old.{}", "x".repeat(width))
++        };
++        let value = Rendered::atom(old, scalar).cast_bare(target_scalar);
++        let kind = if scalar == ScalarType::I32 { "int" } else { "uint" };
++        self.line("{");
++        self.line(&format!("    {kind} _old;"));
++        self.line(&format!("    {call};"));
++        self.line(&format!("    {place} = {value};"));
++        self.line("}");
++        Ok(())
++    }
++
++    /// What wraps a read of memory declared `int` where the rest of the
++    /// program expects bits.
++    fn unsigned_read(&self, register: Register) -> (&'static str, &'static str) {
++        if self.memory_type(register) == "int" {
++            ("asuint(", ")")
++        } else {
++            ("", "")
++        }
++    }
++
++    /// One `Interlocked…` call and the type of the memory it works on.
++    pub(super) fn atomic_call(
++        &self,
++        opcode: Opcode,
++        register: Register,
++        inner: &[Expr],
++        old: Option<&str>,
++        reads: &mut Reads<'a>,
++    ) -> Result<(String, ScalarType), Unsupported> {
++        let (name, signed) = match opcode {
++            Opcode::AtomicAnd | Opcode::ImmAtomicAnd => ("And", None),
++            Opcode::AtomicOr | Opcode::ImmAtomicOr => ("Or", None),
++            Opcode::AtomicXor | Opcode::ImmAtomicXor => ("Xor", None),
++            Opcode::AtomicIAdd | Opcode::ImmAtomicIAdd => ("Add", None),
++            Opcode::AtomicIMax | Opcode::ImmAtomicIMax => ("Max", Some(true)),
++            Opcode::AtomicIMin | Opcode::ImmAtomicIMin => ("Min", Some(true)),
++            Opcode::AtomicUMax | Opcode::ImmAtomicUMax => ("Max", Some(false)),
++            Opcode::AtomicUMin | Opcode::ImmAtomicUMin => ("Min", Some(false)),
++            Opcode::AtomicCmpStore => ("CompareStore", None),
++            Opcode::ImmAtomicCmpExch => ("CompareExchange", None),
++            Opcode::ImmAtomicExch => ("Exchange", None),
++            other => return Err(Unsupported(format!("opcode {}", other.name()))),
++        };
++        let index = register.index;
++        let shared = register.file == RegFile::Shared;
++        let structured = if shared {
++            self.declarations
++                .shared
++                .iter()
++                .any(|(slot, stride, _)| *slot == index && *stride != 0)
++        } else {
++            self.declarations
++                .structured_uavs
++                .iter()
++                .any(|(slot, _)| *slot == index)
++        };
++        let raw = !shared && self.declarations.raw_uavs.contains(&index);
++        // The type of the memory picks signed or unsigned order.
++        let memory = if raw && signed == Some(true) {
++            ScalarType::I32
++        } else if (shared || structured) && self.declarations.signed_memory.contains(&register) {
++            ScalarType::I32
++        } else if shared || structured || raw {
++            ScalarType::U32
++        } else {
++            self.declarations
++                .uavs
++                .iter()
++                .find(|(slot, ..)| *slot == index)
++                .map_or(ScalarType::U32, |(_, _, kinds)| match kinds[0] {
++                    dxbc::shex::ReturnType::Sint => ScalarType::I32,
++                    _ => ScalarType::U32,
++                })
++        };
++        if signed.is_some_and(|signed| signed != (memory == ScalarType::I32)) {
++            return Err(Unsupported("atomic order of the other signedness".into()));
++        }
++        let buffer = self.memory_name(register);
++        let mut rest = inner.iter();
++        let mut next = || {
++            rest.next()
++                .ok_or_else(|| Unsupported("atomic operation without an operand".into()))
++        };
++        let address = self.value(next()?, reads, ScalarType::U32)?;
++        let target = if structured {
++            let offset = self
++                .value(next()?, reads, ScalarType::U32)?
++                .cast(ScalarType::U32);
++            let element = address.cast_bare(ScalarType::U32);
++            format!("{buffer}[{element}].value[{offset} >> 2u]")
++        } else if raw {
++            address.cast_bare(ScalarType::U32)
++        } else if shared {
++            format!("{buffer}[{} >> 2u]", address.cast(ScalarType::U32))
++        } else {
++            format!("{buffer}[{}]", address.cast_bare(ScalarType::U32))
++        };
++        let mut arguments = vec![target];
++        for value in rest {
++            arguments.push(self.value(value, reads, memory)?.cast_bare(memory));
++        }
++        if let Some(old) = old {
++            arguments.push(old.to_owned());
++        }
++        let arguments = arguments.join(", ");
++        let text = if raw {
++            format!("{buffer}.Interlocked{name}({arguments})")
++        } else {
++            format!("Interlocked{name}({arguments})")
++        };
++        Ok((text, memory))
++    }
++
+     /// Renders one addressable-file place expression.
+     pub(super) fn memory(
+         &self,

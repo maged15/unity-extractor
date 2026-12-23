@@ -387,7 +387,7 @@ class App:
                 self.tool('ILSpy', 'Good' if il else 'Warn', 'found' if il else 'not found: code stays as DLLs. Install it with: dotnet tool install -g ilspycmd')
             d = self.kept.get('d3dasm') or os.environ.get('D3DASM') or shutil.which('d3dasm') or (HERE / 'shader_rebuild' / 'd3dasm')
             self.found['d3dasm'] = d if Path(d).is_file() else None
-            self.tool('Shader decompiler', 'Good' if self.found['d3dasm'] else 'Warn', 'd3dasm found' if self.found['d3dasm'] else 'd3dasm not found: shaders keep their properties only', None if self.found['d3dasm'] else ('Locate…', self.locate_d3dasm))
+            self.tool('Shader decompiler', 'Good' if self.found['d3dasm'] else 'Warn', 'd3dasm found' if self.found['d3dasm'] else 'd3dasm not found: Direct3D shaders keep their properties only', None if self.found['d3dasm'] else ('Locate…', self.locate_d3dasm))
             self.tool('ffmpeg', 'Good' if shutil.which('ffmpeg') else 'Warn', 'found' if shutil.which('ffmpeg') else 'not found: some sounds cannot be written')
         self.start_recover.state(['!disabled' if ok else 'disabled'])
 

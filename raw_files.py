@@ -195,7 +195,7 @@ def property_list(tree):
 
 def shader(r, sf, pid, f):
     tree = sf.objects[pid].read_typetree()
-    if not r.a.no_shaders and r.d3dasm:
+    if not r.a.no_shaders:
         tool = shader_tools()
         path = r.out / f.rel
         r.w.folder(Path(f.rel).parent)
@@ -241,7 +241,7 @@ def finish(r):
 
 def compute(r, sf, pid, f):
     tree = sf.objects[pid].read_typetree()
-    if not r.a.no_shaders and r.d3dasm:
+    if not r.a.no_shaders:
         shader_tools()
         import rebuild_compute
         r.w.folder(Path(f.rel).parent)
@@ -295,4 +295,4 @@ def prepare(r):
         if tool.D3DASM and Path(tool.D3DASM).exists():
             r.d3dasm = tool._tool_stamp()
         else:
-            r.log('shaders: d3dasm not found (set D3DASM), writing property lists only')
+            r.log('shaders: d3dasm not found (set D3DASM), so Direct3D programs keep only their properties; Vulkan, OpenGL and Metal ones are still translated')

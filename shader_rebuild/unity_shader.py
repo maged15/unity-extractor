@@ -1,10 +1,11 @@
-"""Read a shipped Unity 2022.3 Shader object into passes, variants, programs and parameters.
+"""Read a shipped Shader object into passes, variants, programs and parameters.
 
 A player-built shader keeps its compiled programs in `compressedBlob`: per platform, LZ4 segments
 whose first segment starts with an entry table `u32 count; (u32 offset, u32 length, u32 segment)[]`.
 Two kinds of entry share that table, both opening with the magic 0x0c0a75ba:
 
-  program    magic, gpu program type, requirements, keywords..., then the DXBC container
+  program    magic, gpu program type, four counters, keywords, then the program itself: a DXBC
+             container, OpenGL or Metal text, or packed SPIR-V; then the vertex channels it reads
   parameters magic, then the constant-buffer / binding / texture records that
              `unity_param_blob.parse` decodes (the names Unity strips from the DXBC)
 
@@ -12,6 +13,9 @@ Each pass stage (`progVertex`, `progFragment`, ...) lists its variants in `m_Pla
 (program entry index plus keyword indices) with `m_ParameterBlobIndices` alongside, and hoists the
 parameters every variant shares into `m_CommonParameters`, whose names are indices into the pass's
 `m_NameIndices`. A variant's full parameter set is the common set unioned with its own blob.
+
+A build for several graphics APIs lists the programs of all of them together, told apart by their gpu
+program type. OpenGL and Vulkan keep both stages in one program, listed under the vertex stage.
 """
 from __future__ import annotations
 
@@ -26,7 +30,10 @@ from UnityPy.helpers import CompressionHelper
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import unity_param_blob  # noqa: E402
 
-D3D11 = 4
+D3D11, GLES2, GLES3, METAL, GLCORE, VULKAN = 4, 5, 9, 14, 15, 18
+PLATFORMS = {D3D11: 'Direct3D 11', VULKAN: 'Vulkan', METAL: 'Metal', GLCORE: 'OpenGL', GLES3: 'OpenGL ES 3', GLES2: 'OpenGL ES 2'}      # best source first
+GPU_TYPES = {D3D11: set(range(15, 23)), VULKAN: {25}, METAL: {23, 24}, GLCORE: {6, 7, 8}, GLES3: {2, 3, 4}, GLES2: {5}}
+JOINED = {VULKAN, GLCORE, GLES3, GLES2}             # one program holds every stage
 STAGES = ('progVertex', 'progFragment', 'progGeometry', 'progHull', 'progDomain')
 STAGE_NAMES = {'progVertex': 'vertex', 'progFragment': 'fragment', 'progGeometry': 'geometry',
                'progHull': 'hull', 'progDomain': 'domain'}
@@ -78,10 +85,12 @@ class Variant:
     gpu_type: int
     requirements: int
     params: Parameters
+    program: object = None          # a translated program (cross.py, spirv.py), when it is not Direct3D
+    code: bytes = b''
 
     @property
     def digest(self) -> str:
-        return hashlib.sha256(self.dxbc).hexdigest()
+        return hashlib.sha256(self.dxbc or self.code).hexdigest()
 
 
 def _program_dxbc(entry: bytes) -> bytes:
@@ -92,18 +101,57 @@ def _program_dxbc(entry: bytes) -> bytes:
     return entry[at:at + size]
 
 
-class ShaderBlob:
-    """The decompressed D3D11 program store of one shader object."""
+def program(entry: bytes):
+    """(gpu program type, keywords, code, [(vertex channel, input)]) of a program entry."""
+    version, kind = struct.unpack_from('<2I', entry, 0)
+    at = 20 + 4 * (version >= 201608170)
 
-    def __init__(self, tree: dict):
+    def names():
+        nonlocal at
+        count = struct.unpack_from('<I', entry, at)[0]
+        at += 4
+        out = []
+        for _ in range(count):
+            n = struct.unpack_from('<I', entry, at)[0]
+            out.append(entry[at + 4:at + 4 + n].decode())
+            at += 4 + (n + 3 & ~3)
+        return out
+    keywords = names()
+    if 201806140 <= version < 202012090:
+        keywords += names()
+    size = struct.unpack_from('<I', entry, at)[0]
+    code = entry[at + 4:at + 4 + size]
+    at += 4 + (size + 3 & ~3)
+    channels = []
+    if at + 8 <= len(entry):
+        count = struct.unpack_from('<I', entry, at + 4)[0]
+        if count <= 32 and at + 8 + 8 * count <= len(entry):
+            channels = [struct.unpack_from('<2I', entry, at + 8 + 8 * i) for i in range(count)]
+    return kind, keywords, code, channels
+
+
+def platforms(tree: dict) -> list[int]:
+    """The graphics APIs this shader has programs for, the best source first."""
+    return [p for p in PLATFORMS if p in tree['platforms']]
+
+
+def _list(x):
+    return x if isinstance(x, list) else [x]
+
+
+class ShaderBlob:
+    """The decompressed program store of one shader object for one graphics API."""
+
+    def __init__(self, tree: dict, platform: int = D3D11):
         try:
-            p = tree['platforms'].index(D3D11)
+            p = tree['platforms'].index(platform)
         except ValueError:
-            raise ValueError('shader has no D3D11 programs') from None
+            raise ValueError(f'shader has no {PLATFORMS.get(platform, platform)} programs') from None
+        self.platform = platform
         packed = bytes(tree['compressedBlob'])
         self.segments = []
-        for off, clen, dlen in zip(tree['offsets'][p], tree['compressedLengths'][p],
-                                   tree['decompressedLengths'][p]):
+        for off, clen, dlen in zip(_list(tree['offsets'][p]), _list(tree['compressedLengths'][p]),
+                                   _list(tree['decompressedLengths'][p])):
             self.segments.append(CompressionHelper.decompress_lz4(packed[off:off + clen], dlen))
         table = self.segments[0]
         count = struct.unpack_from('<I', table, 0)[0]
@@ -136,7 +184,10 @@ def _common(stage: dict, names: dict) -> Parameters:
         for p in cb['m_MatrixParams']:
             q = param(p, True)
             buf.params[q.name] = q
-        buf.structs = cb.get('m_StructParams', [])
+        for st in cb.get('m_StructParams', []):
+            members = [(param(q, m)) for m, key in ((False, 'm_VectorParams'), (True, 'm_MatrixParams')) for q in st.get(key, st.get(key.replace('Params', 'Members'), []))]
+            buf.structs.append(dict(name=names[st['m_NameIndex']], index=st['m_Index'], array_size=st['m_ArraySize'], size=st['m_StructSize'],
+                                    params=[dict(name=q.name, index=q.offset, rows=q.rows, cols=q.cols, array_size=q.array, is_matrix=q.matrix, param_type={v: k for k, v in PARAM_TYPES.items()}[q.kind]) for q in members]))
         out.buffers[buf.name] = buf
     for b in cp['m_ConstantBufferBindings']:
         out.bindings[names[b['m_NameIndex']]] = b['m_Index']
@@ -181,21 +232,49 @@ def _merge_blob(base: Parameters, blob: dict) -> Parameters:
 
 
 def stage_variants(blob: ShaderBlob, pass_tree: dict, stage_name: str, keyword_names: list) -> list[Variant]:
-    """Every shipped variant of one pass stage (tiers merged; GHPC ships a single tier list)."""
-    stage = pass_tree[stage_name]
+    """Every shipped variant of one pass stage for the blob's graphics API (tiers merged)."""
+    joined = blob.platform in JOINED
+    if joined and stage_name not in ('progVertex', 'progFragment'):
+        return []
+    stage = pass_tree['progVertex' if joined else stage_name]
     names = _names(pass_tree)
     common = _common(stage, names)
     variants = []
     for tier, programs in enumerate(stage['m_PlayerSubPrograms']):
         param_indices = stage['m_ParameterBlobIndices'][tier] if stage['m_ParameterBlobIndices'] else []
         for i, sub in enumerate(programs):
+            if sub['m_GpuProgramType'] not in GPU_TYPES[blob.platform]:
+                continue
             params = common
             if i < len(param_indices):
                 parsed = unity_param_blob.parse(blob.entry(param_indices[i]), strict=True)
                 params = _merge_blob(common, parsed)
-            variants.append(Variant(
-                keywords=frozenset(keyword_names[k] for k in sub['m_KeywordIndices']),
-                dxbc=_program_dxbc(blob.entry(sub['m_BlobIndex'])),
-                gpu_type=sub['m_GpuProgramType'], requirements=sub['m_ShaderRequirements'],
-                params=params))
+            keywords = frozenset(keyword_names[k] for k in sub['m_KeywordIndices'])
+            entry = blob.entry(sub['m_BlobIndex'])
+            if blob.platform == D3D11:
+                variants.append(Variant(keywords=keywords, dxbc=_program_dxbc(entry), gpu_type=sub['m_GpuProgramType'],
+                                        requirements=sub['m_ShaderRequirements'], params=params))
+                continue
+            stages, code = translated(blob, sub['m_BlobIndex'], entry, param_indices[i] if i < len(param_indices) else -1, params, stage_name)
+            if STAGE_NAMES[stage_name] in stages:
+                variants.append(Variant(keywords=keywords, dxbc=b'', gpu_type=sub['m_GpuProgramType'], requirements=sub['m_ShaderRequirements'],
+                                        params=params, program=stages[STAGE_NAMES[stage_name]], code=code))
     return variants
+
+
+def translated(blob: ShaderBlob, index: int, entry: bytes, param_index: int, params: Parameters, stage_name: str):
+    """({stage: program}, code) of a program that is not Direct3D."""
+    import cross
+    import spirv
+    key = (index, param_index, stage_name if blob.platform == METAL else '')
+    store = blob.__dict__.setdefault('programs', {})
+    if key not in store:
+        _, _, code, channels = program(entry)
+        if blob.platform == VULKAN:
+            stages = spirv.vulkan(code, params, channels)
+        elif blob.platform == METAL:
+            stages = {STAGE_NAMES[stage_name]: cross.Metal(code.decode('latin1'), STAGE_NAMES[stage_name])}
+        else:
+            stages = cross.opengl(code.decode('latin1'))
+        store[key] = stages, code
+    return store[key]
