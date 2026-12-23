@@ -430,7 +430,7 @@ class ThreeWay:
         self.keep_used(deleted)
         problems = self.check()
         report = {'files': {k: v for k, v in count.items() if k != 'removed files'}, 'removed files': self.removed, 'objects': dict(self.stats), 'to look at': dict(self.notes), 'broken links': problems}
-        (self.work / 'update-report.json').write_text(json.dumps(report, indent=1, ensure_ascii=False))
+        (self.work / 'update-report.json').write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding='utf-8')
         count['removed files'] = sum(not r.endswith('.meta') for r in self.removed)
         self.log(', '.join(f'{v} {k}' for k, v in count.items() if v) or 'nothing to change')
         for k, v in self.notes.items():

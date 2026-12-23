@@ -97,7 +97,7 @@ class Recover:
         self.folders = {f.lower(): f for f in ('Assets', 'Assets/Editor', 'Assets/Plugins', 'Assets/Resources', 'Assets/Scripts', 'Assets/StreamingAssets')}
         self.h, self.script_refs, self.words, self.field_names = {}, {}, {}, {}
         self.missing, self.stats, self.notes = collections.Counter(), collections.Counter(), collections.defaultdict(list)
-        self.overrides = {k.lower(): v for k, v in json.loads(Path(a.paths).read_text()).items()} if a.paths else {}
+        self.overrides = {k.lower(): v for k, v in json.loads(Path(a.paths).read_text(encoding='utf-8-sig')).items()} if a.paths else {}
         self.names = ef.PathNames()
         self.skip_plugins = {x.strip().lower() for x in (a.skip_plugins or '').split(',') if x.strip()}
 
@@ -674,7 +674,7 @@ class Recover:
         self.code = None
         if self.managed:
             self.code = scripts.Scripts(self.managed, self.b.side.generator, monos, self.w, scripts.find_editor(self.version, self.a.editor), self.a.scripts,
-                                        json.loads(Path(self.a.manifest).read_text())['dependencies'] if self.a.manifest else None, self.log)
+                                        json.loads(Path(self.a.manifest).read_text(encoding='utf-8-sig'))['dependencies'] if self.a.manifest else None, self.log)
             self.code.names = game_settings.product(self.b)
             self.code.run(self.version)
         self.step(0.3, 'Finding prefabs and shaders')
@@ -702,7 +702,7 @@ class Recover:
             r['methods recovered from machine code'] = {a: m for a, m in sorted(self.methods.items()) if not self.code or self.code.fate.get(a) in ('source', 'library')}
             r['methods in all'] = count = methods(self.methods, self.code.fate if self.code else {})
             self.log('Il2Cpp: ' + '; '.join(f'{text} {good} of {good + bad} methods recovered' for text, (good, bad) in count.items() if good + bad))
-        (self.out / 'recovery-report.json').write_text(json.dumps(r, indent=1, ensure_ascii=False))
+        (self.out / 'recovery-report.json').write_text(json.dumps(r, indent=1, ensure_ascii=False), encoding='utf-8')
         self.log('written: ' + ', '.join(f'{v} {k}' for k, v in r['written'].items()))
         for k, v in r['problems'].items():
             self.log(f'{len(v)} x {k}, e.g. {str(v[0])[:220]}')

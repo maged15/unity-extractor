@@ -105,7 +105,7 @@ class Writer:
         else:
             p.write_bytes(data)
         if meta:
-            Path(f'{p}.meta').write_text(meta, newline='\n')
+            Path(f'{p}.meta').write_text(meta, encoding='utf-8', newline='\n')
 
     def folder(self, rel):
         rel = Path(rel)
@@ -114,5 +114,5 @@ class Writer:
             self.folders.add(rel)
             m = self.root / f'{rel}.meta'
             if not m.exists():
-                m.write_text(default(guid_for(str(rel)), True), newline='\n')
+                m.write_text(default(guid_for(str(rel)), True), encoding='utf-8', newline='\n')
             rel = rel.parent

@@ -62,7 +62,7 @@ EXTENSION = {'TextAsset': text_ext, 'Font': font_ext, 'AudioClip': audio_ext, 'V
 
 # ---- sound --------------------------------------------------------------------------------------
 # sample rate/channels/CRC32 of the Vorbis setup header -> the import quality that makes Unity write it, measured by importing noise with every setting
-QUALITY = json.loads(Path(__file__).with_name('vorbis_quality.json').read_text())
+QUALITY = json.loads(Path(__file__).with_name('vorbis_quality.json').read_text(encoding='utf-8'))
 
 
 def make_setups(wanted):
@@ -213,9 +213,9 @@ def shader(r, sf, pid, f):
                     raise
                 r.notes['shader variants of another copy left out'].append(f"{tree['m_ParsedForm']['m_Name']}: {type(e).__name__} {str(e)[:160]}")
                 entry = tool.rebuild(tree, path, r.out / 'Assets', r.d3dasm, visible=visible)
-            Path(f'{path}.meta').write_text(pf.shader(f.guid), newline='\n')
+            Path(f'{path}.meta').write_text(pf.shader(f.guid), encoding='utf-8', newline='\n')
             (r.out / '.unity-extractor/shaders').mkdir(parents=True, exist_ok=True)
-            (r.out / f'.unity-extractor/shaders/{f.guid}.json').write_text(json.dumps({**entry, 'guid': f.guid}))
+            (r.out / f'.unity-extractor/shaders/{f.guid}.json').write_text(json.dumps({**entry, 'guid': f.guid}), encoding='utf-8')
             r.stats['shader programs decompiled'] += entry['programs']
             return
         except Exception as e:  # noqa: BLE001
@@ -241,14 +241,14 @@ def finish(r):
     """After the workers: one list of the shipped shader variants, and the build step that keeps to it."""
     found = sorted((r.out / '.unity-extractor/shaders').glob('*.json')) if (r.out / '.unity-extractor/shaders').is_dir() else []
     if found:
-        shaders = [json.loads(p.read_text()) for p in found]
+        shaders = [json.loads(p.read_text(encoding='utf-8')) for p in found]
         home = 'Assets/Editor/UnityExtractor'
         r.w.put(f'{home}/shipped-variants.json', json.dumps({'shaders': shaders}, indent=0), pf.text_asset(pf.guid_for(f'{home}/shipped-variants.json')))
         svc, at = collection(shaders), 'Assets/Resources/ShippedShaderVariants.shadervariants'        # in Resources: a build only compiles what it can reach
         if svc:
             r.w.put(at, svc, pf.native(pf.guid_for(at), 20000000))
         for name in ('ShippedShaderVariants.cs', 'ShaderPrograms.cs'):
-            r.w.put(f'{home}/{name}', (Path(__file__).resolve().parent / 'editor' / name).read_text(), pf.script(pf.guid_for(f'{home}/{name}')))
+            r.w.put(f'{home}/{name}', (Path(__file__).resolve().parent / 'editor' / name).read_text(encoding='utf-8'), pf.script(pf.guid_for(f'{home}/{name}')))
 
 
 def compute(r, sf, pid, f):
@@ -259,7 +259,7 @@ def compute(r, sf, pid, f):
         r.w.folder(Path(f.rel).parent)
         try:
             got = rebuild_compute.rebuild_compute(tree, r.out / f.rel, r.out / 'Assets', r.d3dasm)
-            Path(f'{r.out / f.rel}.meta').write_text(pf.compute(f.guid), newline='\n')
+            Path(f'{r.out / f.rel}.meta').write_text(pf.compute(f.guid), encoding='utf-8', newline='\n')
             r.stats['compute programs decompiled'] += got['programs']
             return
         except Exception as e:  # noqa: BLE001

@@ -166,7 +166,7 @@ def write(r):
 def written_by_packages(project):
     """Streaming files that a package adds to every build itself: with the same file in the project, Unity refuses to build."""
     f = project / 'Packages/manifest.json'
-    names = json.loads(f.read_text())['dependencies'] if f.exists() else ()
+    names = json.loads(f.read_text(encoding='utf-8-sig'))['dependencies'] if f.exists() else ()
     return {'UnityServicesProjectConfiguration.json'} if any(n.startswith('com.unity.services.') for n in names) else set()
 
 
@@ -180,7 +180,7 @@ def loose(r):
             to = f'Assets/StreamingAssets/{rel}'
             w.folder(Path(to).parent)
             shutil.copyfile(f, w.root / to)
-            Path(f'{w.root / to}.meta').write_text(pf.default(pf.guid_for(to)), newline='\n')
+            Path(f'{w.root / to}.meta').write_text(pf.default(pf.guid_for(to)), encoding='utf-8', newline='\n')
             r.stats['streaming files'] += 1
     plugins = data / 'Plugins'
     for f in sorted(plugins.rglob('*')) if plugins.exists() else ():
@@ -191,7 +191,7 @@ def loose(r):
         w.folder(Path(to).parent)
         shutil.copyfile(f, w.root / to)
         g = pf.guid_for(to)
-        Path(f'{w.root / to}.meta').write_text(pf.native_library(g, 'x86' if rel.parts[0] == 'x86' else 'x86_64') if f.suffix == '.dll' else pf.default(g), newline='\n')
+        Path(f'{w.root / to}.meta').write_text(pf.native_library(g, 'x86' if rel.parts[0] == 'x86' else 'x86_64') if f.suffix == '.dll' else pf.default(g), encoding='utf-8', newline='\n')
         r.stats['native plugins'] += 1
     if r.catalog:
         rows = {(c.get('project'), c['address'], c['group'], '|'.join(c['labels']), c['guid']) for c in r.catalog if c.get('project')}
