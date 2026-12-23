@@ -46,7 +46,8 @@ class Scripts:
 
     # ---- which assembly comes from where -------------------------------------------------------
     def sort_out(self):
-        owner = {a: p for p, v in self.table.items() for a in v['assemblies']}
+        # a package may add files to an assembly of another one; its entry for that assembly is empty then
+        owner = {a: p for full in (False, True) for p, v in self.table.items() for a, c in v['assemblies'].items() if bool(c) == full}
         lib = {d: p for p, v in self.table.items() for d in v['libraries']}
         jit = set()
         if self.editor:
@@ -80,7 +81,7 @@ class Scripts:
             if f.exists():
                 recommended = json.loads(f.read_text())['packages']
         for p in self.packages:
-            whole = all(used[a] <= self.table[p]['assemblies'][a].keys() for a in self.table[p]['assemblies'])
+            whole = all(used[a] <= c.keys() for a, c in self.table[p]['assemblies'].items() if c)
             v = self.versions.get(p) or (self.table[p].get('source') or self.table[p]['version'] if whole else None) or recommended.get(p, {}).get('version') or self.table[p]['version']
             self.packages[p] = v
         # a package that another one brings in keeps the version that one asks for, unless it needs a newer one

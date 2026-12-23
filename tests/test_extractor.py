@@ -234,6 +234,22 @@ class Work(unittest.TestCase):
             update.work_folder(root / 'new', project)                          # and again, to carry on
 
 
+class Packages(unittest.TestCase):
+    def test_an_assembly_shared_by_two_packages(self):
+        import scripts
+        with tempfile.TemporaryDirectory() as d:
+            for a in ('Main', 'Shared'):
+                (Path(d) / f'{a}.dll').write_bytes(b'')
+            s = scripts.Scripts.__new__(scripts.Scripts)
+            s.table = {'a.base': {'version': '1.0', 'needs': {}, 'libraries': {}, 'assemblies': {'Shared': {'N.X': ''}}},
+                       'b.extra': {'version': '2.12', 'needs': {}, 'libraries': {}, 'assemblies': {'Main': {'N.Y': ''}, 'Shared': {}}}}
+            s.editor, s.managed, s.versions, s.fate, s.why, s.packages = None, Path(d), {}, {}, {}, {}
+            s.monos = [('Main', 'N', 'Y', None), ('Shared', 'N', 'X', None)]
+            s.sort_out()
+            self.assertEqual(s.packages, {'a.base': '1.0', 'b.extra': '2.12'})
+            self.assertEqual(s.fate, {'Main': 'package', 'Shared': 'package'})
+
+
 class Buffers(unittest.TestCase):
     def test_buffers_become_plain_variables_on_opengl_only(self):
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'shader_rebuild'))
