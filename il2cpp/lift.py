@@ -3327,7 +3327,9 @@ class Lifter:
             if e.t is None or not self.s.derives(e.t, Type('def', 'System.Exception', self.p.find['System.Exception'])):
                 raise Unknown(f'raising something unknown ({e.op})')
             self.b.term = ('throw', e)
-            self.emit(E('throw', (e,), 0))
+            q = self.emit(E('throw', (e,), 0))
+            if isc(real(arg[1]), 0):                                # a `throw` names the method it is in; passing one on names none
+                self.rethrows.add(q)
             return None
         elif self.r.ends_here(a) and self.r.error(a) in self.p.find:
             self.b.term = ('fail', self.r.error(a))
@@ -3464,6 +3466,7 @@ class Lifter:
             self.b.defs['rax'] = self.fresh = E('thrown', (), 64)
         elif role is None and self.r.ends_here(a) and self.r.error(a) is None and x.t is not None and self.s.reference(x.t):
             self.runtime('raise', a)
+            self.rethrows.add(self.b.stmts[-1])                      # not the function `throw` calls: it passes an exception on
         elif name == '__cxa_rethrow' or name == '__cxa_throw' and x.op == 'thrown':
             self.b.term = ('rethrow',)
         else:

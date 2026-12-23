@@ -41,6 +41,7 @@ class X64(Lifter):
         a, end = self.start, self.p.end_of(self.start)
         code = self.r.code(a)
         self.trys, guard = [], guards.of(self.p.l, self.r, a)
+        self.rethrows = set()                                           # raises that keep where the exception came from: not ones the source wrote
         self.guard, self.stores = guard, []
         if guard:
             code = [*code, *guard.code]

@@ -1,6 +1,7 @@
 """IL for lifted methods. Whatever cannot be expressed raises Unknown and the method says so instead of having a body."""
 import collections, gc, struct
 
+import finals
 import guards
 import machine as mc
 from assembly import PROPERTIES, packed
@@ -10,6 +11,7 @@ from native import Border
 from shapes import BYTES, NULL, RANGE, SIGNED, TooLong, Unknown
 
 RUNTIME = {'kfield', 'rgctx', 'objklass', 'ancestor', 'klass', 'helper', 'helped', 'code', 'statics'}
+FINALLY = 'finally'
 STATEMENTS = {'caught', 'check', 'load', 'store', 'call', 'either', 'newobj', 'newarr', 'len', 'box', 'boxed', 'as', 'cast', 'throw', 'new', 'begin', 'helper', 'helped'}
 EFFECTS = STATEMENTS - {'caught', 'load', 'len', 'helped', 'as'}
 HAPPENS = {'call', 'either', 'store', 'newobj', 'throw'}                             # what else can be noticed from outside
@@ -39,6 +41,7 @@ class Writer:
         self.asm, self.x, self.p, self.m, self.s, self.rec = asm, lifted, lifted.p, lifted.m, lifted.s, recovery
         self.items, self.locals, self.home, self.labels = [], [], {}, 0
         self.temps, self.numbers, self.held = {}, set(), []
+        self.finals, self.seek_finals = {}, True
 
     # ---- output --------------------------------------------------------------------------------
     def op(self, code, operand=b''):
@@ -111,6 +114,7 @@ class Writer:
         self.rewrite()
         self.merge_tests()
         self.collapse()
+        self.finals = finals.Finals(self).run() if self.seek_finals else {}
         live, todo = {self.blocks[0].index}, [self.blocks[0]]
         while todo:
             for n in self.x.targets(todo.pop()):
@@ -1758,6 +1762,9 @@ class Writer:
         self.clauses, self.places, self.handlers, self.hidden = [], {}, {}, set()
         live = {b.index: b for b in self.blocks}
         self.trys = [t for t in self.x.trys if t.begin.index in live and t.begin.term[0] == 'try']
+        for t, body in self.finals.items():
+            if body is None:                                             # a finally block that does nothing is not written at all
+                self.blocks = [b for b in self.blocks if b is not t.hand]
         if not self.trys:
             return
         ups = {b: [] for b in self.blocks}
@@ -1769,6 +1776,10 @@ class Writer:
         for t in self.trys:
             areas.append((t, 0, {b for b in t.body if b.index in live}))
         for t in self.trys:
+            if t in self.finals:
+                self.handlers[t] = [(FINALLY, None, t.hand)]
+                areas.append((t, 1, {b for b in self.finals[t] if b.index in live}))
+                continue
             rows, b = [], t.hand
             chain = [b]
             ways = list(dict.fromkeys(b.term[1])) if b.term[0] == 'landing' else [b.term[1]]
@@ -1892,7 +1903,7 @@ class Writer:
                     add((*around, (t, n + 1)))
                 out.append(lambda marks, d=d: self.mark(d))
                 rows.append((kind, c, d))
-            out.append(lambda marks: self.clauses.extend((0, a, z, c, d, self.asm.number(self.asm.token(self.kind(t, kind)))) for kind, c, d in rows))
+            out.append(lambda marks: self.clauses.extend((2, a, z, c, d, 0) if kind is FINALLY else (0, a, z, c, d, self.asm.number(self.asm.token(self.kind(t, kind)))) for kind, c, d in rows))
         add(())
         return out
 
@@ -1905,6 +1916,9 @@ class Writer:
     def arrive(self, t, kind, before, b, label, marks, around, n):
         """The start of a handler: the exception is on the stack."""
         self.mark(label)
+        if kind is FINALLY:
+            self.jump(0x38, marks[b.index])                             # its blocks need not be written in the order they run
+            return
         e = next((s for s in t.hand.stmts if s.op == 'caught'), None)
         if e is not None and id(e) in self.home:
             self.stloc(self.home[id(e)])
@@ -1968,6 +1982,10 @@ class Writer:
                 self.jump(0xdd, self.over)
             else:
                 self.op(0x2a)
+        elif t[0] == 'endfinally':
+            if not self.place(b) or self.place(b)[-1][0] not in self.finals or not self.place(b)[-1][1]:
+                raise Unknown('the end of a finally block inside another block')
+            self.op(0xdc)
         elif t[0] == 'rethrow':
             if self.inmost(b) is None:
                 raise Unknown('an exception passed on outside of its handler')
@@ -2122,14 +2140,8 @@ class Recovery:
         for again, plain, opening in ((a, p, o) for a in (False, True) for p, o in ((False, False), (True, False), (False, True), (True, True))):
             if plain and not homes or opening and not opaque or again and not insist:    # again: only when nothing else was left to try
                 continue
-            x = self.last = self.machine(self.p, self.s, self.r)
-            x.insist = again
             try:
-                x.lift(k, i, plain, opening)                            # plain: a place on the stack is only sometimes a struct; opening: helpers without a name are read in place
-                asm.banned = {t.name for t in x.solid}
-                w = Writer(asm, x, self)
-                got, x.numbers = w.write(), w.numbers
-                return got
+                return self.written(asm, k, i, plain, opening, again)
             except TooLong:
                 raise
             except Unknown as e:
@@ -2138,6 +2150,21 @@ class Recovery:
                 homes, opaque = bool(x.homes) if not plain else homes, opaque or bool(x.opaque)
                 insist = insist or hasattr(e, 'ways')
         raise first
+
+    def written(self, asm, k, i, plain, opening, again):
+        for seek in (True, False):                                      # a finally block that cannot be written is a handler as before
+            x = self.last = self.machine(self.p, self.s, self.r)
+            x.insist = again
+            x.lift(k, i, plain, opening)                                # plain: a place on the stack is only sometimes a struct; opening: helpers without a name are read in place
+            asm.banned = {t.name for t in x.solid}
+            w = Writer(asm, x, self)
+            w.seek_finals = seek
+            try:
+                got, x.numbers = w.write(), w.numbers
+                return got
+            except Unknown:
+                if not getattr(w, 'finals', None):
+                    raise
 
     def give_up(self, asm, k, reason):
         self.bad[k] = reason

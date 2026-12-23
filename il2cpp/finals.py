@@ -1,0 +1,473 @@
+"""Finally blocks. Il2Cpp makes them of a handler that takes every exception without asking for its type, runs the
+block and passes the exception on; the ways out of the try block run the same code, shared with the handler or copied.
+A catch block that was written by hand always asks for the type first, so the two cannot be mistaken."""
+import guards
+from machine import E, isc, real
+from shapes import Unknown
+
+# statements that are not there to make a value: every way through a finally block makes the same ones
+DONE = ('call', 'either', 'store', 'newobj', 'newarr', 'throw', 'box', 'boxed', 'cast', 'new', 'begin', 'check', 'helper')
+MADE = {'newobj', 'newarr', 'box', 'boxed', 'new'}                       # never null
+
+
+class No(Exception):
+    """Not a finally block, or not one that can be shown to be."""
+
+
+class At:
+    """A place on one way through the code, with the block each block on the way was entered from."""
+    def __init__(self, b, i=0, came=None):
+        self.b, self.i, self.came = b, i, came or {}
+
+    def on(self, i):
+        return At(self.b, i, self.came)
+
+    def to(self, n):
+        return At(n, 0, {**self.came, n: self.b})
+
+
+def value(v, came):
+    """What a merge is on one way."""
+    v, seen = real(v), set()
+    while v.op == 'phi' and v.block in came and id(v) not in seen:
+        seen.add(id(v))
+        got = [x for q, x in v.a['args'] if q is came[v.block]]
+        if len(got) != 1:
+            break
+        v = real(got[0])
+    return v
+
+
+def against_zero(c, came):
+    """(value, True when the condition holds for other than zero) of a test against zero."""
+    c, side = real(c), True
+    while c.op == 'not':
+        c, side = real(c.a[0]), not side
+    if c.op == 'cmp' and c.a[0] in ('eq', 'ne') and isc(real(c.a[2]), 0):
+        return value(c.a[1], came), side == (c.a[0] == 'ne')
+    return None, None
+
+
+class Finally:
+    def __init__(self, w, t):
+        self.w, self.x, self.t = w, w.x, t
+        self.body, self.tests, self.ends, self.acts = set(), {}, {}, False
+
+    def caught(self, v):
+        return v is not None and v.op == 'caught' and v.a[0] is self.t
+
+    # ---- what runs when an exception arrives ----------------------------------------------------
+    def handler(self):
+        """The blocks of the handler; on its way the exception is there, and every way ends in passing it on."""
+        todo = [At(self.t.hand, 0, {self.t.hand: self.t.begin})]
+        while todo:
+            at = todo.pop()
+            b = at.b
+            if b in self.body:
+                continue
+            self.body.add(b)
+            if len(self.body) > 60:
+                raise No
+            end = next((q for q in b.stmts if q.op == 'throw' and q in self.x.rethrows and self.caught(value(q.a[0], at.came))), None)
+            if end is not None:
+                if end is not b.stmts[-1]:
+                    raise No
+                self.ends[b] = end
+                self.acts = self.acts or any(q.op in DONE for q in b.stmts[:-1])
+                continue
+            self.acts = self.acts or any(q.op in DONE for q in b.stmts)
+            kind = b.term[0]
+            if kind == 'if':
+                c = real(b.term[1])
+                v, other = against_zero(c, at.came)
+                if self.caught(v):
+                    self.tests[b] = b.term[2 if other else 3]
+                    todo.append(at.to(self.tests[b]))
+                    continue
+                if any(self.caught(value(q, at.came)) for q in self.w.inside(c)):
+                    raise No                                                # it asks what the exception is: a catch block
+                todo += [at.to(n) for n in b.term[2:4]]
+            elif kind == 'jump':
+                todo.append(at.to(b.term[1]))
+            elif kind == 'landing':
+                todo += [at.to(n) for n in b.term[1]]
+            elif kind == 'fail':
+                self.acts = True
+            else:
+                raise No
+        if not self.ends or self.body & self.t.body:
+            raise No
+
+    # ---- the ways out of the try block ----------------------------------------------------------
+    def step(self, at, normal=False, path=None):
+        """(what comes next on a way, where it is): a statement, a branch or an end."""
+        seen = set()
+        while True:
+            b = at.b
+            for i in range(at.i, len(b.stmts)):
+                if b.stmts[i].op in DONE:
+                    return b.stmts[i], at.on(i)
+            if b in seen:
+                raise No
+            seen.add(b)
+            kind = b.term[0]
+            if kind == 'jump':
+                at = at.to(b.term[1])
+            elif kind == 'if' and normal and self.constant(b.term[1], at.came) is not None:
+                at = at.to(b.term[2 if self.constant(b.term[1], at.came) else 3])
+            elif kind in ('if', 'fail'):
+                return kind, at.on(len(b.stmts))
+            else:
+                raise No
+            if path is not None:
+                path.append(at)
+
+    @staticmethod
+    def constant(c, came):
+        v, other = against_zero(c, came)
+        return (v.a != 0) == other if v is not None and v.op == 'const' else None
+
+    def same(self, a, b, ca, cb, made):
+        """True when two values, one on the handler's way and one on another, are provably one."""
+        if not isinstance(a, E) or not isinstance(b, E):
+            if isinstance(a, (tuple, list)):
+                return isinstance(b, (tuple, list)) and len(a) == len(b) and all(self.same(x, y, ca, cb, made) for x, y in zip(a, b))
+            return not isinstance(b, E) and a == b
+        a, b = value(a, ca), value(b, cb)
+        if a is b:
+            return True
+        if a in made:
+            return made[a] is b
+        if a.op != b.op or a.w != b.w or a.f != b.f or a.op in DONE or a.op in ('phi', 'caught'):
+            return False
+        return a.t == b.t and self.same(a.a, b.a, ca, cb, made)
+
+    def certain(self, v, at):
+        """True when a value cannot be null at a place: it was just made, or something was already done with it."""
+        if v.op in MADE:
+            return True
+        b, i = at.b, at.i
+        while True:
+            for q in b.stmts[:i]:
+                if q.op == 'call' and q.a[3] and not self.w.m.methods[q.a[0]].flags & 0x10 and value(q.a[3][0], at.came) is v:
+                    return True
+                if q.op in ('load', 'store') and q.a[0] == 'obj' and value(q.a[1], at.came) is v:
+                    return True
+            up = self.up.get(b, b)
+            if up is b:
+                return False
+            b, i = up, len(up.stmts)
+
+    def walk(self, n, p):
+        """Run the handler and one way out of the try block side by side: (where the other begins to differ from the try block, where it goes on)."""
+        cut, ends, seen, path, budget = [], [], set(), [], [200]
+        start = At(n, 0, {n: p})
+        path.append(start)
+
+        def consume(at):
+            if not cut:
+                cut.append(('stmt', at))
+
+        def follow(e, o, made):
+            budget[0] -= 1
+            if budget[0] < 0:
+                raise No
+            key = (e.b, e.i, o.b, o.i)
+            if key in seen:
+                return
+            seen.add(key)
+            what, e = self.step(e)
+            if what is self.ends.get(e.b):
+                for _ in range(8):                                          # the test of the exception, where the way still has it
+                    q = o
+                    while q.i >= len(q.b.stmts) and q.b.term[0] == 'jump' and q.b not in self.tests:
+                        q = q.to(q.b.term[1])
+                        path.append(q)
+                    if q.b not in self.tests or any(s.op in DONE for s in q.b.stmts[q.i:]) or self.constant(q.b.term[1], q.came) is None:
+                        break
+                    o = q.to(q.b.term[2 if self.constant(q.b.term[1], q.came) else 3])
+                    path.append(o)
+                ends.append(o)
+                return
+            if what == 'if' and e.b in self.tests:
+                q = o
+                while q.i >= len(q.b.stmts) and q.b.term[0] == 'jump' and q.b is not e.b:
+                    q = q.to(q.b.term[1])
+                    path.append(q)
+                if q.b is e.b and self.constant(q.b.term[1], q.came) is not None:
+                    o = q.to(q.b.term[2 if self.constant(q.b.term[1], q.came) else 3])
+                    path.append(o)
+                follow(e.to(self.tests[e.b]), o, made)
+                return
+            if isinstance(what, E):
+                got, o = self.step(o, True, path)
+                while not cut and isinstance(got, E) and got.op == 'store' and not self.alike(what, got, e, o, made):
+                    got, o = self.step(o.on(o.i + 1), True, path)           # a store that stays in the try block
+                if not isinstance(got, E) or not self.alike(what, got, e, o, made):
+                    raise No
+                consume(o)
+                follow(e.on(e.i + 1), o.on(o.i + 1), {**made, what: got})
+                return
+            c = real(e.b.term[1]) if what == 'if' else None
+            try:
+                got, q = self.step(o, True, path)
+            except No:
+                if c is None:
+                    raise
+                got = None
+            if what == 'fail':
+                if got != 'fail' or q.b.term[1] != e.b.term[1]:
+                    raise No
+                return
+            if got == 'if':
+                d, flip = real(q.b.term[1]), False
+                if not self.same(c, d, e.came, q.came, made):
+                    a, x = against_zero(c, e.came)
+                    b, y = against_zero(d, q.came)
+                    if a is None or b is None or not self.same(a, b, e.came, q.came, made):
+                        d = None
+                    flip = x != y
+                if d is not None:
+                    consume(q)
+                    follow(e.to(e.b.term[2]), q.to(q.b.term[3 if flip else 2]), made)
+                    follow(e.to(e.b.term[3]), q.to(q.b.term[2 if flip else 3]), made)
+                    return
+            v, other = against_zero(c, e.came)                              # the other way was spared a test: what it asks is certain there
+            if v is None or not self.certain(made.get(v, v), o):
+                raise No
+            follow(e.to(e.b.term[2 if other else 3]), o, made)
+
+        follow(At(self.t.hand, 0, {self.t.hand: self.t.begin}), start, {})
+        if not ends:
+            raise No
+
+        def onward(a):
+            while a.i >= len(a.b.stmts) and a.b.term[0] == 'jump' and len(a.b.stmts) == 0:
+                a = a.to(a.b.term[1])
+            return a
+        ends = [onward(a) for a in ends]
+        if len({(a.b, a.i) for a in ends}) != 1:
+            raise No
+        end = ends[0]
+        if len(ends) > 1 and any(not self.agree(end.b, a.came.get(end.b), end.came.get(end.b)) for a in ends):
+            raise No
+        # the way is its own up to the first thing it does for the finally block, or up to where it runs into the handler's code
+        for a in [*path, None]:
+            if a is not None and a.b in self.body:                    # it runs into the handler's code
+                return ('edge', At(a.came[a.b], 0, a.came), a.b), path[:path.index(a)], end
+            if cut and a is not None and a.b is cut[0][1].b:
+                return cut[0], path[:path.index(a) + 1], end
+        if cut:
+            return cut[0], path, end
+        if self.acts:
+            raise No
+        return None, [], end
+
+    def alike(self, s, t, e, o, made):
+        return s.op == t.op and s.w == t.w and s.t == t.t and self.same(s.a, t.a, e.came, o.came, made)
+
+    def agree(self, b, p, q):
+        return all(real(dict(v.a['args']).get(p, v)) is real(dict(v.a['args']).get(q, v)) for v in self.w.merges.get(b, ()))
+
+    def find(self):
+        """The ways out: [(cut, where to go on)], and the blocks that stay part of the try block for them."""
+        t = self.t
+        inside = {b for b in t.body if b in self.up}
+        ways, stay = [], set()
+        todo = [(p, n) for p in inside for n in dict.fromkeys(self.x.targets(p)) if n not in inside]
+        done = set()
+        while todo:
+            p, n = todo.pop()
+            if (p, n) in done or n in inside:
+                continue
+            done.add((p, n))
+            try:
+                cut, path, end = self.walk(n, p)
+            except No:
+                if n in self.body or n.kind or any(q.op in DONE and q.op != 'store' for q in n.stmts) or n.term[0] not in ('jump', 'if'):
+                    raise
+                inside.add(n)                                               # it cannot raise anything: it may as well be in the try block
+                stay.add(n)
+                todo += [(n, m) for m in self.x.targets(n)]
+                continue
+            stay.update(a.b for a in path if a.b not in self.body and a.b is not end.b)
+            if cut:
+                if cut[0] == 'stmt' and cut[1].b not in self.body:
+                    stay.add(cut[1].b)
+                ways.append((cut, end))
+        inside |= stay
+        if self.acts and any(b.term[0] == 'return' for b in inside) or any(a.b in self.body or a.b in stay for _, a in ways):
+            raise No                                                        # a way that leaves without it, or goes back into it
+        if any(q not in inside for b in stay for q in self.preds[b]):
+            raise No                                                        # other code comes this way too
+        return ways, stay
+
+
+class Finals:
+    """Rewrites the blocks of a method so that its finally blocks are run by the way out of the try block itself."""
+    def __init__(self, w):
+        self.w, self.x = w, w.x
+
+    def look(self):
+        """Blocks that lead to each block, the last block every way goes through, and the merges of each block."""
+        first = self.w.blocks[0]
+        up, preds, _, _ = guards.dominators(first, self.w.blocks, lambda b: list(dict.fromkeys(self.x.targets(b))))
+        merges, seen, todo = {}, set(), []
+        for b in up:
+            todo += b.stmts
+            todo += [e for e in b.term[1:2] if isinstance(e, E)]
+        while todo:
+            e = real(todo.pop())
+            if id(e) in seen:
+                continue
+            seen.add(id(e))
+            if e.op == 'phi':
+                merges.setdefault(e.block, []).append(e)
+                todo += [v for _, v in e.a['args']]
+            else:
+                todo += self.w.parts(e)
+        self.w.merges = merges
+        return up, preds
+
+    @staticmethod
+    def quiet(b):
+        """True for a block where nothing can happen that a try block is about."""
+        return b.term[0] in ('jump', 'if', 'try') and not any(q.op in DONE and q.op != 'store' for q in b.stmts)
+
+    def around(self, t, up, preds):
+        """A loop within a try block: the try block was cut to the calls in it, and seems to start anew each time round."""
+        reach, todo = set(), [t.first]
+        while todo:
+            b = todo.pop()
+            if b not in reach and b is not t.begin:
+                reach.add(b)
+                todo += self.x.targets(b)
+        cycle, todo = set(), [t.begin]
+        while todo:
+            for q in preds[todo.pop()]:
+                if q in reach and q not in cycle:
+                    cycle.add(q)
+                    todo.append(q)
+        if not cycle or any(b not in t.body and not self.quiet(b) for b in cycle):
+            return False
+        cycle.add(t.begin)
+        entries = [(b, [q for q in preds[b] if q not in cycle]) for b in cycle]
+        entries = [(b, q) for b, q in entries if q]
+        if len(entries) != 1 or entries[0][0] is t.begin or len(entries[0][1]) != 1:
+            return False
+        head, (p,) = entries[0]
+        old = t.begin
+        new = self.block(old, [], ('try', head, t.hand))
+        new.kind, t.begin, t.first = old.kind, new, head
+        old.kind, old.term = None, ('jump', old.term[1])
+        self.retarget(p, head, new)
+        for n, was in ((head, p), (t.hand, old)):
+            for v in self.w.merges.get(n, ()):
+                v.a['args'] = [(new if q is was else q, y) for q, y in v.a['args']]
+        for u in self.x.trys:
+            if u is not t and old in u.body:
+                u.body.add(new)
+        t.body |= cycle
+        return True
+
+    @staticmethod
+    def retarget(p, old, new):
+        p.term = tuple(new if y is old else [new if z is old else z for z in y] if isinstance(y, list) else y for y in p.term)
+
+    def block(self, like, stmts, term):
+        q = type(like)(like.at)
+        q.index, q.preds, q.loop, q.writes, q.up = len(self.x.blocks), [], None, like.writes, None
+        q.stmts, q.term, q.part = stmts, term, like.part
+        self.x.blocks.append(q)
+        self.x.reached.add(q.index)
+        self.w.blocks.append(q)
+        return q
+
+    def run(self):
+        """{try block: the blocks of its finally block}; None for one that does nothing."""
+        x, out = self.x, {}
+        depth = lambda t: 0 if t.up is None else 1 + depth(t.up)
+        for t in sorted(x.trys, key=depth, reverse=True):
+            up, preds = self.look()
+            if t.begin not in up or t.begin.term[0] != 'try':
+                continue
+            f = Finally(self.w, t)
+            try:
+                f.handler()
+                if self.around(t, up, preds):
+                    up, preds = self.look()
+                    f = Finally(self.w, t)
+                    f.handler()
+                f.up, f.preds = up, preds
+                ways, stay = f.find()
+                edges = {(c[1].b, c[2]) for c, _ in ways if c[0] == 'edge'}
+                if any(q not in f.body and q is not t.begin and (q, b) not in edges for b in f.body for q in preds[b]):
+                    raise No
+            except No:
+                continue
+            self.rewrite(f, ways, stay)
+            out[t] = f.body if f.acts else None
+        return out
+
+    def rewrite(self, f, ways, stay):
+        x, t = self.x, f.t
+        for b in stay:
+            for u in x.trys:
+                if u is t or t.begin in u.body:
+                    u.body.add(b)
+        cuts = {a.b.index: set() for c, a in ways if a.i}
+        for c, a in ways:
+            if a.i:
+                cuts[a.b.index].add(a.i)
+        halves = {}
+        for c, a in ways:                                                   # where a way goes on in the middle of a block, that block is split
+            if a.i and (a.b, a.i) not in halves:
+                for i in sorted(cuts[a.b.index], reverse=True):
+                    halves[a.b, i] = self.split(a.b, i)
+        for c, a in ways:
+            to = halves[a.b, a.i] if a.i else a.b
+            if c[0] == 'edge':
+                p, old = c[1].b, c[2]
+                self.retarget(p, old, to)
+            else:
+                p = self.moved(c[1].b, c[1].i, halves)
+                old = None
+                del p.stmts[c[1].i:]
+                p.term = ('jump', to)
+            if not a.i:
+                for v in self.w.merges.get(to, ()):                          # what the block after the finally block merges comes from here now
+                    got = value(dict(v.a['args']).get(a.came.get(to), v), a.came)
+                    if got is v or got.block in f.body:
+                        raise Unknown('a value that a finally block leaves behind')
+                    v.a['args'] = [*((q, y) for q, y in v.a['args'] if q is not p), (p, got)]
+        for b, end in f.ends.items():
+            b.stmts.remove(end)
+            b.term = ('endfinally',)
+        for b, to in f.tests.items():
+            if b not in f.ends:
+                b.term = ('jump', to)
+        if t.hand.term[0] == 'landing':
+            raise Unknown('a finally block with several ways in')
+        if not f.acts:
+            t.begin.term = ('jump', t.first)
+
+    def moved(self, b, i, halves):
+        """The half of a split block that a statement is in now."""
+        for (whole, k), half in sorted(halves.items(), key=lambda r: -r[0][1]):
+            if whole is b and i >= k:
+                raise Unknown('a finally block that is entered twice in one block')
+        return b
+
+    def split(self, b, i):
+        q = self.block(b, b.stmts[i:], b.term)
+        del b.stmts[i:]
+        b.term = ('jump', q)
+        for s in q.stmts:
+            s.block = q
+        for n in dict.fromkeys(self.x.targets(q)):
+            for v in self.w.merges.get(n, ()):
+                v.a['args'] = [(q if p is b else p, y) for p, y in v.a['args']]
+        for u in self.x.trys:
+            if b in u.body:
+                u.body.add(q)
+        return q
