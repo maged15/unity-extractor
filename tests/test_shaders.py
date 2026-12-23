@@ -1,5 +1,5 @@
 """Checks of the shader rebuild on programs made up on the spot: python -m unittest discover tests"""
-import struct, sys, types, unittest
+import collections, struct, sys, tempfile, types, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -353,6 +353,29 @@ class PackedSpirv(unittest.TestCase):
         want = [3 << 16 | 71, 7, 30, 2 << 16 | 248, 9, 4 << 16 | 61, 3, 10, 7, 2 << 16 | 249, 12]
         for version in (0x00010000, 0x01010000):
             self.assertEqual(smolv.decode(self.packed(version))[5:], want, hex(version))
+
+
+class Report(unittest.TestCase):
+    def test_a_depth_use_that_was_not_recognised_reaches_the_report(self):
+        try:
+            import raw_files
+        except ImportError:
+            self.skipTest('UnityPy is not installed')
+        tree = {'m_ParsedForm': {'m_Name': 'Lab/Depth'}}
+        sf = types.SimpleNamespace(name='level0', objects={1: types.SimpleNamespace(read_typetree=lambda: tree)})
+        keep = raw_files.shader_tools
+        for found in (['a raw depth value used in an unknown way'], None):
+            entry = {'programs': 2, **({'depth_not_recognised': found} if found else {})}
+            raw_files.shader_tools = lambda: types.SimpleNamespace(rebuild=lambda *a, e=entry: e)
+            try:
+                with tempfile.TemporaryDirectory() as out:
+                    r = types.SimpleNamespace(a=types.SimpleNamespace(no_shaders=False), out=Path(out), w=types.SimpleNamespace(folder=lambda p: (Path(out) / p).mkdir(parents=True, exist_ok=True)),
+                                              variants={}, d3dasm=None, stats=collections.Counter(), notes=collections.defaultdict(list))
+                    raw_files.shader(r, sf, 1, types.SimpleNamespace(rel='Assets/A.shader', guid='0' * 32))
+                    self.assertEqual(dict(r.notes), {'shader with a depth use to check on other graphics APIs': ['Lab/Depth: a raw depth value used in an unknown way']} if found else {})
+                    self.assertEqual(r.stats['shader programs decompiled'], 2)
+            finally:
+                raw_files.shader_tools = keep
 
 
 class ReducedPrecision(unittest.TestCase):

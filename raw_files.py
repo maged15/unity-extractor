@@ -220,6 +220,8 @@ def shader(r, sf, pid, f):
             (r.out / '.unity-extractor/shaders').mkdir(parents=True, exist_ok=True)
             (r.out / f'.unity-extractor/shaders/{f.guid}.json').write_text(json.dumps({**entry, 'guid': f.guid}), encoding='utf-8')
             r.stats['shader programs decompiled'] += entry['programs']
+            if entry.get('depth_not_recognised'):
+                r.notes['shader with a depth use to check on other graphics APIs'].append(f"{tree['m_ParsedForm']['m_Name']}: {'; '.join(entry['depth_not_recognised'])}")
             return
         except Exception as e:  # noqa: BLE001
             r.notes['shader kept as property list'].append(f"{tree['m_ParsedForm']['m_Name']}: {type(e).__name__} {str(e)[:160]}")
