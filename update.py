@@ -27,6 +27,18 @@ def scenes(game):
     return next(o for o in side.file('globalgamemanagers').objects.values() if o.type.name == 'BuildSettings').read_typetree()['scenes']
 
 
+def work_folder(work, project, *games):
+    """Makes the work folder. Parts of it are cleared after an interrupted run, so it has to be one of ours."""
+    mark = work / 'unity-extractor-work.txt'
+    if work.exists() and not mark.exists() and any(work.iterdir()):
+        raise SystemExit(f'{work} already holds other files. Choose an empty folder, or a new one, for the work in between.')
+    for other in (project.resolve(), *(g.resolve() for g in games)):
+        if work == other or other in work.parents:
+            raise SystemExit(f'the work folder must not be inside {other}')
+    (work / 'patches').mkdir(parents=True, exist_ok=True)
+    mark.write_text('unity-extractor keeps the work of an update here. The folder can be deleted once the update is installed.\n')
+
+
 def three_ways(a, work, options):
     import three_way
     more = [x for k, v in options.items() for x in ([f'--{k.replace("_", "-")}'] if v is True else [f'--{k.replace("_", "-")}', str(v)])]
@@ -82,7 +94,7 @@ def main():
     p.add_argument('--paths', help='JSON with the paths some assets should get')
     a = p.parse_args()
     work = a.work.resolve()
-    (work / 'patches').mkdir(parents=True, exist_ok=True)
+    work_folder(work, a.project, a.old, a.new)
     a.old, a.new = unpack.loose(a.old.resolve(), work / 'unpacked-old'), unpack.loose(a.new.resolve(), work / 'unpacked-new')
     versions = [game_settings.unity_version(cpd.data_dir(g)) for g in (a.old, a.new)]
     if versions[0] != versions[1]:

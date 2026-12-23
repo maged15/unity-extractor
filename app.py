@@ -461,7 +461,7 @@ class App:
         bar = ttk.Frame(page)
         bar.pack(fill='x', side='bottom')
         f = self.card(page, 'Bring a recovered project up to a newer build of its game')
-        ttk.Label(f, text='Only what the developers changed is edited, so your own repairs stay. Nothing in the project is touched before you press Apply.', style='Soft.TLabel', wraplength=790, justify='left').pack(anchor='w')
+        ttk.Label(f, text='Brings in what the developers changed and keeps what you changed. Nothing in the project is touched before you press Apply.', style='Soft.TLabel', wraplength=790, justify='left').pack(anchor='w')
         for key, title, note in (('old', 'The build the project was made from', ''), ('new', 'The new build', ''), ('project', 'The Unity project', ''), ('work', 'A folder for the work in between', 'Can be used again to carry on after a stop.')):
             ttk.Label(f, text=title, style='Head.TLabel').pack(anchor='w', pady=(12, 5))
             self.up[key] = self.chooser(f, f'update-{key}', 'folder', self.check_update, note)
@@ -488,7 +488,14 @@ class App:
         real = bool(p) and (p / 'Assets').is_dir() and (p / 'ProjectSettings').is_dir()
         busy = real and (p / 'Temp/UnityLockfile').exists()
         self.say(self.up['project'], 'The project seems to be open in Unity. Close it before you press Apply.' if busy else 'Found' if real else 'This is not a Unity project: it has no Assets and ProjectSettings folders.' if p else '', 'Warn' if busy else 'Good' if real else 'Bad')
-        ok = ok and real and bool(get('work'))
+        w = Path(get('work')).expanduser() if get('work') else None
+        try:
+            taken = bool(w) and (w.is_file() or w.is_dir() and not (w / 'unity-extractor-work.txt').exists() and any(w.iterdir()))
+        except OSError:
+            taken = True
+        inside = bool(w and p) and (w == p or p in w.parents)
+        self.say(self.up['work'], 'This folder already holds other files. Choose a new or empty one.' if taken else 'Choose a folder outside the project.' if inside else 'Can be used again to carry on after a stop.', 'Bad' if taken or inside else 'Soft')
+        ok = ok and real and bool(w) and not taken and not inside
         self.compare.state(['!disabled' if ok else 'disabled'])
         self.apply.state(['!disabled' if ok and not busy and (Path(get('work') or '.').expanduser() / 'assets.done').exists() else 'disabled'])
         if self.ready is None:

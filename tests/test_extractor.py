@@ -216,6 +216,24 @@ class InPlace(unittest.TestCase):
             self.assertEqual(Path(d, 'backup/Assets/M.mat').read_text(), text)
 
 
+class Work(unittest.TestCase):
+    def test_a_folder_with_other_files_is_refused(self):
+        import update
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            work, project = root / 'work', root / 'project'
+            (work / 'base').mkdir(parents=True)
+            (work / 'base/thesis.txt').write_text('mine')
+            project.mkdir()
+            with self.assertRaises(SystemExit):
+                update.work_folder(work, project)
+            self.assertEqual((work / 'base/thesis.txt').read_text(), 'mine')
+            with self.assertRaises(SystemExit):
+                update.work_folder(project / 'Assets/work', project)
+            update.work_folder(root / 'new', project)
+            update.work_folder(root / 'new', project)                          # and again, to carry on
+
+
 class ThreeWay(unittest.TestCase):
     def test_lines(self):
         m = lambda *v: tuple((''.join(got), n) for got, n in [three_way.merge_lines(*(x.splitlines(True) for x in v))])[0]
