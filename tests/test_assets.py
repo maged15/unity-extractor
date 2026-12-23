@@ -51,6 +51,83 @@ class TakenNames(unittest.TestCase):
             self.assertEqual((root / 'AddressableAssets.tsv').read_text(encoding='utf-8'), f'path\taddress\n{old}\tpaint\t{pf.guid_for(old)}\n')
 
 
+def sprite(width, height, corners, ppu=1.0):
+    """A sprite whose mesh is one quad: corners in pixels of its rectangle."""
+    data = b''.join(struct.pack('<3f', (x - width / 2) / ppu, (y - height / 2) / ppu, 0) for x, y in corners)
+    return {'m_Rect': {'x': 0.0, 'y': 0.0, 'width': width, 'height': height}, 'm_PixelsToUnits': ppu, 'm_Pivot': {'x': 0.5, 'y': 0.5},
+            'm_RD': {'m_IndexBuffer': list(struct.pack('<6H', 0, 1, 2, 0, 2, 3)), 'm_VertexData': {'m_VertexCount': 4, 'm_DataSize': data, 'm_Channels': [{'stream': 0, 'offset': 0, 'format': 0, 'dimension': 3}]}}}
+
+
+def entry(x, y, w, h, ox=0.0, oy=0.0, turn=0, page=1, tight=False):
+    return {'texture': {'m_PathID': page}, 'alphaTexture': {'m_PathID': 0}, 'textureRect': {'x': x, 'y': y, 'width': w, 'height': h}, 'textureRectOffset': {'x': ox, 'y': oy},
+            'settingsRaw': 1 | (0 if tight else 2) | turn << 2, 'downscaleMultiplier': 1.0}
+
+
+class Atlases(unittest.TestCase):
+    def cut(self, turn):
+        """A 4x3 sprite of which the pixels x 1..3 were kept, on a page where a neighbour lies inside its rectangle."""
+        ink = lambda x, y: (10 * x, 10 * y, 7, 255)
+        page = Image.new('RGBA', (12, 8), (0, 0, 0, 0))
+        mirrored, upside = ef.FLIPS[turn]
+        for y in range(3):
+            for x in range(1, 4):                                       # where the sprite's rectangle starts on the page: (5, 2), bottom up
+                page.putpixel((5 + (3 - x if mirrored else x), 8 - 1 - (2 + (2 - y if upside else y))), ink(x, y))
+        data = entry(5 + (0 if mirrored else 1), 2.0, 3.0, 3.0, 1.0, 0.0, turn)
+        pixels, w, h = ef.cut_out(page, sprite(4.0, 3.0, ((1, 0), (4, 0), (4, 3), (1, 3))), data)
+        self.assertEqual((w, h), (4, 3))
+        for y in range(3):
+            for x in range(1, 4):                                       # bottom row first, as Texture2D keeps it
+                self.assertEqual(tuple(pixels[4 * (y * 4 + x):][:4]), ink(x, y), (turn, x, y))
+
+    def test_a_sprite_is_cut_out_of_its_page_however_it_was_turned(self):
+        for turn in ef.FLIPS:
+            self.cut(turn)
+
+    def test_neighbours_outside_the_shape_are_left_out(self):
+        page = Image.new('RGBA', (8, 8), (1, 2, 3, 255))
+        pixels, w, h = ef.cut_out(page, sprite(8.0, 8.0, ((0, 0), (3, 0), (3, 3), (0, 3))), entry(0.0, 0.0, 8.0, 8.0))
+        self.assertEqual(pixels[4 * (7 * 8 + 7) + 3], 0)
+        self.assertEqual(pixels[3], 255)
+
+    def test_what_is_not_understood_is_said_and_not_guessed(self):
+        page = Image.new('RGBA', (8, 8))
+        for data, why in ((entry(0, 0, 4, 4, turn=4), '90 degrees'), ({**entry(0, 0, 4, 4), 'alphaTexture': {'m_PathID': 9}}, 'second texture'), ({**entry(0, 0, 4, 4), 'downscaleMultiplier': .5}, 'scaled down')):
+            with self.assertRaisesRegex(ValueError, why):
+                ef.cut_out(page, sprite(4.0, 4.0, ((0, 0), (4, 0), (4, 4), (0, 4))), data)
+
+    def test_a_sprite_that_cannot_be_cut_out_gets_no_texture_file(self):
+        """A reference to a file that is never written would be worse than the empty one the build has."""
+        sf = SimpleNamespace(name='shared', objects={})
+        obj = lambda kind, tree: SimpleNamespace(type=SimpleNamespace(name=kind), read_typetree=lambda: tree)
+        data = {0: entry(0, 0, 4, 4), 1: entry(8, 0, 4, 4, turn=4, page=2)}
+        for k in data:
+            sf.objects[10 + k] = obj('Sprite', {'m_Name': f's{k}', 'm_RenderDataKey': (k, 0), 'm_RD': {'texture': {'m_PathID': 0}}})
+        sf.objects[1] = obj('SpriteAtlas', {'m_PackedSprites': [{'m_PathID': 10}, {'m_PathID': 11}], 'm_RenderDataMap': [[(k, 0), v] for k, v in data.items()]})
+        target = lambda f, p: (f.name, f, p['m_PathID']) if p['m_PathID'] else None
+        side = SimpleNamespace(env=SimpleNamespace(get_cab=lambda name: sf))
+        r = SimpleNamespace(shared=[sf], at={('shared', n): (None, str(n)) for n in (1, 2, 10, 11)}, same={}, files={'2': SimpleNamespace(objects=[('shared', 2)])},
+                            b=SimpleNamespace(target=target, side=side), free=lambda rel: rel, notes=collections.defaultdict(list))
+        ef.plan_cutouts(r, lambda rel, guid, kind, main, source: SimpleNamespace(rel=rel, objects=[]))
+        self.assertEqual(list(r.cutouts), [('shared', 10)])
+        self.assertIn('90 degrees', r.notes['sprite texture not recovered'][0])
+        self.assertIn(('shared', 2), r.at)                                                               # its page stays
+
+    def test_padding_is_the_smallest_gap_between_sprites(self):
+        self.assertEqual(ef.padding([(1, 0, 0, 10, 10), (1, 14.2, 0, 10, 10), (1, 40, 0, 2, 2)]), 4)
+        self.assertEqual(ef.padding([(1, 0, 0, 10, 10), (1, 12, 0, 10, 10)]), 2)
+        self.assertEqual(ef.padding([(1, 0, 0, 10, 10), (1, 5, 5, 10, 10), (2, 11, 0, 1, 1)]), 4)     # overlapping and another page: nothing to learn
+
+    def test_the_editor_form_lists_the_sprites_and_takes_the_settings_shown(self):
+        tree = {'m_Name': 'Icons', 'm_PackedSprites': ['a', 'b'], 'm_RenderDataMap': [[0, entry(0, 0, 10, 10, turn=1, tight=True)], [1, entry(14, 0, 10, 10)]]}
+        page = {'m_Width': 4096, 'm_Height': 1024, 'm_TextureFormat': 29, 'm_MipCount': 1, 'm_IsReadable': False, 'm_ColorSpace': 1, 'm_TextureSettings': {'m_FilterMode': 0, 'm_Aniso': 2}}
+        got = ef.atlas_editor(tree, {1: page}, ['x', 'y'])
+        e = got['m_EditorData']
+        self.assertEqual((e['packables'], e['packingSettings']['padding'], e['packingSettings']['enableRotation'], e['packingSettings']['enableTightPacking']), (['x', 'y'], 4, True, True))
+        self.assertEqual((e['textureSettings']['filterMode'], e['textureSettings']['crunchedCompression'], e['textureSettings']['maxTextureSize']), (0, True, 4096))
+        self.assertEqual([(p['m_BuildTarget'], p['m_TextureFormat']) for p in e['platformSettings']], [('DefaultTexturePlatform', -1), ('Standalone', 29)])
+        self.assertEqual(got['m_RenderDataMap'], [])
+
+
 class FontsAndTerrain(unittest.TestCase):
     def test_a_font_keeps_its_fallbacks(self):
         ref = '{fileID: 12800000, guid: ' + 'a' * 32 + ', type: 3}'

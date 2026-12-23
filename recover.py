@@ -343,6 +343,7 @@ class Recover:
         for k, main in self.same.items():
             if main in self.at:
                 self.at[k] = self.at[main]
+        ef.plan_cutouts(self, File)
 
     # ---- references ------------------------------------------------------------------------------
     def script(self, sf, pid):
@@ -415,6 +416,10 @@ class Recover:
         if t == 'AudioMixerController' or t in mixers.PARTS:
             mixer = tree if t == 'AudioMixerController' else sf.objects[tree['m_AudioMixer']['m_PathID']].read_typetree()
             return mixers.docs(t, fid, tree, mixer, guid, ref, self.strings, lambda why: self.notes['mixer simplified'].append(f"{mixer['m_Name']}: {why}"))
+        if t == 'SpriteAtlas':
+            tree = ef.atlas_tree(self, sf, tree)
+        elif t == 'Sprite' and (sf.name, pid) in getattr(self, 'cutouts', ()):
+            tree = {**tree, 'm_RD': {**tree['m_RD'], 'texture': {'raw': '{fileID: 2800000, guid: %s, type: 2}' % self.cutouts[(sf.name, pid)]}}}
         node = self.b.node(sf, pid)
         text = ut.document(obj.type.value, fid, node, tree, ref)
         return [(fid, ef.sprite_key(text, tree) if t == 'Sprite' else text)]
@@ -477,6 +482,9 @@ class Recover:
         if f.kind == 'made':
             self.w.put(f.rel, self.linked(f.rel, f.recipe), pf.prefab(f.guid))
             self.stats['new prefabs'] += 1
+            return
+        if f.kind == 'cutout':
+            ef.write_cutout(self, f)
             return
         if f.kind == 'mesh':
             import separate
