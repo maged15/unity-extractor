@@ -708,6 +708,8 @@ def make(r, job):
             if t and t[1] is sf and r.at.get((sf.name, t[2]), (0, None))[1] == home:      # another object of the scene or prefab cannot be part of this one
                 return {'raw': '{fileID: %d}' % (t[2] if t[2] in own else 0)}
             return {'raw': outer(v)}
+        if not all(readable(r, sf, q) for q in own):                        # no new prefab of a copy that is not whole
+            continue
         for q in sorted(own, key=lambda q: (sf.objects[q].type.name != 'GameObject', q)):
             o = sf.objects[q]
             v = resolved(r.plain(sf, q), ref)
