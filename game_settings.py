@@ -88,16 +88,27 @@ def scene_guids(files):
     return out
 
 
+def probe_hash(t):
+    """A terrain's light probe set hash (player data only; 16 numbers), or None when it has none."""
+    h = t.get('m_ExplicitProbeSetHash')
+    return h if h and any(h.values()) else None
+
+
+def lit(t, kind, lightmapped):
+    """Whether the bake has an entry for a renderer: it is on a lightmap, or a terrain whose tree probes have a hash."""
+    return lightmapped and t.get('m_LightmapIndex', 65535) not in (65535, 65534) or kind == 'Terrain' and probe_hash(t) is not None
+
+
 def lighting(b, sf, sky, settings, guid):
     """LightingData fields of a scene, from what the shipped scene keeps of its bake."""
     baked = {o.read_typetree()['m_GameObject']['m_PathID']: p for p, o in sf.objects.items() if o.type.name in ('MeshRenderer', 'Terrain')
-             and o.read_typetree().get('m_LightmapIndex', 65535) not in (65535, 65534)} if settings.get('m_Lightmaps') else {}
+             and lit(o.read_typetree(), o.type.name, bool(settings.get('m_Lightmaps')))}
     data, ids = [], []
     for p in baked.values():
         t = sf.objects[p].read_typetree()
         data.append({'uvMesh': t.get('m_AdditionalVertexStreams', NONE), 'terrainDynamicUVST': dict.fromkeys('xyzw', 0.0), 'terrainChunkDynamicUVST': dict.fromkeys('xyzw', 0.0),
-                     'lightmapIndex': t['m_LightmapIndex'], 'lightmapIndexDynamic': t.get('m_LightmapIndexDynamic', 65535), 'lightmapST': t.get('m_LightmapTilingOffset', t.get('m_LightmapTilingOffset')),
-                     'lightmapSTDynamic': t.get('m_LightmapTilingOffsetDynamic'), 'explicitProbeSetHash': {f'bytes[{i}]': 0 for i in range(16)}})
+                     'lightmapIndex': t['m_LightmapIndex'], 'lightmapIndexDynamic': t.get('m_LightmapIndexDynamic', 65535), 'lightmapST': t.get('m_LightmapTilingOffset'),
+                     'lightmapSTDynamic': t.get('m_LightmapTilingOffsetDynamic'), 'explicitProbeSetHash': probe_hash(t) or {f'bytes[{i}]': 0 for i in range(16)}})
         ids.append({'targetObject': p, 'targetPrefab': 0})
     cube = sky.get('m_GeneratedSkyboxReflection') or NONE
     probes = [(p, o.read_typetree()) for p, o in sf.objects.items() if o.type.name == 'ReflectionProbe']
@@ -109,6 +120,20 @@ def lighting(b, sf, sky, settings, guid):
             'm_LightBakingOutputs': [], 'm_BakedReflectionProbeCubemapCacheFiles': [], 'm_BakedReflectionProbeCubemaps': ([cube] if cube['m_PathID'] else []) + [t for _, t in held],
             'm_BakedReflectionProbes': ([{'targetObject': 0, 'targetPrefab': 0}] if cube['m_PathID'] and held else []) + [{'targetObject': p, 'targetPrefab': 0} for p, _ in held],
             'm_EnlightenData': [], 'm_EnlightenDataVersion': 112}
+
+
+# The shaders a 2022.3 build adds to the list of always included ones by itself (their numbers in unity_builtin_extra), in
+# its order. It adds them again when the project lists them too.
+ADDED_BY_BUILDS = (19, 65, 66, 67, 109, 110, 107, 111, 9000, 9001, 9002, 9003, 9004, 9007, 9100, 9102, 9101, 68, 10757, 15309, 15308, 19011, 15304, 15312, 113, 16000, 16001)
+
+
+def own_shaders(listed, builtin):
+    """The always included shaders without the block the build added. builtin(reference): it points into unity_builtin_extra.
+    Only the whole block in its order is recognised; anything else stays as shipped."""
+    ids = [p['m_PathID'] if builtin(p) else None for p in listed]
+    n = len(ADDED_BY_BUILDS)
+    at = next((i for i in range(len(ids) - n + 1) if tuple(ids[i:i + n]) == ADDED_BY_BUILDS), None)
+    return listed if at is None else listed[:at] + listed[at + n:]
 
 
 def editor_form(t, tree):
@@ -148,6 +173,8 @@ def write(r):
         if name:
             try:
                 tree, left = cpd.settings_tree(o)
+                if t == 'GraphicsSettings' and 'm_AlwaysIncludedShaders' in tree:
+                    tree = {**tree, 'm_AlwaysIncludedShaders': own_shaders(tree['m_AlwaysIncludedShaders'], lambda p: (b.target(ggm, p) or ('',))[0] == 'unity_builtin_extra')}
                 if left:
                     r.notes['project settings partly read'].append(f'{t}: {left} bytes at the end are newer than the known layout')
                 w.put(f'ProjectSettings/{name}.asset', ut.HEADER + ut.document(o.type.value, 1, ut.editor_layout(o.type.value), {**editor_form(t, tree), **more.get(t, {})}, ref) + tail.get(t, ''))
