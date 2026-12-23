@@ -80,9 +80,43 @@ class PathNames:
                 stack += [(k, here + ((0, ''),)) for k in kids[t]]
         return left
 
+    def find_below_animators(self, wanted, sf):
+        """The same for a scene, which can be large: only what hangs below its animated objects is read."""
+        left, trees = set(wanted) - self.names.keys(), {}
 
-def learn_names(names, words, files, strings):
-    """Fills `names` and `words` ({CRC32: animator parameter}) with what the clips of these files need. Returns (paths, those made up)."""
+        def tree(pid):
+            if pid not in trees:
+                trees[pid] = sf.objects[pid].read_typetree() if pid in sf.objects else None
+            return trees[pid]
+
+        def body(go):
+            for c in go['m_Component']:
+                p = (c['component'] if 'component' in c else c)['m_PathID']
+                if p in sf.objects and sf.objects[p].type.name in ('Transform', 'RectTransform'):
+                    return p
+        for o in [o for o in sf.objects.values() if o.type.name in ('Animator', 'Animation')]:
+            if not left:
+                break
+            go = tree(o.read_typetree()['m_GameObject']['m_PathID'])
+            stack = [(k['m_PathID'], '') for k in (tree(body(go)) or {'m_Children': []})['m_Children']] if go else []
+            while stack and left:
+                t, above = stack.pop()
+                t = tree(t)
+                go = t and tree(t['m_GameObject']['m_PathID'])
+                if not go:
+                    continue
+                path = above + go['m_Name']
+                c = zlib.crc32(path.encode('utf-8', 'surrogateescape'))
+                if c in left:
+                    self.names[c] = path
+                    left.discard(c)
+                stack += [(k['m_PathID'], path + '/') for k in t['m_Children']]
+        return left
+
+
+def learn_names(names, words, files, strings, scenes=()):
+    """Fills `names` and `words` ({CRC32: animator parameter}) with what the clips of these files need. `scenes` are read one
+    by one, and only while paths are missing. Returns (paths, those made up)."""
     import words as search
     paths, params, unnamed = set(), set(), set()
     for sf in files:
@@ -104,9 +138,25 @@ def learn_names(names, words, files, strings):
                 if o.type.name == kind and any(w[0] == ('shape' if kind == 'Mesh' else 'material') for w in unnamed):
                     unnamed = animation_names.learn(o.read_typetree(), kind, names.properties, unnamed)
     lost = names.find(paths)
+    for sf in scenes if lost else ():
+        lost = names.find_below_animators(lost, sf)
+        if not lost:
+            break
     for c in lost:
         names.invent(c)
     return paths, lost
+
+
+def scene_files(side):
+    """The scenes of a build, one at a time."""
+    for p in sorted(side.data.glob('level*')):
+        if p.name[5:].isdigit():
+            held = side.env.get_cab(p.name) is not None
+            try:
+                yield side.file(p.name)
+            finally:
+                if not held:
+                    side.unload(p.name)
 
 
 def script_fields(build, sf, v, cache):

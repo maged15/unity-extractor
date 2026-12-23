@@ -159,7 +159,7 @@ class Recover:
         for sf in self.shared:
             self.h[sf.name] = Hierarchy(self.b, sf)
             self.names.add(self.h[sf.name])
-        paths, lost = ef.learn_names(self.names, self.words, self.shared, self.strings)
+        paths, lost = ef.learn_names(self.names, self.words, self.shared, self.strings, ef.scene_files(side))
         self.log(f'{sum(len(s.objects) for s in self.shared)} shared objects read; {len(paths) - len(lost)} of {len(paths)} animated paths found')
         self.scene_guids = game_settings.scene_guids(self.shared)
         self.scene_files = {}
@@ -681,7 +681,8 @@ class Recover:
         self.step(1, 'Done')
 
     def report(self):
-        r = {'game': self.name, 'unity': self.version, 'seconds': round(time.time() - self.t0), 'written': dict(sorted(self.stats.items())),
+        options = {k: v for k, v in vars(self.a).items() if k not in ('game', 'project', 'jobs', 'limit', 'editor') and v not in (None, False)}
+        r = {'made by': 'unity-extractor', 'game': self.name, 'unity': self.version, 'options': options, 'seconds': round(time.time() - self.t0), 'written': dict(sorted(self.stats.items())),
              'references without a target': dict(self.missing.most_common()), 'problems': {k: v for k, v in sorted(self.notes.items())},
              'assemblies': {a: [f, self.code.why.get(a, '')] for a, f in sorted(self.code.fate.items()) if f != 'engine'} if self.code else {}}
         if self.methods:                        # packages and the engine come from Unity, so only the rest matters

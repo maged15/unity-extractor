@@ -214,19 +214,14 @@ class Scripts:
         other.load_local_dll_folder(str(both))
         flat = lambda g, full: [(n.m_Level, n.m_Type, n.m_Name) for n in g.get_nodes(a + '.dll', full)]
         lost, marks = [], 0
-        if not hasattr(self, 'known'):
-            r = self.gen.get_monobehavior_definitions()
-            self.known = {(x[:-4] if x.endswith('.dll') else x, c) for x, c in (r.items() if isinstance(r, dict) else r)}
         self.compared[a] = 0
         for x, ns, c, _ in self.monos:
             if x != a:
                 continue
             full = (ns + '.' if ns else '') + c
-            if (a, full) not in self.known:
-                continue
             try:
                 was = flat(self.gen, full)
-            except Exception:
+            except Exception:                                        # interfaces and the like: nothing is saved of them
                 continue
             self.compared[a] += 1
             try:
@@ -275,7 +270,7 @@ class Scripts:
                 p.unlink()
             lost, _ = self.layouts(a, folder) if not bad else (lost, 0)
         notes.append(f'{self.compared[a]} scripts serialize the same fields as shipped')
-        if any((x, (ns + '.' if ns else '') + c) in self.known for x, ns, c, _ in self.monos if x == a) and not self.compared[a]:
+        if any(x == a for x, *_ in self.monos) and not self.compared[a]:
             return folder, 'serialized fields could not be compared', notes
         if lost:
             return folder, f'{len(lost)} scripts serialize different fields, first: {lost[0]}', notes

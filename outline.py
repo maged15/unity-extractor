@@ -133,6 +133,17 @@ def has_reference(node, memo={}):
     return memo[k][1]
 
 
+def alike(a, b, same):
+    """Equal, with references compared by what they lead to."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        if a.keys() == b.keys() == {'m_FileID', 'm_PathID'}:
+            return same(a, b)
+        return a.keys() == b.keys() and all(alike(v, b[k], same) for k, v in a.items())
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(alike(x, y, same) for x, y in zip(a, b))
+    return repr(a) == repr(b)
+
+
 def differences(node, path, a, b, same, out):
     """Collects (path, node, value of a) wherever a differs from b."""
     if node.type.startswith('PPtr<'):
@@ -149,10 +160,8 @@ def differences(node, path, a, b, same, out):
         if ut.number(node.type, a) != ut.number(node.type, b):
             out.append((path, node, a))
     elif node.type in ('ManagedReferencesRegistry', 'TypelessData', 'Gradient', 'map', 'GUID', 'Hash128') or node.type.startswith('managedReference'):
-        got = []
-        if node.type == 'ManagedReferencesRegistry' and (a.get('RefIds') or b.get('RefIds')) or node.type != 'ManagedReferencesRegistry' and a != b:
+        if not alike(a, b, same):
             raise Unlike(f'{node.type} differs')
-        del got
     elif el is not None:
         if isinstance(a, dict) or isinstance(b, dict):
             raise Unlike('keyed list')

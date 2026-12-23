@@ -12,6 +12,7 @@ from pathlib import Path
 import UnityPy
 
 import compare_player_data as cpd
+import project_files as pf
 
 FULL = (0xffffffff, 0xffffffff, 0x7ffff)
 # bit ranges of the compiled human mask, in the order of the editor's body part list
@@ -84,7 +85,7 @@ def main():
                 guid, how = same[0][1], f'project mask {same[0][0]}'
             else:
                 rel = f'Assets/AvatarMask/{name}.mask'
-                guid, how = hashlib.md5(('ghpc-extractor/' + rel).encode()).hexdigest(), 'new mask'
+                guid, how = pf.guid_for(rel), 'new mask'
                 p = out / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(body, newline='\n')

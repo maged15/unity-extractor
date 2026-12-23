@@ -18,7 +18,7 @@ from pairing import *  # noqa: E402,F403
 from link_assets import YAML  # noqa: E402
 from binary_asset import is_binary  # noqa: E402
 import editor_forms as ef  # noqa: E402
-import raw_files, words  # noqa: E401,E402
+import project_files as pf, raw_files, words  # noqa: E401,E402
 from UnityPy.helpers.ResourceReader import get_resource_data  # noqa: E402
 
 PART = {1, 4, 224}
@@ -261,7 +261,7 @@ class Merge:
                     else:
                         if r not in top:
                             rel = self.place(sf, r, bundle, containers)
-                            top[r] = (hashlib.md5(('ghpc-extractor/' + rel).encode()).hexdigest(), rel)
+                            top[r] = (pf.guid_for(rel), rel)
                             self.fresh[top[r][0]] = rel
                         guid = top[r][0]
                     fid = int.from_bytes(hashlib.md5(f'{guid}/{sf.name}/{q}'.encode()).digest()[:8], 'little') >> 2 | 1 << 40
@@ -283,7 +283,7 @@ class Merge:
                             n += 1
                             rel = f"Assets/{t}/{re.sub(r'[/:]', '_', name)}_{n}{ext}"
                         self.taken.add(rel.lower())
-                        guid = hashlib.md5(('ghpc-extractor/' + rel).encode()).hexdigest()
+                        guid = pf.guid_for(rel)
                         self.made[(sf.name, q)] = (fid, guid, 3)
                         self.copies.add((sf.name, q))
                         self.planned[guid] = rel
@@ -303,7 +303,7 @@ class Merge:
                     self.stats['duplicates joined'] += 1
                     continue
                 rel = self.place(sf, q, bundle, containers)
-                guid = hashlib.md5(('ghpc-extractor/' + rel).encode()).hexdigest()
+                guid = pf.guid_for(rel)
                 self.fresh[guid] = rel
                 self.made[(sf.name, q)] = (sf.objects[q].type.value * 100000, guid, 2)
 
@@ -313,7 +313,8 @@ class Merge:
             self.paths_of, self.words, self.field_names = ef.PathNames(), {}, {}
             for h in self.hnew.values():
                 self.paths_of.add(h)
-            ef.learn_names(self.paths_of, self.words, self.shared, lambda: words.code_strings(sorted((self.new.side.data / 'Managed').glob('*.dll'))))
+            ef.learn_names(self.paths_of, self.words, self.shared, lambda: words.code_strings(sorted((self.new.side.data / 'Managed').glob('*.dll'))),
+                           ef.scene_files(self.new.side))
         return self.paths_of
 
     def new_docs(self, sf, q, fid, guid):

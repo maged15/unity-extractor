@@ -215,7 +215,7 @@ class App:
         row = ttk.Frame(f, style='In.TFrame')
         row.pack(fill='x')
         ttk.Entry(row, textvariable=v).pack(side='left', fill='x', expand=True, padx=(0, 8))
-        ttk.Button(row, text='Browse…', command=lambda: self.ask(kind, v)).pack(side='right')
+        ttk.Button(row, text='Browse...', command=lambda: self.ask(kind, v)).pack(side='right')
         l = ttk.Label(f, text=note or '', style='Soft.TLabel', wraplength=790, justify='left')
         l.pack(anchor='w', pady=(6, 0))
         v.trace_add('write', lambda *_: self.later(changed))
@@ -324,7 +324,7 @@ class App:
     def tool(self, name, state, text, button=None):
         row = ttk.Frame(self.tools, style='In.TFrame')
         row.pack(fill='x', pady=1)
-        ttk.Label(row, text={'Good': '✔', 'Warn': '!', 'Bad': '✖', 'Soft': '…'}[state], style=f'{state}.TLabel', width=3).pack(side='left')
+        ttk.Label(row, text={'Good': '✔', 'Warn': '!', 'Bad': '✖', 'Soft': '-'}[state], style=f'{state}.TLabel', width=3).pack(side='left')
         ttk.Label(row, text=name, style='Card.TLabel', width=17).pack(side='left')
         if button:
             ttk.Button(row, text=button[0], command=button[1], padding=(10, 3)).pack(side='right')
@@ -374,7 +374,7 @@ class App:
         for w in self.tools.winfo_children():
             w.destroy()
         if self.ready is None:
-            self.tool('Python packages', 'Soft', 'looking…')
+            self.tool('Python packages', 'Soft', 'looking...')
             self.root.after(300, lambda: self.page == 'recover' and self.check_recover())
             ok = False
         elif self.ready:
@@ -386,12 +386,12 @@ class App:
             if not g['il2cpp']:
                 e = editor(g['unity'], self.kept.get('editor')) if g.get('unity') else None
                 self.found['editor'] = e
-                self.tool('Unity editor', 'Good' if e else 'Warn', f"{g.get('unity')} found" if e else f"{g.get('unity')} not found: code stays as DLLs until you install or locate it", None if e else ('Locate…', self.locate_editor))
+                self.tool('Unity editor', 'Good' if e else 'Warn', f"{g.get('unity')} found" if e else f"{g.get('unity')} not found: code stays as DLLs until you install or locate it", None if e else ('Locate...', self.locate_editor))
                 il = shutil.which('ilspycmd') or next((str(p) for p in (Path.home() / '.dotnet/tools').glob('ilspycmd*')), None)
                 self.tool('ILSpy', 'Good' if il else 'Warn', 'found' if il else 'not found: code stays as DLLs. Install it with: dotnet tool install -g ilspycmd')
             d = self.kept.get('d3dasm') or os.environ.get('D3DASM') or shutil.which('d3dasm') or (HERE / 'shader_rebuild' / 'd3dasm')
             self.found['d3dasm'] = d if Path(d).is_file() else None
-            self.tool('Shader decompiler', 'Good' if self.found['d3dasm'] else 'Warn', 'd3dasm found' if self.found['d3dasm'] else 'd3dasm not found: Direct3D shaders keep their properties only', None if self.found['d3dasm'] else ('Locate…', self.locate_d3dasm))
+            self.tool('Shader decompiler', 'Good' if self.found['d3dasm'] else 'Warn', 'd3dasm found' if self.found['d3dasm'] else 'd3dasm not found: Direct3D shaders keep their properties only', None if self.found['d3dasm'] else ('Locate...', self.locate_d3dasm))
             self.tool('ffmpeg', 'Good' if shutil.which('ffmpeg') else 'Warn', 'found' if shutil.which('ffmpeg') else 'not found: some sounds cannot be written')
         self.start_recover.state(['!disabled' if ok else 'disabled'])
 
@@ -465,14 +465,17 @@ class App:
         for key, title, note in (('old', 'The build the project was made from', ''), ('new', 'The new build', ''), ('project', 'The Unity project', ''), ('work', 'A folder for the work in between', 'Can be used again to carry on after a stop.')):
             ttk.Label(f, text=title, style='Head.TLabel').pack(anchor='w', pady=(12, 5))
             self.up[key] = self.chooser(f, f'update-{key}', 'folder', self.check_update, note)
-        self.apply = ttk.Button(bar, text='Apply to the project…', style='Main.TButton', command=lambda: self.go_update(True))
+        self.apply = ttk.Button(bar, text='Apply to the project...', style='Main.TButton', command=lambda: self.go_update(True))
         self.apply.pack(side='right')
         self.compare = ttk.Button(bar, text='Compare', style='Main.TButton', command=lambda: self.go_update(False))
         self.compare.pack(side='right', padx=(0, 10))
+        self.lacking = ttk.Label(bar, style='Page.TLabel', wraplength=420, justify='left')
+        self.lacking.pack(side='left')
 
     def check_update(self):
         get = lambda k: self.vars[f'update-{k}'].get().strip()
         ok, unity = self.ready == [], {}
+        self.lacking.configure(text='Python packages are missing: press Install under "Recover a game" first.' if self.ready else '')
         for k in ('old', 'new'):
             g = look(get(k)) if get(k) else None
             unity[k] = g and g.get('unity')
@@ -518,7 +521,7 @@ class App:
         self.assets.bind('<KeyRelease>', lambda _: self.later(self.check_package))
         row = ttk.Frame(c, style='In.TFrame')
         row.pack(fill='x', pady=(8, 0))
-        ttk.Button(row, text='Add files…', command=self.add_assets).pack(side='left')
+        ttk.Button(row, text='Add files...', command=self.add_assets).pack(side='left')
         self.alone, self.code_too = tk.BooleanVar(value=False), tk.BooleanVar(value=True)
         ttk.Checkbutton(row, text='Include scripts', variable=self.code_too).pack(side='right')
         ttk.Checkbutton(row, text='Only these, without what they need', variable=self.alone).pack(side='right', padx=16)
@@ -583,8 +586,8 @@ class App:
         self.save()
         self.turn('work')
         self.job.configure(text=title)
-        self.say(self.now, 'Starting…')
-        self.name, self.done, self.share, self.what = title, done, 0, 'Starting…'
+        self.say(self.now, 'Starting...')
+        self.name, self.done, self.share, self.what = title, done, 0, 'Starting...'
         if not keep:
             self.text.configure(state='normal')
             self.text.delete('1.0', 'end')
@@ -658,7 +661,7 @@ class App:
     def stop(self):
         if self.run and messagebox.askokcancel('unity-extractor', 'Stop now? What was written so far stays, but the work cannot be continued from there.' if self.name.startswith('Recovering') else 'Stop now?'):
             self.halt.state(['disabled'])
-            self.halt.configure(text='Stopping…')
+            self.halt.configure(text='Stopping...')
             if self.run:
                 self.run.stop()
 
