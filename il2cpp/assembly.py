@@ -27,6 +27,12 @@ SHAPE = {'FieldMarshal': ('HasFieldMarshal', 'b'), 'ModuleRef': ('s',), 'ImplMap
          'TypeSpec': ('b',), 'FieldRVA': ('I', '>Field'), 'Assembly': ('I', 'H', 'H', 'H', 'H', 'I', 'b', 's', 's'), 'AssemblyRef': ('H', 'H', 'H', 'H', 'I', 'b', 's', 's', 'b'), 'NestedClass': ('>TypeDef', '>TypeDef'),
          'GenericParam': ('H', 'H', 'TypeOrMethodDef', 's'), 'MethodSpec': ('MethodDefOrRef', 'b'), 'GenericParamConstraint': ('>GenericParam', 'TypeDefOrRef')}
 SORT = {'FieldMarshal': 0, 'ImplMap': 1, 'InterfaceImpl': 0, 'Constant': 1, 'CustomAttribute': 0, 'ClassLayout': 2, 'FieldLayout': 1, 'MethodSemantics': 2, 'MethodImpl': 0, 'FieldRVA': 1, 'NestedClass': 0, 'GenericParam': 2, 'GenericParamConstraint': 0}
+# properties of the engine that do nothing but read and write a field; games often ship without them, the engine always has them
+PROPERTIES = {'UnityEngine.Plane': {'m_Normal': 'normal', 'm_Distance': 'distance'}, 'UnityEngine.Ray': {'m_Origin': 'origin', 'm_Direction': 'direction'}, 'UnityEngine.Bounds': {'m_Center': 'center', 'm_Extents': 'extents'},
+              'UnityEngine.Rect': {'m_XMin': 'x', 'm_YMin': 'y', 'm_Width': 'width', 'm_Height': 'height'}, 'UnityEngine.Vector3Int': {'m_X': 'x', 'm_Y': 'y', 'm_Z': 'z'}, 'UnityEngine.Vector2Int': {'m_X': 'x', 'm_Y': 'y'},
+              'UnityEngine.LayerMask': {'m_Mask': 'value'}, 'UnityEngine.Keyframe': {'m_Time': 'time', 'm_Value': 'value', 'm_InTangent': 'inTangent', 'm_OutTangent': 'outTangent'}, 'UnityEngine.RaycastHit': {'m_Point': 'point', 'm_Normal': 'normal', 'm_Distance': 'distance'},
+              'UnityEngine.RaycastHit2D': {'m_Centroid': 'centroid', 'm_Point': 'point', 'm_Normal': 'normal', 'm_Distance': 'distance', 'm_Fraction': 'fraction'}, 'UnityEngine.SceneManagement.Scene': {'m_Handle': ('handle', None)},
+              'UnityEngine.RectInt': {'m_XMin': 'x', 'm_YMin': 'y', 'm_Width': 'width', 'm_Height': 'height'}, 'UnityEngine.BoundsInt': {'m_Position': 'position', 'm_Size': 'size'}}
 THROW = b'\x14\x7a'                                    # ldnull, throw
 
 
@@ -54,13 +60,14 @@ def signed(n):
 
 
 class Assembly:
-    def __init__(self, program, image, bodies=None):
+    def __init__(self, program, image, bodies=None, attributes=None):
         self.p, self.m, self.image, self.bodies = program, program.m, image, bodies
         self.rows = collections.defaultdict(list)
         self.strings, self.blobs, self.users = {'': 0}, {b'': 0}, {}
         self.string_heap, self.blob_heap, self.user_heap = bytearray(1), bytearray(1), bytearray(1)
         self.memo, self.code, self.data = {}, bytearray(), bytearray()
         self.notes, self.opened = collections.Counter(), set()          # opened: members other classes reach because their code was folded in
+        self.known = attributes or getattr(bodies, 'attributes', None) or program.attributes
         self.build()
 
     # ---- heaps ---------------------------------------------------------------------------------
@@ -225,6 +232,8 @@ class Assembly:
                 self.my_methods[k] = len(self.my_methods) + 1
                 for j in range(m.methods[k].parameterCount):
                     self.my_params[m.methods[k].parameterStart + j] = len(self.my_params) + 1
+            for j in self.trimmed(i):
+                self.my_methods['set', j] = len(self.my_methods) + 1
         n = p.assembly(self.image.assembly)
         self.row('Module', 0, self.s(m.string(self.image.name)), 1, 0, 0)
         self.row('Assembly', 0x8004, *n['version'], 0, 0, self.s(n['name']), self.s(n['culture']))
@@ -234,7 +243,7 @@ class Assembly:
             t = m.types[i]
             parent = p.type(t.parent)
             self.row('TypeDef', t.flags, self.s(m.string(t.name)), self.s(m.string(t.namespace)), self.token(parent) if parent is not None else None, fields, methods)
-            fields, methods = fields + t.fieldCount, methods + t.methodCount
+            fields, methods = fields + t.fieldCount, methods + t.methodCount + len(self.trimmed(i))
             up = p.outer.get(i)
             if up is not None:
                 self.row('NestedClass', self.mine[i], self.mine[up])
@@ -249,9 +258,19 @@ class Assembly:
                 self.field(i, t, f)
             for k in range(t.methodStart, t.methodStart + t.methodCount):
                 params = self.method(k, params)
+            for j in self.trimmed(i):                                  # public, by its name only, special to the compiler
+                d = m.methods[t.methodStart + m.properties[j].get]
+                self.row('MethodDef', None, 0, 0x886, self.s('set_' + m.string(m.properties[j].name)), self.b(b'\x20\x01\x01' + self.sig(p.type(d.returns))), params)
+                self.pending.append(('set', j))
             self.semantics(i, t)
             self.overrides(i, t)
         self.attributes(order)
+
+    def trimmed(self, i):
+        """Properties of a type whose setter the build left out, as nothing in the game calls it. Inlined code of the engine does
+        what they do, so recovered methods call them, and the engine itself always has them."""
+        t, names = self.m.types[i], {n[1] if isinstance(n, tuple) else n for n in PROPERTIES.get(self.p.full[i], {}).values()}
+        return [j for j in range(t.propertyStart, t.propertyStart + t.propertyCount) if names and self.m.string(self.m.properties[j].name) in names and self.m.properties[j].set < 0 <= self.m.properties[j].get]
 
     def layout(self, i, t):
         kind = t.flags & 0x18
@@ -358,6 +377,8 @@ class Assembly:
                 for x, code in ((get, 2), (put, 1)):
                     if x is not None:
                         self.row('MethodSemantics', code, self.my_methods[x], ('Property', r))
+                if ('set', j) in self.my_methods:
+                    self.row('MethodSemantics', 1, self.my_methods['set', j], ('Property', r))
         if t.eventCount:
             self.row('EventMap', self.mine[i], len(self.rows['Event']) + 1)
             for j in range(t.eventStart, t.eventStart + t.eventCount):
@@ -429,7 +450,7 @@ class Assembly:
                 event += 1
                 table[self.m.events[j].token] = ('Event', event)
         table[0x20000001] = ('Assembly', 1)
-        for token, found in self.p.attributes(self.image).items():
+        for token, found in self.known(self.image).items():
             owner = table.get(token)
             if owner is None:
                 continue
@@ -497,6 +518,11 @@ class Assembly:
         base = 0x2000
         head = 72
         for k in self.pending:
+            if isinstance(k, tuple):
+                self.code += bytes(-len(self.code) % 4)
+                starts.append(base + head + len(self.code))
+                self.code += bytes([len(THROW) << 2 | 2]) + THROW
+                continue
             d = self.m.methods[k]
             if d.flags & 0x400 or self.runtime(d) or k in self.natives:          # abstract, or supplied by the runtime or by another library
                 starts.append(0)
@@ -514,7 +540,7 @@ class Assembly:
                     self.code += bytes(-len(self.code) % 4) + struct.pack('<I', 0x41 | (24 * len(handlers) + 4) << 8) + b''.join(struct.pack('<6I', *h) for h in handlers)
         self.rows['MethodDef'] = [(a, *r[1:]) for a, r in zip(starts, self.rows['MethodDef'])]
         family = collections.defaultdict(list)
-        for k in self.my_methods if any(table == 'MethodDef' and self.m.methods[k].flags & 0x40 for table, k in self.opened) else ():
+        for k in [k for k in self.my_methods if not isinstance(k, tuple)] if any(table == 'MethodDef' and self.m.methods[k].flags & 0x40 for table, k in self.opened) else ():
             if self.m.methods[k].flags & 0x40:
                 family[self.m.methods[k].name, self.m.methods[k].slot].append(k)
         for table, k in [x for x in self.opened if x[0] == 'MethodDef' and self.m.methods[x[1]].flags & 0x40]:              # an override may not be harder to reach than what it overrides

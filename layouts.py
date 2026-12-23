@@ -81,6 +81,8 @@ def use_reference_types(path=None, generator=None, files=()):
         if get('class') == '':
             return None
         key = '|'.join((get('asm'), get('ns'), get('class')))
+        if key == END:
+            raise ValueError('a chained list, which the fast reader does not know')
         if key not in table:
             node = None
             if generator is not None:
@@ -107,3 +109,27 @@ def use_reference_types(path=None, generator=None, files=()):
 
     TypeTreeHelper.get_ref_type_node = ref_node
     unity_text.REFERENCE_NODE = layout
+    if not hasattr(TypeTreeHelper, 'plain_read_value'):
+        TypeTreeHelper.plain_read_value = TypeTreeHelper.read_value
+        TypeTreeHelper.read_value = read_value
+
+
+# Unity 2019.3 to 2021.1 writes the referenced objects one after the other, without a count and without numbers: the fields that
+# point at them mean "the third one". A type that does not exist marks the end.
+END = 'FAKE_ASM|UnityEngine.DMAT|Terminus'
+
+
+def read_value(node, reader, config):
+    from UnityPy.helpers import TypeTreeHelper as helper
+    kids = node.m_Children
+    if node.m_Type != 'ManagedReferencesRegistry' or len(kids) != 2 or kids[1].m_Name != '00000000':
+        return helper.plain_read_value(node, reader, config)
+    names, config = {c.m_Type: c for c in kids[1].m_Children}, config.copy()
+    config.as_dict = config.has_registry = True
+    out = {'version': helper.read_value(kids[0], reader, config), 'chain': []}
+    while True:
+        kind = helper.read_value(names['ReferencedManagedType'], reader, config)
+        if '|'.join((kind['asm'], kind['ns'], kind['class'])) == END:
+            return out
+        inside = helper.get_ref_type_node({'type': kind}, config.assetsfile)
+        out['chain'].append({'type': kind, 'data': helper.read_value(inside, reader, config) if inside else None})

@@ -173,10 +173,11 @@ class Emitter:
     def registry(self, indent, key, v):
         """[SerializeReference] objects: each entry has the layout of its own class."""
         pad = ' ' * indent
-        self.out += [f'{pad}{key}:', f'{pad}  version: {v["version"]}', f'{pad}  RefIds:' + ('' if v['RefIds'] else ' []')]
-        for r in v['RefIds']:
+        chain = 'chain' in v                                                # before Unity 2021.2 the objects have their place in the list as a name
+        self.out += [f'{pad}{key}:', f'{pad}  version: {v["version"]}'] + ([] if chain else [f'{pad}  RefIds:' + ('' if v['RefIds'] else ' []')])
+        for i, r in enumerate(v['chain'] if chain else v['RefIds']):
             t = r['type'] if isinstance(r['type'], dict) else {k: getattr(r['type'], k) for k in ('class', 'ns', 'asm')}
-            self.out += [f'{pad}  - rid: {r["rid"]}', f'{pad}    type: {{class: {text(t["class"])}, ns: {text(t["ns"])}, asm: {text(t["asm"])}}}']
+            self.out += [f'{pad}  {i:08X}:' if chain else f'{pad}  - rid: {r["rid"]}', f'{pad}    type: {{class: {text(t["class"])}, ns: {text(t["ns"])}, asm: {text(t["asm"])}}}']
             node = REFERENCE_NODE(t) if t['class'] else None
             if node is None:
                 continue

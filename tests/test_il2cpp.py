@@ -4,9 +4,11 @@ from types import SimpleNamespace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'il2cpp'))
+import attributes  # noqa: E402
 import guards  # noqa: E402
 import il  # noqa: E402
 import lift  # noqa: E402
+import metadata  # noqa: E402
 import native  # noqa: E402
 import program  # noqa: E402
 import x64  # noqa: E402
@@ -614,6 +616,49 @@ class Constants(unittest.TestCase):
 
     def test_length_in_bytes(self):
         self.assertEqual(self.read(lambda t: len(t.encode())), self.TEXTS)
+
+
+class Attributes(unittest.TestCase):
+    """Attribute values that a build keeps as code."""
+    KINDS = {'float': Type('prim', 'float'), 'int': Type('prim', 'int'), 'string': Type('prim', 'string'), 'bool': Type('prim', 'bool'), 'type': Type('def', 'System.Type', 5), 'list': Type('array', of=Type('prim', 'string'))}
+
+    def values(self):
+        x = object.__new__(attributes.Values)
+        x.p = SimpleNamespace(enum_type=lambda i: Type('prim', 'int') if i == 9 else None, find={'System.Type': 5})
+        x.m = SimpleNamespace(methods=[], string=lambda n: n)
+        return x
+
+    def value(self, v, kind, lists=None):
+        return self.values().value(v, kind, lists or {})[1]
+
+    def test_numbers(self):
+        self.assertEqual(self.value(const(0x40a00000, 32), self.KINDS['float']), 5.0)
+        self.assertEqual(self.value(const(0xffffffff, 32), self.KINDS['int']), -1)
+        self.assertEqual(self.value(const(0xffffffff, 32), Type('def', 'Kind', 9)), -1)
+        self.assertIs(self.value(const(1, 8), self.KINDS['bool']), True)
+        with self.assertRaises(Unknown):
+            self.value(E('param', 3, 32), self.KINDS['int'])
+
+    def test_types_and_texts(self):
+        t = Type('def', 'Thing', 1)
+        self.assertIs(self.value(E('helper', (0x1000, (E('usage', ('type', t), 64),)), 64), self.KINDS['type']), t)
+        self.assertEqual(self.value(E('text', 'Label', 64), self.KINDS['string']), 'Label')
+        self.assertIsNone(self.value(const(0), self.KINDS['string']))
+        with self.assertRaises(Unknown):
+            self.value(E('helper', (0x1000, (const(0),)), 64), self.KINDS['type'])
+
+    def test_lists(self):
+        e = E('newarr', (const(3, 32),), 64)
+        rows = {id(e): [(const(0, 32), E('text', 'a', 64)), (const(2, 32), E('text', 'c', 64))]}
+        self.assertEqual([v for _, v in self.value(e, self.KINDS['list'], rows)], ['a', None, 'c'])
+
+    def test_which_way_a_version_keeps_them(self):
+        x = object.__new__(metadata.Metadata)
+        x.data = bytes(400)
+        for version, way in (27, 'attrtypes'), (29, 'attrdata'):
+            x.version = version
+            for has in metadata.LAYOUTS:
+                self.assertEqual(x.fits(has) == 'attributes are kept another way in this version', way not in has)
 
 
 if __name__ == '__main__':

@@ -3,7 +3,7 @@ import collections, gc, struct
 
 import guards
 import machine as mc
-from assembly import packed
+from assembly import PROPERTIES, packed
 from machine import E, as_int, binary, compare, const, isc, negate, real, tr, zx
 from program import Type, prim
 from native import Border
@@ -28,14 +28,8 @@ GETTERS = {'UnityEngine.Matrix4x4': {'identityMatrix': 'get_identity', 'zeroMatr
            'System.ArraySegment`1': {'_array': 'get_Array', '_offset': 'get_Offset', '_count': 'get_Count'}}
 MAKERS = {'System.Nullable`1': (('value',), ('hasValue', 'has_value')), 'System.Collections.Generic.KeyValuePair`2': (('key',), ('value',)), 'System.ArraySegment`1': (('_array',), ('_offset',), ('_count',)),
           'UnityEngine.Ray': (('m_Origin',), ('m_Direction',))}      # what their constructors take
-# properties of the engine that do nothing but read and write a field; games often ship without them, the engine always has them
-PROPERTIES = {'UnityEngine.Plane': {'m_Normal': 'normal', 'm_Distance': 'distance'}, 'UnityEngine.Ray': {'m_Origin': 'origin', 'm_Direction': 'direction'}, 'UnityEngine.Bounds': {'m_Center': 'center', 'm_Extents': 'extents'},
-              'UnityEngine.Rect': {'m_XMin': 'x', 'm_YMin': 'y', 'm_Width': 'width', 'm_Height': 'height'}, 'UnityEngine.Vector3Int': {'m_X': 'x', 'm_Y': 'y', 'm_Z': 'z'}, 'UnityEngine.Vector2Int': {'m_X': 'x', 'm_Y': 'y'},
-              'UnityEngine.LayerMask': {'m_Mask': 'value'}, 'UnityEngine.Keyframe': {'m_Time': 'time', 'm_Value': 'value', 'm_InTangent': 'inTangent', 'm_OutTangent': 'outTangent'}, 'UnityEngine.RaycastHit': {'m_Point': 'point', 'm_Normal': 'normal', 'm_Distance': 'distance'},
-              'UnityEngine.RaycastHit2D': {'m_Centroid': 'centroid', 'm_Point': 'point', 'm_Normal': 'normal', 'm_Distance': 'distance', 'm_Fraction': 'fraction'}, 'UnityEngine.SceneManagement.Scene': {'m_Handle': ('handle', None)},
-              'UnityEngine.RectInt': {'m_XMin': 'x', 'm_YMin': 'y', 'm_Width': 'width', 'm_Height': 'height'}, 'UnityEngine.BoundsInt': {'m_Position': 'position', 'm_Size': 'size'}}
 
-
+VECTORS = {'UnityEngine.Vector2', 'UnityEngine.Vector3', 'UnityEngine.Vector4', 'UnityEngine.Quaternion', 'UnityEngine.Color'}
 KEPT_BY = {('MemoryPack.MemoryPackFormatterProvider/Check`1', 'registered'): 'IsRegistered'}          # what a generic method of the enclosing class returns
 STAND_INS = {('UnityEngine.Quaternion', 'Internal_FromEulerRad'): ('EulerRotation', True), ('UnityEngine.Quaternion', 'Internal_ToEulerRad'): ('ToEuler', False)}
 
@@ -125,6 +119,7 @@ class Writer:
                     todo.append(n)
         self.blocks = [b for b in self.blocks if b.index in live]
         self.live = live
+        self.joined()
         self.uses, self.need, self.users = collections.Counter(), {}, {}
         todo = []
 
@@ -1415,6 +1410,25 @@ class Writer:
             by.setdefault(path[:1], []).append((path[1:], v))
         return [(p, v[0][1] if len(v) == 1 and not v[0][0] else self.x.build(self.x.type_of_path(t, p), v)) for p, v in by.items()]
 
+    def joined(self):
+        """A vector that is stored number by number, all in one go, was one value in the source."""
+        for b in self.blocks:
+            out, k = [], 0
+            while k < len(b.stmts):
+                q = b.stmts[k]
+                k += 1
+                if q.op == 'store' and q.a[0] in ('obj', 'statics') and len(q.a[3]) > 1 and q.a[3][-1][1].name in VECTORS:
+                    t, up = q.a[3][-1][1], q.a[3][:-1]
+                    n = len(self.s.fields(t))
+                    rows = [q, *b.stmts[k:k + n - 1]]
+                    if len(rows) == n and all(r.op == 'store' and r.a[0] == q.a[0] and self.x.same_place(r.a[1:3], q.a[1:3]) and r.a[3][:-1] == up and r.a[3][-1][1] == t for r in rows) and len({r.a[3][-1][0] for r in rows}) == n:
+                        v = E('make', (t, tuple((r.a[3][-1:], r.a[4]) for r in rows)), 0, False, t)
+                        last, k = rows[-1], k + n - 1
+                        q = E('store', (*q.a[:3], up, v, *q.a[5:]), 0, False, t)
+                        q.block, q.seq = last.block, last.seq
+                out.append(q)
+            b.stmts = out
+
     def property(self, f, owner, write=False):
         name = PROPERTIES.get(owner.name, {}).get(self.m.string(self.m.fields[f].name))
         if isinstance(name, tuple):
@@ -2030,6 +2044,11 @@ class Recovery:
         except Unknown as e:
             self.unclear[k] = str(e)
             return None
+
+    def attributes(self, image):
+        """{token: [(constructor, values, named values)]} of everything in an assembly."""
+        from attributes import Values
+        return Values(self).of(image) if self.machine else self.p.attributes_of(image)
 
     def room(self, i):
         """The size a type was given on purpose, larger than its fields need; else 0."""

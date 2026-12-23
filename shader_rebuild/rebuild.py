@@ -165,7 +165,7 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
     pf = tree['m_ParsedForm']
     blob = us.ShaderBlob(tree, platform)
     api = us.PLATFORMS[platform]
-    names, flags = pf['m_KeywordNames'], pf['m_KeywordFlags']
+    names, flags = us.keywords(pf)
     more = [(us.ShaderBlob(t, platform), t['m_ParsedForm']) for t in more]
     stem = shader_path.stem
     folder_name = f'{stem}_programs' + ('' if visible else '~')      # Unity leaves folders ending in ~ alone
@@ -183,11 +183,11 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
     for si, ss in enumerate(pf['m_SubShaders']):
         for pi, p in enumerate(ss['m_Passes']):
             if p['m_Type'] == 0:
-                plans[(si, pi)] = planning.plan_pass(blob, p, names, flags, [(b, q['m_SubShaders'][si]['m_Passes'][pi], q['m_KeywordNames'], q['m_KeywordFlags']) for b, q in more])
+                plans[(si, pi)] = planning.plan_pass(blob, p, names, flags, [(b, q['m_SubShaders'][si]['m_Passes'][pi], *us.keywords(q)) for b, q in more])
     used = set().union(*[set().union(*pl.combos) for pl in plans.values() if pl])
     every = dict(zip(names, flags))
     for _, q in more:
-        every = {**dict(zip(q['m_KeywordNames'], q['m_KeywordFlags'])), **every}
+        every = {**dict(zip(*us.keywords(q))), **every}
     unused = planning.unused_keyword_declarations([*every], [*every.values()], used)
     for si, ss in enumerate(pf['m_SubShaders']):
         lines += ['\tSubShader', '\t{']
@@ -270,7 +270,7 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
         lines.append(f'\tDependency {sl.quote(dep["from"])} = {sl.quote(dep["to"])}')
     if pf['m_CustomEditorName']:
         lines.append(f'\tCustomEditor {sl.quote(pf["m_CustomEditorName"])}')
-    for entry in pf['m_CustomEditorForRenderPipelines']:
+    for entry in pf.get('m_CustomEditorForRenderPipelines', ()):       # since Unity 2021.2
         lines.append(f'\tCustomEditorForRenderPipeline {sl.quote(entry["customEditorName"])} '
                      f'{sl.quote(entry["renderPipelineType"])}')
     lines.append('}')

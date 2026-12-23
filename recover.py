@@ -453,7 +453,7 @@ class Recover:
         if lost:
             self.missing['object of the same file not written'] += len(lost)
             self.notes['references into nothing'].append(f'{rel}: {len(lost)}, first {sorted(lost)[:5]}')
-        return text
+        return self.code.in_text(text) if self.code else text
 
     @staticmethod
     def watched(ref, owner, asked):
@@ -651,13 +651,19 @@ class Recover:
         self.step(0.01, 'Reading the game')
         self.plan()
         self.step(0.12, 'Recovering code')
-        monos, seen = [], set()
+        monos, seen, used = [], set(), set()
+        for sf in self.shared + [self.b.side.file(f'level{i}') for i in self.picked()]:              # the scripts that something is made of
+            for s in sf.script_types or ():
+                used.add((id(self.b.side.external(sf, s.local_serialized_file_index)[1]), s.local_identifier_in_file))
         for sf in self.shared + [self.b.side.file('globalgamemanagers.assets')] + [self.b.side.file(f'level{i}') for i in self.picked()]:
             for o in sf.objects.values():
                 if o.type.name == 'MonoScript':
                     x = o.read_typetree()
                     a = x['m_AssemblyName']
                     k = (a[:-4] if a.endswith('.dll') else a, x['m_Namespace'], x['m_ClassName'])
+                    blank = x.get('m_PropertiesHash')
+                    if isinstance(blank, dict) and not any(blank.values()) and (id(sf), o.path_id) not in used:
+                        continue                         # before Unity 2021 code files without a component are listed too
                     if k not in seen:
                         seen.add(k)
                         monos.append((*k, x['m_ExecutionOrder']))
@@ -690,11 +696,23 @@ class Recover:
              'assemblies': {a: [f, self.code.why.get(a, '')] for a, f in sorted(self.code.fate.items()) if f != 'engine'} if self.code else {}}
         if self.methods:                        # packages and the engine come from Unity, so only the rest matters
             r['methods recovered from machine code'] = {a: m for a, m in sorted(self.methods.items()) if not self.code or self.code.fate.get(a) in ('source', 'library')}
+            r['methods in all'] = count = methods(self.methods, self.code.fate if self.code else {})
+            self.log('Il2Cpp: ' + '; '.join(f'{text} {good} of {good + bad} methods recovered' for text, (good, bad) in count.items() if good + bad))
         (self.out / 'recovery-report.json').write_text(json.dumps(r, indent=1, ensure_ascii=False))
         self.log('written: ' + ', '.join(f'{v} {k}' for k, v in r['written'].items()))
         for k, v in r['problems'].items():
             self.log(f'{len(v)} x {k}, e.g. {str(v[0])[:220]}')
         self.log(f'references without a target: {sum(self.missing.values())} {dict(self.missing.most_common(8))}')
+
+
+def methods(found, fate):
+    """{which methods: [recovered, not recovered]}: those the project runs on, and those that Unity's own packages bring anyway."""
+    out = {'needed by the project:': [0, 0], 'replaced by real packages:': [0, 0]}
+    for a, m in found.items():
+        row = out['replaced by real packages:' if fate.get(a) in ('package', 'engine') else 'needed by the project:']
+        row[0] += m['recovered']
+        row[1] += m['not recovered']
+    return out
 
 
 def main():

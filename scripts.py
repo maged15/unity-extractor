@@ -15,17 +15,21 @@ from pathlib import Path
 import project_files as pf
 import unity_fileid
 from package_table import SPACE, TYPE
+from package_versions import choose, order, unity
 
 GENERATED = ('__JobReflectionRegistrationOutput__*.cs', '-BurstDirectCallInitializer.cs', 'UnitySourceGeneratedAssemblyMonoScriptTypes_v1.cs')
 SYSTEM = re.compile(r'(System($|\.)|mscorlib$|netstandard$|Mono\.|Microsoft\.(CSharp|Win32)|WindowsBase$|Accessibility$|I18N|UnityEngine($|\.)|UnityEditor)')
 SERIALIZED = ('UnityEngine', 'System', 'mscorlib', 'netstandard', 'Mono.', 'Microsoft.')
 
 
+def hubs():
+    return Path.home() / 'Unity/Hub/Editor', Path('/opt/unity/editors'), Path('C:/Program Files/Unity/Hub/Editor'), Path('/Applications/Unity/Hub/Editor')
+
+
 def find_editor(version, given=None):
     """The Data folder of an installed editor of this version (or the one given)."""
-    home = Path.home()
     places = [Path(given)] if given else []
-    for root in (home / 'Unity/Hub/Editor', Path('/opt/unity/editors'), Path('C:/Program Files/Unity/Hub/Editor'), Path('/Applications/Unity/Hub/Editor')):
+    for root in hubs():
         places += [root / version / 'Editor', root / version]
     for p in places:
         for q in (p, p / 'Data', p / 'Unity.app/Contents'):
@@ -34,11 +38,46 @@ def find_editor(version, given=None):
     return None
 
 
+def find_compiler(editor=None):
+    """[command] of a C# compiler: from this editor, from any other installed one, or from the .NET SDK. The game's own assemblies are what it compiles against."""
+    others = [q for r in hubs() if r.is_dir() for p in sorted(r.iterdir(), reverse=True) for q in (p / 'Editor/Data', p / 'Unity.app/Contents')]
+    for d in [editor] * bool(editor) + others:
+        for host in d / 'NetCoreRuntime/dotnet', d / 'NetCoreRuntime/dotnet.exe':
+            if host.is_file() and (d / 'DotNetSdkRoslyn/csc.dll').is_file():
+                return [str(host), str(d / 'DotNetSdkRoslyn/csc.dll')]
+    host = shutil.which('dotnet')
+    if host:
+        r = subprocess.run([host, '--list-sdks'], capture_output=True, text=True, env={**os.environ, 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'})
+        rows = [m for m in re.finditer(r'^((\d+)\S*) \[(.*)\]$', r.stdout, re.M)]
+        for m in sorted(rows, key=lambda m: order(m[1]), reverse=True):
+            csc = Path(m[3]) / m[1] / 'Roslyn/bincore/csc.dll'
+            if csc.is_file():
+                return [host, str(csc)]
+    return None
+
+
+def language(version):
+    """The C# version that a Unity version understands."""
+    v = unity(version)
+    return '9.0' if v >= (2021, 2) else '8.0' if v >= (2020, 2) else '7.3'
+
+
+# in every editor from 2019.2 on; a name that an editor does not know would keep the project from opening
+MODULES = ('ai androidjni animation assetbundle audio cloth director imageconversion imgui jsonserialize particlesystem physics physics2d screencapture terrain '
+           'terrainphysics tilemap ui uielements umbra unityanalytics unitywebrequest unitywebrequestassetbundle unitywebrequestaudio unitywebrequesttexture '
+           'unitywebrequestwww vehicles video vr wind xr').split()
+UNITYS_OWN = 'Assembly-CSharp', 'Assembly-CSharp-firstpass'
+TABLE_FROM = (2022, 3)         # the Unity version whose packages package_scripts.json was made from
+
+
 class Scripts:
+    version, listed = '2022.3', {}
+
     def __init__(self, data, generator, monoscripts, writer, editor=None, mode='auto', versions=None, log=print):
         self.managed, self.gen, self.w, self.editor, self.mode, self.log = data, generator, writer, editor, mode, log
         self.monos = monoscripts                      # [(assembly without .dll, namespace, class, execution order)]
         self.table = json.loads((Path(__file__).parent / 'package_scripts.json').read_text())
+        self.listed = json.loads((Path(__file__).parent / 'package_versions.json').read_text())
         self.versions = versions or {}
         self.fate, self.why, self.packages, self.compared = {}, {}, {}, {}
         self.refs = {}
@@ -49,7 +88,7 @@ class Scripts:
         # a package may add files to an assembly of another one; its entry for that assembly is empty then
         owner = {a: p for full in (False, True) for p, v in self.table.items() for a, c in v['assemblies'].items() if bool(c) == full}
         lib = {d: p for p, v in self.table.items() for d in v['libraries']}
-        jit = set()
+        jit = {f'{n}.dll' for n in (Path(__file__).parent / 'framework_dlls.txt').read_text().split()}
         if self.editor:
             jit = {p.name for d in ('unityjit-win32', 'unityjit-win32/Facades') for p in (self.editor / 'MonoBleedingEdge/lib/mono' / d).glob('*.dll')}
             jit |= {p.name for p in (self.editor / 'Managed/UnityEngine').glob('*.dll')}
@@ -67,7 +106,7 @@ class Scripts:
                     self.fate[a], self.packages[p] = 'package', None
                     if unknown:
                         self.why[a] = f'not in the package table: {", ".join(sorted(unknown)[:5])}'
-            elif dll.name in jit or (not self.editor and SYSTEM.match(a)):
+            elif dll.name in jit:
                 self.fate[a] = 'engine'
             elif p or dll.name in lib:
                 self.fate[a], self.packages[p or lib[dll.name]] = 'package', None
@@ -75,6 +114,11 @@ class Scripts:
                 self.fate[a] = 'engine'
             else:
                 self.fate[a] = 'own'
+        for p in {owner.get(a) for a, f in self.fate.items() if f == 'library'} - {None}:            # all of a package, or nothing of it
+            self.packages.pop(p, None)
+            for a, f in self.fate.items():
+                if owner.get(a) == p and f == 'package':
+                    self.fate[a], self.why[a] = 'library', f'the rest of {p} differs from the table'
         recommended = {}
         if self.editor:
             f = self.editor / 'Resources/PackageManager/Editor/manifest.json'
@@ -82,8 +126,9 @@ class Scripts:
                 recommended = json.loads(f.read_text())['packages']
         for p in self.packages:
             whole = all(used[a] <= c.keys() for a, c in self.table[p]['assemblies'].items() if c)
-            v = self.versions.get(p) or (self.table[p].get('source') or self.table[p]['version'] if whole else None) or recommended.get(p, {}).get('version') or self.table[p]['version']
-            self.packages[p] = v
+            t, near = self.table[p], unity(self.version) == TABLE_FROM
+            given = None if p.startswith('com.unity.render-pipelines.') and unity(self.version) >= (2021, 2) else choose(self.listed.get(p, {}), self.version)      # those editors bring their own
+            self.packages[p] = self.versions.get(p) or t.get('source') or (t['version'] if whole and near else None) or recommended.get(p, {}).get('version') or (None if near else given) or t['version']
         # a package that another one brings in keeps the version that one asks for, unless it needs a newer one
         return self
 
@@ -94,7 +139,7 @@ class Scripts:
         env = {**os.environ, 'DOTNET_ROLL_FORWARD': 'Major', 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'}
         for _ in range(3):
             shutil.rmtree(out, ignore_errors=True)
-            r = subprocess.run([tool, '--disable-updatecheck', '-p', '-lv', 'CSharp9_0', '-r', str(self.managed), '-o', str(out), str(self.managed / f'{a}.dll')], capture_output=True, text=True, env=env)
+            r = subprocess.run([tool, '--disable-updatecheck', '-p', '-lv', 'CSharp' + language(self.version).replace('.', '_'), '-r', str(self.managed), '-o', str(out), str(self.managed / f'{a}.dll')], capture_output=True, text=True, env=env)
             files = list(out.rglob('*.cs'))
             if r.returncode == 0 and (out / f'{a}.csproj').exists() and files and all(f.stat().st_size for f in files):       # it can stop half way and leave empty files
                 return out
@@ -161,14 +206,13 @@ class Scripts:
 
     def compile(self, a, folder):
         """[(file, line, code, message)] of the compile errors."""
-        host = next((p for p in (self.editor / 'NetCoreRuntime/dotnet', self.editor / 'NetCoreRuntime/dotnet.exe') if p.exists()), None)
-        csc, out = self.editor / 'DotNetSdkRoslyn/csc.dll', self.work / 'built' / f'{a}.dll'
+        out = self.work / 'built' / f'{a}.dll'
         out.parent.mkdir(exist_ok=True)
         rsp = self.work / f'{a}.rsp'
-        rows = ['-nologo -target:library -langversion:9 -optimize+ -deterministic -unsafe -nostdlib -noconfig -warn:0', f'-out:"{out}"']
+        rows = ['-nologo -target:library -langversion:' + language(self.version) + ' -optimize+ -deterministic -unsafe -nostdlib -noconfig -warn:0', f'-out:"{out}"']
         rows += [f'-r:"{p}"' for p in sorted(self.managed.glob('*.dll')) if p.stem != a] + [f'"{p}"' for p in sorted(folder.rglob('*.cs'))]
         rsp.write_text('\n'.join(rows), encoding='utf-8')
-        r = subprocess.run([str(host), str(csc), '-noconfig', f'@{rsp}'], capture_output=True, text=True, env={**os.environ, 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'})
+        r = subprocess.run([*self.compiler, '-noconfig', f'@{rsp}'], capture_output=True, text=True, env={**os.environ, 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'})
         bad = [(m[1], int(m[2]), m[3], m[4]) for m in re.finditer(r'^(.*?)\((\d+),\d+\): error (CS\d+): (.*)$', r.stdout, re.M)]
         if r.returncode and not bad:
             raise RuntimeError(f'compiler failed: {(r.stdout + r.stderr).strip()[-300:]}')
@@ -191,6 +235,8 @@ class Scripts:
                     new = re.sub(rf'(?<![\w.]){clash[1]}\b(?!\.)', f'UnityEngine.{clash[1]}', l)
                     if new != l:
                         lines[n - 1], done = new, True
+                elif code == 'CS0117' and re.match(r"'(MonoBehaviour|ScriptableObject|StateMachineBehaviour)' does not contain a definition for '_002Ector'", message) and l.strip() == 'base._002Ector();':
+                    lines[n - 1], done = '', True                  # C# calls it by itself, before everything else, and to these classes the order means nothing
                 elif code == 'CS0220' and m:                       # constants fold in a checked context, the shipped code ran unchecked
                     lines[n - 1], done = f'{m[1]}unchecked({m[2]});', True
             path.write_text('\n'.join(lines), encoding='utf-8')
@@ -283,7 +329,10 @@ class Scripts:
         self.sort_out()
         own = [a for a, f in self.fate.items() if f == 'own']
         results = {}
-        if self.mode != 'libraries' and self.editor:
+        self.compiler = find_compiler(self.editor) if self.mode != 'libraries' else None
+        if self.mode != 'libraries' and not self.compiler:
+            self.log('scripts: no C# compiler found (install the .NET SDK or any Unity 2021.2 or newer), so code stays as DLLs')
+        if self.compiler:
             pick = own if self.mode == 'all' else [a for a in own if a.startswith('Assembly-CSharp') or self.is_game_code(a)]
             with ThreadPoolExecutor(3) as ex:
                 for a, r in zip(pick, ex.map(self.attempt, pick)):
@@ -295,12 +344,14 @@ class Scripts:
                 self.install_source(a, folder)
             else:
                 self.fate[a] = 'library'
-                self.install_library(a)
                 if folder is not None:
                     shutil.copytree(folder, self.w.root / 'DecompiledForReading' / a, dirs_exist_ok=True)
             self.why[a] = problem or '; '.join(notes)
+        self.renamed = [a for a in UNITYS_OWN if self.fate.get(a) == 'library']
         for a, f in self.fate.items():
-            if f == 'package':
+            if f == 'library':
+                self.install_library(a)
+            elif f == 'package':
                 self.link_package(a)
         self.defines = {d for d in self.defines if not re.match(r'DEBUG$|TRACE$|DEVELOPMENT_BUILD$|ENABLE_|UNITY_(EDITOR|ASSERTIONS|STANDALONE|DOTS_DEBUG|\d)', d)}
         self.manifest()
@@ -356,10 +407,27 @@ class Scripts:
         else:
             self.w.put('Assets/csc.rsp', '-unsafe\n-nowarn:0618,0612,0108,0114,0162,0168,0219,0414,0649,0169,0067,1998,4014,0659,0660,0661\n', pf.default(pf.guid_for('Assets/csc.rsp')))
 
+    renamed = ()
+
+    def in_dll(self, data):
+        """Unity leaves the components of a DLL out of a build when it has the name of an assembly Unity makes itself.
+        So such a DLL is called Assembly_CSharp: as long as before, so nothing in the file moves."""
+        for a in self.renamed:
+            for code in 'utf-8', 'utf-16-le':
+                old, more = a.encode(code), '-firstpass'.encode(code)
+                data = re.sub(re.escape(old) + b'(?!' + re.escape(more) + b')', a.replace('-', '_', 1).encode(code), data)
+        return data
+
+    def in_text(self, text):
+        """The same for names of types in scenes and assets."""
+        for a in self.renamed:
+            text = re.sub(rf'(?<=, ){a}(?=[,\]"\'\n])|(?<= asm: ){a}(?=[,}}])', a.replace('-', '_', 1), text)
+        return text
+
     def install_library(self, a):
-        rel = f'Assets/Plugins/Managed/{a}.dll'
+        rel = f'Assets/Plugins/Managed/{a.replace("-", "_", 1) if a in self.renamed else a}.dll'
         g = pf.guid_for(rel)
-        self.w.put(rel, (self.managed / f'{a}.dll').read_bytes(), pf.library(g, self.orders(a)))
+        self.w.put(rel, self.in_dll((self.managed / f'{a}.dll').read_bytes()), pf.library(g, self.orders(a)))
         for x, ns, c, _ in self.monos:
             if x == a:
                 self.refs[(a, ns, c)] = '{fileID: %d, guid: %s, type: 3}' % (unity_fileid.file_id(ns, c), g)
@@ -384,6 +452,7 @@ class Scripts:
         for d in sorted(root.glob('com.unity.modules.*')) if root else ():
             if d.is_dir():
                 have[d.name] = '1.0.0'
+        have = have or {f'com.unity.modules.{m}': '1.0.0' for m in MODULES}
         inner = {d for p in self.packages for d in self.table[p]['needs']}
         deps = {**have, **{p: v for p, v in self.packages.items() if p not in inner or p in self.versions or '://' in str(v)}}
         self.direct = {p: self.packages[p] for p in self.packages}

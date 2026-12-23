@@ -103,6 +103,10 @@ def _program_dxbc(entry: bytes) -> bytes:
 
 def program(entry: bytes):
     """(gpu program type, keywords, code, [(vertex channel, input)]) of a program entry."""
+    return _program(entry)[:4]
+
+
+def _program(entry: bytes):
     version, kind = struct.unpack_from('<2I', entry, 0)
     at = 20 + 4 * (version >= 201608170)
 
@@ -127,7 +131,14 @@ def program(entry: bytes):
         count = struct.unpack_from('<I', entry, at + 4)[0]
         if count <= 32 and at + 8 + 8 * count <= len(entry):
             channels = [struct.unpack_from('<2I', entry, at + 8 + 8 * i) for i in range(count)]
-    return kind, keywords, code, channels
+            at += 8 + 8 * count
+    return kind, keywords, code, channels, at
+
+
+def attached(entry: bytes) -> dict | None:
+    """The parameters of a program, which follow it before Unity 2021.2 and are an entry of their own later."""
+    rest = entry[_program(entry)[4]:]
+    return unity_param_blob.parse(struct.pack('<I', unity_param_blob.MAGIC) + rest, strict=True) if len(rest) > 4 else None
 
 
 def platforms(tree: dict) -> list[int]:
@@ -177,8 +188,37 @@ def _slot(record: dict, key: str = 'm_Index') -> int:
     return slot if slot < 2**31 else slot - 2**32
 
 
-def _common(stage: dict, names: dict) -> Parameters:
-    cp = stage['m_CommonParameters']
+def _listed(sub: dict) -> list:
+    """[(index of the name, is it local)] of a variant's keywords, before Unity 2021.2: they are among the names of the pass."""
+    if 'm_GlobalKeywordIndices' in sub:
+        return [(k, False) for k in sub['m_GlobalKeywordIndices']] + [(k, True) for k in sub['m_LocalKeywordIndices']]
+    return [(k, False) for k in sub['m_KeywordIndices']]
+
+
+def tiers(stage: dict) -> list:
+    """[(variants, where their parameters are)]. Before Unity 2021.2 there is one list, and each variant holds its parameters itself."""
+    if 'm_PlayerSubPrograms' in stage:
+        places = stage['m_ParameterBlobIndices']
+        return [(programs, places[i] if places else []) for i, programs in enumerate(stage['m_PlayerSubPrograms'])]
+    return [(stage['m_SubPrograms'], [])]
+
+
+def keywords(form: dict) -> tuple[list, list]:
+    """(names, flags) of a shader's keywords. The lowest flag says that a keyword is local."""
+    if 'm_KeywordNames' in form:
+        return form['m_KeywordNames'], form['m_KeywordFlags']
+    found = {}
+    for p in (p for s in form['m_SubShaders'] for p in s['m_Passes']):
+        names = _names(p)
+        for stage in STAGES:
+            for programs, _ in tiers(p[stage]):
+                for sub in programs:
+                    for k, local in _listed(sub):
+                        found[names[k]] = found.get(names[k], 0) | local
+    return [*found], [*found.values()]
+
+
+def _common(cp: dict, names: dict) -> Parameters:
     out = Parameters()
 
     def param(p, matrix):
@@ -211,6 +251,14 @@ def _common(stage: dict, names: dict) -> Parameters:
         out.buffers_srv[names[b['m_NameIndex']]] = _slot(b)
     for u in cp['m_UAVParams']:
         out.uavs[names[u['m_NameIndex']]] = _slot(u)
+    return out
+
+
+def _merge(base: Parameters, own: Parameters) -> Parameters:
+    out = Parameters(**{k: {**getattr(own, k), **getattr(base, k)} for k in ('bindings', 'textures', 'samplers', 'buffers_srv', 'uavs')})
+    for name in [*base.buffers, *(n for n in own.buffers if n not in base.buffers)]:
+        a, b = base.buffers.get(name), own.buffers.get(name)
+        out.buffers[name] = ConstantBuffer(name, max(x.size for x in (a, b) if x), {**(b.params if b else {}), **(a.params if a else {})}, list(a and a.structs or b and b.structs or []))
     return out
 
 
@@ -249,10 +297,9 @@ def stage_variants(blob: ShaderBlob, pass_tree: dict, stage_name: str, keyword_n
         return []
     stage = pass_tree['progVertex' if joined else stage_name]
     names = _names(pass_tree)
-    common = _common(stage, names)
+    common = _common(stage['m_CommonParameters'], names) if 'm_CommonParameters' in stage else Parameters()
     variants = []
-    for tier, programs in enumerate(stage['m_PlayerSubPrograms']):
-        param_indices = stage['m_ParameterBlobIndices'][tier] if stage['m_ParameterBlobIndices'] else []
+    for programs, param_indices in tiers(stage):
         for i, sub in enumerate(programs):
             if sub['m_GpuProgramType'] not in GPU_TYPES[blob.platform]:
                 continue
@@ -260,8 +307,13 @@ def stage_variants(blob: ShaderBlob, pass_tree: dict, stage_name: str, keyword_n
             if i < len(param_indices):
                 parsed = unity_param_blob.parse(blob.entry(param_indices[i]), strict=True)
                 params = _merge_blob(common, parsed)
-            keywords = frozenset(keyword_names[k] for k in sub['m_KeywordIndices'])
+            elif 'm_PlayerSubPrograms' not in stage:
+                params = _merge(common, _common(sub.get('m_Parameters', sub), names))
+            keywords = frozenset(keyword_names[k] for k in sub['m_KeywordIndices']) if 'm_PlayerSubPrograms' in stage else frozenset(names[k] for k, _ in _listed(sub))
             entry = blob.entry(sub['m_BlobIndex'])
+            if 'm_PlayerSubPrograms' not in stage:
+                own = attached(entry)
+                params = _merge_blob(params, own) if own else params
             if blob.platform == D3D11:
                 variants.append(Variant(keywords=keywords, dxbc=_program_dxbc(entry), gpu_type=sub['m_GpuProgramType'],
                                         requirements=sub['m_ShaderRequirements'], params=params))

@@ -199,6 +199,7 @@ def loose(r):
         rel = 'Assets/Editor/UnityExtractor/AddressablesSetup.cs'
         w.put(rel, ADDRESSABLES, pf.script(pf.guid_for(rel)))
         r.stats['addressable entries'] += len(rows)
-        lost = [c['internal'] for c in r.catalog if c['guid'] and not c.get('project')]
+        there = {c['guid'] for c in r.catalog if c.get('project')}                    # a sprite and its texture have an entry each, with one GUID
+        lost = [c['internal'] for c in r.catalog if c['guid'] and c['guid'] not in there]
         for x in lost:
             r.notes['addressable without a file'].append(x)

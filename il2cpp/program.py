@@ -528,6 +528,27 @@ class Program:
             out[token] = found
         return out
 
+    def attribute_code(self, image):
+        """{token: the function that makes its attributes}, in builds that keep them as code."""
+        m, l, w = self.m, self.l, self.w
+        if 'attributesInfo' not in m.at or 'imageattrs' not in m.has:
+            return {}
+        base, size = m.at['attributesInfo']
+        total, first = size // 12, 0
+        table = None
+        module = self.modules.get(m.string(image.name))
+        if m.version >= 27:                                               # each module has its own table
+            table = l.ptr(module + 13 * w) if module else None
+        elif self.code is not None:                                       # one for all, with its length in front
+            first = image.attributeStart
+            table = next((l.ptr(a) for a in range(self.code - 24 * w, self.code, w) if l.inside(a - w) and l.ptr(a - w) == total), None)
+        if not table or not l.inside(table) or not image.attributeCount:
+            return {}
+        rows = l.ptrs(table, first + image.attributeCount)[first:]
+        if not all(l.inside(a, True) for a in rows):
+            return {}
+        return {struct.unpack_from('<I', m.data, base + 12 * (image.attributeStart + k))[0]: a for k, a in enumerate(rows)}
+
     def read_attributes(self, at):
         from assembly import signed, unpack
         d, m = self.m.data, self.m

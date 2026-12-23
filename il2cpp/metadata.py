@@ -100,6 +100,8 @@ class Metadata:
     def fits(self, has):
         """None, or why this layout cannot be right."""
         self.has = has
+        if ('attrdata' in has) != (self.version >= 29):                     # both ways of keeping attributes can fit the same sizes
+            return 'attributes are kept another way in this version'
         self.at, end = self.sections(has)
         if min((o for o, n in self.at.values() if n), default=0) != end and self.at['stringLiteral'][0] != end:
             return f'the header is not {end} bytes long'

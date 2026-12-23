@@ -30,6 +30,7 @@ MATH = {k + x: (v, n) for k, v, n in (('sin', 'Sin', 1), ('cos', 'Cos', 1), ('ta
 
 NO_WAY_BACK = {'__cxa_throw', '__cxa_rethrow', '_Unwind_Resume', 'abort', 'exit', '_ZSt9terminatev', '__stack_chk_fail', '_CxxThrowException'}
 
+NUMBERS = {'eq', 'ne', 'slt', 'sle', 'sgt', 'sge', 'ult', 'ule', 'ugt', 'uge'}
 
 class Runtime:
     """Which addresses are which of the runtime's own functions."""
@@ -579,7 +580,6 @@ class Lifter:
         self.k, d = k, self.m.methods[k]
         self.opening, self.opaque, self.shut, self.nested = opening, set(), set(), {}
         self.raw, self.rounded = getattr(self, 'raw', False), False
-        self.homes, self.homeless, self.vacated = {}, {None} if plain else set(), {}
         self.d, self.k = d, k
         t = self.m.types[d.declaring]
         cls, own = self.p.unbound(t.container), self.p.unbound(d.container)
@@ -599,6 +599,48 @@ class Lifter:
         self.static = bool(d.flags & 0x10)
         self.types = ([] if self.static else [me.ref() if me.value else me]) + [self.s.put(self.p.type(self.m.params[d.parameterStart + j].type), cls, own) for j in range(d.parameterCount)]
         self.back = self.s.put(self.p.type(d.returns), cls, own)
+        return self.work(plain)
+
+    slots = None
+
+    def filled(self, start, kinds, k):
+        """The code at `start`, which belongs to no method: it calls the constructors of the attributes in a list. kinds: their types; k: a method of the same assembly."""
+        d = self.m.methods[k]
+        self.k, self.d, self.start, self.twins, self.solid, self.about, self.static = k, d, start, {}, (), None, True
+        self.opening, self.opaque, self.shut, self.nested, self.raw, self.rounded = False, set(), set(), {}, False, False
+        self.me = Type('def', self.p.full[d.declaring], d.declaring)
+        self.slots = [E('param', 1 + i, 64, False, t) for i, t in enumerate(kinds)]
+        self.types, self.back = [prim('System.IntPtr')], prim('void')
+        return self.work(False)
+
+    def slot(self, addr, n):
+        """One of those attributes: the list starts with how many there are, then says where they are."""
+        terms, off = self.split(addr)
+        if len(terms) != 1 or terms[0][1] != 1 or n != self.p.w:
+            return None
+        x = terms[0][0]
+        if x.op == 'param' and x.a == 0 and off == self.p.w:
+            return E('slots', (), 64)
+        i, odd = divmod(off, self.p.w)
+        return self.slots[i] if x.op == 'slots' and not odd and 0 <= i < len(self.slots) else None
+
+    def text_at(self, a):
+        """Text of the library itself, as C keeps it."""
+        l, out = self.p.l, bytearray()
+        if l.writable(a) or not l.inside(a):
+            return None
+        while len(out) < 1 << 16:
+            c = l.bytes(a + len(out), 1)
+            if c == b'\0':
+                try:
+                    return out.decode()
+                except UnicodeDecodeError:
+                    return None
+            out += c
+        return None
+
+    def work(self, plain):
+        self.homes, self.homeless, self.vacated = {}, {None} if plain else set(), {}
         self.graph()
         self.hints, self.banned, self.moved = {}, set(), set()
         self.late = time.monotonic() + 30
@@ -996,6 +1038,15 @@ class Lifter:
                     x = real(x.a[0])
                 if x.op == 'phi' and x.a['at'][1] not in x.block.waiting and all(isc(real(v)) for _, v in x.a['args']):
                     self.by_ways([(x, 1)], 'a try block that is left in several ways')
+            if c.op == 'cmp' and c.a[0] in NUMBERS:                     # a register that was just found to be zero often serves as the zero of the next comparison
+                x, y = real(c.a[1]), real(c.a[2])
+                for v, w in ((x, y), (y, x)):
+                    of = v
+                    while of.op in ('tr', 'zx', 'sx', 'lo'):
+                        of = real(of.a[0])
+                    if isc(w) and not isc(of) and self.nil(of, b):
+                        c = compare(c.a[0], *((const(0, v.w), w) if v is x else (w, const(0, v.w))))
+                        break
             if isc(c):
                 b.term = ('jump', t[2] if c.a else t[3])
             elif self.only_throws(t[2]):                          # null, range and cast checks: the managed instruction makes them itself
@@ -1665,6 +1716,10 @@ class Lifter:
             return self.choose_value(c, p, q)
         if real(addr).op == 'wrapper' and n == 8:
             return real(addr).a[0]
+        if self.slots is not None:
+            got = self.slot(addr, n)
+            if got is not None:
+                return got
         got = self.chosen(addr, n)
         if got:
             return self.load(binary('add', got[0], const(got[1])), n)
@@ -2416,6 +2471,12 @@ class Lifter:
                 out.add(t)
         return out or None
 
+    def waits(self, k):
+        """False when it is this method's turn: an attribute's constructor is called first, and once."""
+        o = self.read(self.conv.arguments(*self.signature(k)[1:])[0][0][0][2])
+        made = any(q.op == 'call' and real(q.a[3][0]) is o for b in self.blocks for q in b.stmts if q.op == 'call' and q.a[3])
+        return made == (self.m.string(self.m.methods[k].name) == '.ctor')
+
     def given(self, k):
         """True when a struct that a method takes by address is one of that very type."""
         _, ts, back = self.signature(k)
@@ -2526,7 +2587,7 @@ class Lifter:
                     better.append((k, cls, own))
             fits = better or maybe or [f for f in fits if self.m.methods[f[0]].flags & 0x10]
             if len(fits) > 1:                                              # the linker keeps one copy of equal code: any of these does the same
-                fits = sorted((f for f in fits if self.looks(f[0])), key=lambda f: self.rank(f[0]))
+                fits = sorted((f for f in fits if self.looks(f[0])), key=lambda f: (self.slots is not None and self.waits(f[0]), *self.rank(f[0])))
                 kinds = {self.signature(f[0])[2] for f in fits}
                 if len(kinds) > 1:                                         # structs of the same shape: what the argument is taken from tells them apart
                     sure = [f for f in fits if self.given(f[0])]
@@ -3011,6 +3072,11 @@ class Lifter:
         got = self.type_by_name(args)
         if got is not None:
             return got
+        text = self.text_at(args[0].a) if self.slots is not None and args[0].op == 'const' else None
+        if text is not None:                                              # a string made from it
+            self.clobber()
+            self.b.defs[self.conv.result[0]] = E('text', text, 64, False, prim('string'))
+            return None
         self.look_into(a, f'a function of the runtime at {a:#x}')
         e = self.emit(E('helper', (a, tuple(args)), 64))
         self.clobber()

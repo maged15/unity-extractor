@@ -347,6 +347,120 @@ class Variants(unittest.TestCase):
         self.assertIn('#pragma multi_compile _ FOG', both.declarations)
 
 
+class OlderShaders(unittest.TestCase):
+    """Before Unity 2021.2 every variant holds its keywords and parameters itself."""
+    def setUp(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'shader_rebuild'))
+        try:
+            import unity_shader
+        except ImportError:
+            self.skipTest('UnityPy is not installed')
+        self.us = unity_shader
+
+    @staticmethod
+    def entry(keywords, code, parameters=b''):
+        text = lambda t: struct.pack('<I', len(t)) + t.encode() + bytes(-len(t) % 4)
+        names = lambda n: struct.pack('<I', len(n)) + b''.join(map(text, n))
+        return struct.pack('<6I', 201806140, 17, 0, 0, 0, 0) + names(keywords) + names([]) + struct.pack('<I', len(code)) + code + bytes(-len(code) % 4) + struct.pack('<4I', 1, 1, 0, 0) + parameters
+
+    def test_parameters_follow_the_program(self):
+        buffer = struct.pack('<I', 8) + b'$Globals' + struct.pack('<2I', 16, 1) + struct.pack('<I', 5) + b'_Tint' + bytes(3) + struct.pack('<6I', 0, 1, 4, 0, 0, 0) + struct.pack('<I', 0)
+        tail = struct.pack('<2I', 1, 8) + b'$Globals' + struct.pack('<3I', 1, 0, 0)
+        e = self.entry(['FOG'], b'DXBCcode!!', struct.pack('<I', 1) + buffer + tail)
+        self.assertEqual(self.us.program(e), (17, ['FOG'], b'DXBCcode!!', [(0, 0)]))
+        got = self.us.attached(e)
+        self.assertEqual([(b['name'], b['size'], [p['name'] for p in b['params']]) for b in got['constant_buffers']], [('$Globals', 16, ['_Tint'])])
+        self.assertIsNone(self.us.attached(self.entry([], b'DXBC')))
+
+    def test_keywords_are_names_of_the_pass(self):
+        sub = lambda g, l: {'m_GlobalKeywordIndices': g, 'm_LocalKeywordIndices': l}
+        empty = {'m_SubPrograms': []}
+        first = {'m_NameIndices': [('FOG', 4), ('SNOW', 1), ('_Color', 0)], **{s: empty for s in self.us.STAGES}, 'progFragment': {'m_SubPrograms': [sub([4], []), sub([4], [1])]}}
+        old = {'m_SubShaders': [{'m_Passes': [first]}]}
+        self.assertEqual(self.us.keywords(old), (['FOG', 'SNOW'], [0, 1]))
+        self.assertEqual(self.us.keywords({'m_KeywordNames': ['A'], 'm_KeywordFlags': [1]}), (['A'], [1]))
+
+    def test_common_and_own_parameters_are_joined(self):
+        us = self.us
+        p = lambda n, at: us.Param(n, at, 'float', 1, 4, 0, False)
+        a = us.Parameters(buffers={'B': us.ConstantBuffer('B', 16, {'x': p('x', 0)})}, textures={'T': 1})
+        b = us.Parameters(buffers={'B': us.ConstantBuffer('B', 32, {'x': p('x', 8), 'y': p('y', 16)}), 'C': us.ConstantBuffer('C', 4)}, textures={'U': 2})
+        got = us._merge(a, b)
+        self.assertEqual({k: (v.size, {n: q.offset for n, q in v.params.items()}) for k, v in got.buffers.items()}, {'B': (32, {'x': 0, 'y': 16}), 'C': (4, {})})
+        self.assertEqual(got.textures, {'T': 1, 'U': 2})
+
+
+class ReferencedObjects(unittest.TestCase):
+    """[SerializeReference] lists of Unity 2019.3 to 2021.1: no numbers, no count."""
+    def test_written_by_place(self):
+        old = ut.REFERENCE_NODE
+        ut.REFERENCE_NODE = lambda t: type('N', (), {'children': [], 'version': 1, 'type': 'Rule'})()
+        try:
+            e = ut.Emitter(None)
+            kind = {'class': 'Rule', 'ns': 'Game', 'asm': 'Assembly-CSharp'}
+            e.registry(2, 'references', {'version': 1, 'chain': [{'type': kind, 'data': {}}, {'type': kind, 'data': {}}]})
+        finally:
+            ut.REFERENCE_NODE = old
+        self.assertEqual(e.out[:3], ['  references:', '    version: 1', '    00000000:'])
+        self.assertIn('    00000001:', e.out)
+        self.assertNotIn('RefIds', ''.join(e.out))
+
+
+class Assemblies(unittest.TestCase):
+    """Which assemblies come from a package."""
+    def sort(self, table, monos, names):
+        import scripts
+        with tempfile.TemporaryDirectory() as d:
+            for n in names:
+                (Path(d) / f'{n}.dll').touch()
+            x = scripts.Scripts(Path(d), None, monos, None)
+            x.table = table
+            return x.sort_out()
+
+    def test_a_package_is_taken_whole_or_not_at_all(self):
+        table = {'com.a': {'version': '1.0.0', 'libraries': {}, 'assemblies': {'A': {'N.One': 'g1'}, 'A.More': {'N.Two': 'g2'}}}}
+        both = [('A', 'N', 'One', 0), ('A.More', 'N', 'Two', 0)]
+        x = self.sort(table, both, ['A', 'A.More', 'Game'])
+        self.assertEqual((x.fate, dict(x.packages)), ({'A': 'package', 'A.More': 'package', 'Game': 'own'}, {'com.a': '1.0.0'}))
+        x = self.sort(table, both + [('A.More', 'N', 'Gone', 0)], ['A', 'A.More', 'Game'])
+        self.assertEqual((x.fate, dict(x.packages)), ({'A': 'library', 'A.More': 'library', 'Game': 'own'}, {}))
+
+    def test_game_code_kept_as_a_dll_gets_a_name_of_its_own(self):
+        import scripts
+        x = object.__new__(scripts.Scripts)
+        dll = b'\0Assembly-CSharp\0Assembly-CSharp.dll\0Assembly-CSharp-firstpass\0' + 'A, Assembly-CSharp'.encode('utf-16-le')
+        self.assertEqual(x.in_dll(dll), dll)
+        x.renamed = ['Assembly-CSharp']
+        self.assertEqual(x.in_dll(dll), b'\0Assembly_CSharp\0Assembly_CSharp.dll\0Assembly-CSharp-firstpass\0' + 'A, Assembly_CSharp'.encode('utf-16-le'))
+        text = 'm_TargetAssemblyTypeName: Menu, Assembly-CSharp\n    type: {class: A, ns: , asm: Assembly-CSharp}\n  m_Text: Assembly-CSharp\n'
+        self.assertEqual(x.in_text(text), text.replace('Assembly-CSharp', 'Assembly_CSharp', 2))
+
+    def test_methods_are_counted_by_who_needs_them(self):
+        import recover
+        found = {'Game': {'recovered': 9, 'not recovered': 1}, 'Net': {'recovered': 5, 'not recovered': 2}, 'Unity.X': {'recovered': 70, 'not recovered': 30}}
+        got = recover.methods(found, {'Game': 'source', 'Net': 'library', 'Unity.X': 'package'})
+        self.assertEqual(list(got.values()), [[14, 3], [70, 30]])
+
+    def test_versions_follow_unity(self):
+        table = {'com.unity.a': {'version': '14.0.0', 'libraries': {}, 'assemblies': {'A': {'N.One': 'g1'}}}}
+        import scripts
+        rows = {'2019.3': '7.5.0', '2020.3': '10.9.0', '2021.1': '11.0.0', '6000.0': '17.0.0'}
+        for version, want in ('2020.3.18f1', '10.9.0'), ('2021.3.2f1', '11.0.0'), ('2018.4.1f1', '14.0.0'), ('2022.3.62f2', '14.0.0'):
+            with tempfile.TemporaryDirectory() as d:
+                (Path(d) / 'A.dll').touch()
+                x = scripts.Scripts(Path(d), None, [('A', 'N', 'One', 0)], None)
+                x.table, x.listed, x.version = table, {'com.unity.a': rows}, version
+                self.assertEqual(x.sort_out().packages, {'com.unity.a': want}, version)
+
+    def test_order_of_versions(self):
+        import package_versions as pv
+        self.assertLess(pv.order('1.0.0-pre.8'), pv.order('1.0.0'))
+        self.assertLess(pv.order('1.9.0'), pv.order('1.10.0'))
+        self.assertEqual(pv.best({'versions': {'1.2.0': {'unity': '2020.3'}, '1.10.0': {'unity': '2020.3'}, '2.0.0-pre.1': {'unity': '2020.3'}, '3.0.0-pre.1': {'unity': '2021.1'}, '0.1.0': {}}}),
+                         {'2017.1': '0.1.0', '2020.3': '1.10.0', '2021.1': '3.0.0-pre.1'})
+        self.assertEqual(pv.choose({'2020.3': '1.10.0', '2021.1': '3.0.0-pre.1'}, '2022.1.0f1'), '1.10.0')
+
+
 class Buffers(unittest.TestCase):
     def test_buffers_become_plain_variables_on_opengl_only(self):
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'shader_rebuild'))

@@ -34,6 +34,9 @@ class Bodies:
             return self.r.give_up(asm, k, 'an error in the recovery itself')
 
 
+    def attributes(self, image):
+        return self.r.attributes(image)
+
     def extern(self, k):
         return self.r.extern(k)
 
@@ -56,7 +59,7 @@ def write(i):
     plain = recovery.machine is None or ENGINE.match(name[:-4]) is not None
     bodies = None if plain else Bodies(recovery)
     try:
-        (out / name).write_bytes(assembly.Assembly(p, image, bodies).finish())
+        (out / name).write_bytes(assembly.Assembly(p, image, bodies, recovery.attributes).finish())
     except Exception:  # noqa: BLE001
         return name[:-4], None, traceback.format_exc()[-500:]
     return name[:-4], None if plain else {'recovered': recovery.good, 'not recovered': len(recovery.bad), 'why': dict(recovery.reasons.most_common()), 'not in the build': recovery.not_built(), 'errors': dict(bodies.failed)}, None
