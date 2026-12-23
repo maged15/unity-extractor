@@ -61,6 +61,10 @@ EXTENSION = {'TextAsset': text_ext, 'Font': font_ext, 'AudioClip': audio_ext, 'V
 
 
 # ---- sound --------------------------------------------------------------------------------------
+# sample rate/channels/CRC32 of the Vorbis setup header -> the import quality that makes Unity write it, measured by importing noise with every setting
+QUALITY = json.loads(Path(__file__).with_name('vorbis_quality.json').read_text())
+
+
 def make_setups(wanted):
     """{CRC32: (setup header, block sizes, quality)} for Vorbis setup headers the game's sounds need.
 
@@ -163,10 +167,11 @@ def sound(r, sf, pid, f):
                 return
             r.notes['sound decoded to WAV'].append(f.rel)
             f.rel = r.free(f.rel[:-4] + '.wav')
-            r.w.put(f.rel, bytes(sound), pf.audio(f.guid, tree, 0.7))
+            r.w.put(f.rel, bytes(sound), pf.audio(f.guid, tree, QUALITY.get(f'{rate}/{ch}/{crc:08x}', 0.7)))
             return
         setup, blocks, q = r.setups[crc]
-        r.w.put(f.rel, ac.rebuild(data, {crc: setup}, blocks), pf.audio(f.guid, tree, max(0.0, min(1.0, q))))
+        channels, rate = ac.fsb(data)[:2]
+        r.w.put(f.rel, ac.rebuild(data, {crc: setup}, blocks), pf.audio(f.guid, tree, QUALITY.get('/'.join((str(rate), str(channels), f'{crc:08x}')), max(0.0, min(1.0, q)))))
     elif f.rel.endswith('.mp3'):
         r.w.put(f.rel, bank(data)[4], pf.audio(f.guid, tree, 1.0, 1))
     else:

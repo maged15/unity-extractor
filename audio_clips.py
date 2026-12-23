@@ -1,26 +1,19 @@
 #!/usr/bin/env python3
-"""Put shipped FMOD Vorbis audio back into .ogg files without decoding or re-encoding it.
+"""Puts shipped FMOD Vorbis audio back into .ogg files without decoding or re-encoding it.
 
 FMOD stores the Vorbis packets as they are but leaves out the three header packets, keeping only a
-CRC32 of the setup header. The setup headers are collected from .ogg files the project already has.
+CRC32 of the setup header; raw_files.make_setups makes those headers again.
 """
 import struct, zlib
-from pathlib import Path
 
+ROOM = 40000         # bytes a second and channel, see rebuild()
 RATES = {1: 8000, 2: 11000, 3: 11025, 4: 16000, 5: 22050, 6: 24000, 7: 32000, 8: 44100, 9: 48000}
-OGG = []
-for _i in range(256):
-    _r = _i << 24
-    for _ in range(8):
-        _r = (_r << 1 ^ 0x04c11db7) & 0xffffffff if _r & 0x80000000 else _r << 1 & 0xffffffff
-    OGG.append(_r)
+MIRROR = bytes(int(f'{i:08b}'[::-1], 2) for i in range(256))
 
 
 def ogg_crc(data):
-    r = 0
-    for b in data:
-        r = (r << 8 & 0xffffffff) ^ OGG[r >> 24 ^ b]
-    return r
+    """Ogg's checksum: zlib's with every byte and the result read backwards, and nothing inverted."""
+    return int(f'{zlib.crc32(data.translate(MIRROR), 0xffffffff) ^ 0xffffffff:032b}'[::-1], 2)
 
 
 def ogg_packets(data, limit=None):
@@ -70,27 +63,37 @@ def fsb(data):
     return channels, rate, samples, crc, packets
 
 
-def rebuild(data, setups, blocks=0xb8):
-    """`blocks`: the block size byte of the identification header the setup header belongs to (0xb8: 256 and 2048)."""
+def rebuild(data, setups, blocks=0xb8, room=ROOM):
+    """`blocks`: the block size byte of the identification header the setup header belongs to (0xb8: 256 and 2048).
+
+    `room`: Unity compresses sounds again and lowers the quality it is asked for when the source file is small, down to
+    0.1 for music that shipped with 0.6. A comment in the header that brings the file to this many bytes a second and
+    channel stops that; the sound itself stays bit for bit what the game holds."""
     channels, rate, samples, crc, packets = fsb(data)
     if crc not in setups:
         raise ValueError(f'setup header {crc:08x} not known')
     ident = b'\x01vorbis' + struct.pack('<IBIiiiBB', 0, channels, rate, 0, 0, 0, blocks, 1)
-    note = b'\x03vorbis' + struct.pack('<I', 14) + b'ghpc-extractor' + struct.pack('<I', 0) + b'\x01'
+    fill = b'PADDING=' + b' ' * max(0, int(room * channels * samples / rate) + 8192 - len(data)) if room else b''
+    note = b'\x03vorbis' + struct.pack('<I', 15) + b'unity-extractor' + (struct.pack('<II', 1, len(fill)) + fill if fill else struct.pack('<I', 0)) + b'\x01'
     out, seq = [], 0
 
     def page(items, granule, flags):
+        raw(b''.join(b'\xff' * (len(x) // 255) + bytes([len(x) % 255]) for x in items), b''.join(items), granule, flags)
+
+    def raw(lace, body, granule, flags):
         nonlocal seq
-        lace = b''.join(b'\xff' * (len(x) // 255) + bytes([len(x) % 255]) for x in items)
-        head = struct.pack('<4sBBqIIIB', b'OggS', 0, flags, granule, 0x47485043, seq, 0, len(lace)) + lace
-        whole = head + b''.join(items)
+        whole = struct.pack('<4sBBqIIIB', b'OggS', 0, flags, granule, 0x47485043, seq, 0, len(lace)) + lace + body
         out.append(whole[:22] + struct.pack('<I', ogg_crc(whole)) + whole[26:])
         seq += 1
     page([ident], 0, 2)
-    head = [note, setups[crc]]
-    if sum(len(x) // 255 + 1 for x in head) > 255:
-        raise ValueError('setup header too long for one page')
-    page(head, 0, 0)
+    body = note + setups[crc]
+    lace = b''.join(b'\xff' * (len(x) // 255) + bytes([len(x) % 255]) for x in (note, setups[crc]))
+    at = 0
+    for i in range(0, len(lace), 255):
+        part = lace[i:i + 255]
+        n = sum(part)
+        raw(part, body[at:at + n], 0 if min(part) < 255 else -1, int(i > 0 and lace[i - 1] == 255))
+        at += n
     short, long = 1 << (blocks & 15), 1 << (blocks >> 4)
     block = [long if p[0] >> 1 & 1 else short for p in packets]         # mode 0 short, mode 1 long blocks
     at, granule, items, lace = 0, 0, [], 0
@@ -106,59 +109,3 @@ def rebuild(data, setups, blocks=0xb8):
         lace += need
     page(items, samples, 4)
     return b''.join(out)
-
-
-def setups_from(paths):
-    out = {}
-    for p in paths:
-        with open(p, 'rb') as f:
-            head = ogg_packets(f.read(65536), 3)
-        if len(head) == 3 and head[2][0][:7] == b'\x05vorbis':
-            out[zlib.crc32(head[2][0])] = head[2][0]
-    return out
-
-
-def main():
-    """Stage the sounds only the new build has, and quality fixes for the project's existing ones.
-
-    Usage: audio_clips.py <new game> <ExportedProject> <run dir> <staged dir> <fixes dir>
-    Unity compresses sounds again when it builds. Quality 1 keeps that second pass inaudible.
-    """
-    import pickle, re, sys
-    import UnityPy
-    game, project, run, staged, fixes = (Path(p) for p in sys.argv[1:6])
-    d = pickle.load(open(run / 'merge.pkl', 'rb'))
-    oggs = sorted((project / 'Assets').rglob('*.ogg'))
-    setups, done = setups_from(oggs), 0
-    template = Path(f'{oggs[0]}.meta').read_text()
-    for name, pid, title in d['todo'].get('AudioClip', ()):
-        t = UnityPy.load(str(game / 'GHPC_Data' / name)).objects
-        t = next(o for o in t if o.path_id == pid).read_typetree()
-        r = t['m_Resource']
-        with open(game / 'GHPC_Data' / Path(r['m_Source']).name, 'rb') as f:
-            f.seek(r['m_Offset'])
-            data = f.read(r['m_Size'])
-        guid = d['made'][(name, pid)][1]
-        path = staged / d['planned'][guid]
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(rebuild(data, setups))
-        meta = re.sub(r'(?m)^guid: \w+', f'guid: {guid}', template)
-        meta = re.sub(r'(defaultSettings:\n(?:    .*\n)*?    loadType: )\d+', rf'\g<1>{t["m_LoadType"]}', meta, count=1)
-        meta = re.sub(r'(defaultSettings:\n(?:    .*\n)*?    quality: )[\d.]+', r'\g<1>1', meta, count=1)
-        meta = re.sub(r'(defaultSettings:\n(?:    .*\n)*?    preloadAudioData: )\d+', rf'\g<1>{int(t["m_PreloadAudioData"])}', meta, count=1)
-        Path(f'{path}.meta').write_text(meta, newline='\n')
-        done += 1
-    changed = 0
-    for p in oggs:
-        old = Path(f'{p}.meta').read_text()
-        new = re.sub(r'(defaultSettings:\n(?:    .*\n)*?    quality: )0\n', r'\g<1>1\n', old, count=1)
-        if new != old:
-            to = fixes / f'{p.relative_to(project)}.meta'
-            to.parent.mkdir(parents=True, exist_ok=True)
-            to.write_text(new, newline='\n')
-            changed += 1
-    print(f'{done} new sounds staged, {changed} of {len(oggs)} existing sounds set to full quality')
-
-
-if __name__ == '__main__':
-    main()

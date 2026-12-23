@@ -32,7 +32,7 @@ A third mode exports chosen assets with everything they need:
 | **Code** | The game's own assemblies become source. Common decompiler mistakes are repaired, every result is compiled, every shipped type must be there, and each script must serialize the same fields as the shipped one. An assembly that fails stays a DLL, with its source beside it for reading |
 | **Asset paths** | `--paths overrides.json` decides where assets go. Paths that the game itself records (Resources, Addressables, scenes) are used automatically |
 | **Animation** | Clips keep the exact shipped keys, humanoid muscle curves included. Controllers come back with layers, masks, sub state machines, blend trees and behaviours |
-| **Sound** | Vorbis audio goes back into `.ogg` without being encoded again |
+| **Sound** | Vorbis audio goes back into `.ogg` without being encoded again, and set up so that Unity builds it with the encoder quality the game shipped |
 | **Audio mixers** | Groups, effects, snapshots and exposed parameters |
 | **Addressables** | Groups and addresses, with the developers' own asset GUIDs |
 
