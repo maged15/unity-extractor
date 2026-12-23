@@ -82,7 +82,7 @@ class X64(Lifter):
                 if op == 'ret' or op in ('ud2', 'int3', 'hlt'):
                     ends[pc] = ('ret',) if op == 'ret' else ('stop',)
                     break
-                if op == 'call' and args.startswith('0x') and int(args, 16) in self.r.endings:
+                if op == 'call' and args.startswith('0x') and (int(args, 16) in self.r.endings or self.r.gone(int(args, 16))):
                     ends[pc] = ('stop',)
                     break
                 i += 1
@@ -263,6 +263,8 @@ class X64(Lifter):
         return rows
 
     def checks(self, b):
+        if b.end[0] == 'jump' and all(c[2] in IDLE or c[2] == 'jmp' for c in b.code) and b.next[0] is not b:
+            return self.only_throws(b.next[0])                        # only the way to such a block
         if b.end != ('stop',):
             return False
         made, last = False, next((c[0] for c in b.code[::-1] if c[2] not in IDLE), None)

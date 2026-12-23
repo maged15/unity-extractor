@@ -67,6 +67,8 @@ def rebuild(metadata, library, out, jobs=4, log=print, only=None):
     todo = sorted((i for i in size if not only or p.m.string(p.m.images[i].name) in only), key=lambda i: -size[i])
     result, problems = {}, []
     fork = 'fork' in multiprocessing.get_all_start_methods() and jobs > 1
+    if fork:
+        recovery.prepare()                                            # once, for all workers to share
     pool = multiprocessing.get_context('fork').Pool(jobs, maxtasksperchild=8) if fork else None
     try:
         for name, got, problem in pool.imap_unordered(write, todo) if pool else map(write, todo):

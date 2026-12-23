@@ -1,5 +1,5 @@
 """IL for lifted methods. Whatever cannot be expressed raises Unknown and the method says so instead of having a body."""
-import collections, struct
+import collections, gc, struct
 
 import machine as mc
 from assembly import packed
@@ -16,8 +16,15 @@ TEST = {'eq': (1, 0), 'ne': (1, 1), 'slt': (4, 0), 'sge': (4, 1), 'sgt': (2, 0),
         'feq': (1, 0), 'fne': (1, 1), 'flt': (4, 0), 'fnlt': (4, 1), 'fgt': (2, 0), 'fngt': (2, 1), 'fge': (5, 1), 'fnge': (5, 0), 'fle': (3, 1), 'fnle': (3, 0)}
 JUMP = {'eq': 0x3b, 'sge': 0x3c, 'sgt': 0x3d, 'sle': 0x3e, 'slt': 0x3f, 'ne': 0x40, 'uge': 0x41, 'ugt': 0x42, 'ule': 0x43, 'ult': 0x44,
         'feq': 0x3b, 'fge': 0x3c, 'fgt': 0x3d, 'fle': 0x3e, 'flt': 0x3f, 'fne': 0x40, 'fnlt': 0x41, 'fnle': 0x42, 'fngt': 0x43, 'fnge': 0x44}
-GETTERS = {'System.Collections.Generic.List`1': {'_size': 'get_Count'}, 'System.Collections.Generic.List`1/Enumerator': {'_current': 'get_Current', 'current': 'get_Current'}, 'System.Nullable`1': {'hasValue': 'get_HasValue', 'has_value': 'get_HasValue', 'value': 'GetValueOrDefault'},
+GETTERS = {'System.Collections.Generic.List`1': {'_size': 'get_Count'}, 'System.Collections.Generic.Stack`1': {'_size': 'get_Count'}, 'System.Collections.Generic.Queue`1': {'_size': 'get_Count'}, 'System.Collections.Generic.LinkedList`1': {'count': 'get_Count'},
+           'System.Collections.Generic.HashSet`1': {'_count': 'get_Count'}, 'System.Collections.Generic.LinkedListNode`1': {'item': 'get_Value'}, 'System.TimeSpan': {'_ticks': 'get_Ticks'},
+           **{f'System.Collections.Generic.{x}/Enumerator': {'_current': 'get_Current', '_currentValue': 'get_Current', '_currentKey': 'get_Current', 'currentValue': 'get_Current', 'currentKey': 'get_Current', '_currentElement': 'get_Current'} for x in
+              ('HashSet`1', 'Dictionary`2', 'Dictionary`2/ValueCollection', 'Dictionary`2/KeyCollection', 'Queue`1', 'Stack`1', 'LinkedList`1', 'SortedDictionary`2')},
+           'System.Collections.Generic.List`1/Enumerator': {'_current': 'get_Current', 'current': 'get_Current'}, 'System.Nullable`1': {'hasValue': 'get_HasValue', 'has_value': 'get_HasValue', 'value': 'GetValueOrDefault'},
            'System.Collections.Generic.KeyValuePair`2': {'key': 'get_Key', 'value': 'get_Value'}}
+
+
+STAND_INS = {('UnityEngine.Quaternion', 'Internal_FromEulerRad'): ('EulerRotation', True), ('UnityEngine.Quaternion', 'Internal_ToEulerRad'): ('ToEuler', False)}
 
 
 class Writer:
@@ -71,6 +78,7 @@ class Writer:
     def plan(self):
         x = self.x
         self.blocks = [b for b in x.blocks if b.index in x.reached]
+        self.narrow()
         self.rewrite()
         self.merge_tests()
         self.collapse()
@@ -164,8 +172,119 @@ class Writer:
             todo += [real(q) for q in self.parts(v)]
 
     # ---- shapes the compiler made --------------------------------------------------------------
+    def narrow(self):
+        """Merged registers of which only the low part counts (the rest is left over from something else) as the small values they are."""
+        phis = [e for e in self.x.phis if e.op == 'phi' and not e.f and e.w in (32, 64) and (e.t is None or self.s.simple(e.t))]
+        if not phis:
+            return
+        need, todo = {}, []
+
+        def visit(e, d):
+            e = real(e)
+            if d > need.get(id(e), 0):
+                need[id(e)] = d
+                todo.append((e, d))
+        for b in self.blocks:
+            for q in b.stmts:
+                for v in self.parts(q):
+                    visit(v, 64)
+            for e in b.term[1:2]:
+                if isinstance(e, E):
+                    visit(e, 64)
+        while todo:
+            e, d = todo.pop()
+            op, a = e.op, e.a
+            d = min(d, e.w or 64)
+            if op == 'phi':
+                for _, v in a['args']:
+                    visit(v, d)
+            elif op in ('tr', 'lo'):
+                visit(a[0], d)
+            elif op == 'zx':
+                visit(a[0], min(d, real(a[0]).w))
+            elif op == 'sx':
+                visit(a[0], min(d, real(a[0]).w))
+            elif op == 'ins':
+                visit(a[1], min(d, real(a[1]).w))
+                if d > real(a[1]).w:
+                    visit(a[0], d)
+            elif op == 'cat':
+                visit(a[0], min(d, 32))
+                if d > 32:
+                    visit(a[1], d - 32)
+            elif op == 'and' and e.w > 1 and isc(real(a[1])):
+                m = real(a[1]).a & mc.MASK.get(d, (1 << d) - 1)
+                if m:
+                    visit(a[0], m.bit_length())
+            elif op in ('and', 'or', 'xor', 'add', 'sub', 'mul') and e.w > 1 and not e.f:
+                visit(a[0], d)
+                visit(a[1], d)
+            elif op == 'shl' and isc(real(a[1])):
+                if d > real(a[1]).a:
+                    visit(a[0], d - real(a[1]).a)
+            elif op == 'shr' and isc(real(a[1])):
+                visit(a[0], min(e.w, d + real(a[1]).a))
+            else:
+                for v in self.parts(e):
+                    visit(v, 64)
+        made = []
+        for e in phis:
+            d = need.get(id(e), 0)
+            n = next(n for n in (8, 16, 32, 64) if n >= d)
+            if d and n < e.w:
+                new = E('phi', dict(e.a), n)
+                new.block, new.seq = e.block, e.seq
+                made.append(new)
+                e.op, e.a, e.t = 'same', mc.zx(new, e.w), None
+        for e in made:
+            e.a['args'] = [(q, self.lowest(v, e.w)) for q, v in e.a['args']]
+        flag = lambda v: v.op == 'undef' or v.w == 1 or isc(v) and v.a in (0, 1) or v.op == 'zx' and real(v.a[0]).w == 1 or v.t is not None and self.s.simple(v.t) == 'bool'
+        for e in made:
+            vals = [v for v in (real(v) for _, v in e.a['args']) if v.op != 'undef' and v is not e]
+            ts = {v.t for v in vals if v.t is not None and not isc(v)}
+            if e.w == 8 and vals and all(flag(v) for v in vals):
+                e.t = prim('bool')
+            elif len(ts) == 1 and all(isc(v) or v.t is not None for v in vals) and self.x.natural(next(iter(ts))) == (e.w, False):
+                e.t = next(iter(ts))
+        self.x.phis += made
+
+    def lowest(self, e, n):
+        """The low n bits, without anything that has no part in them."""
+        e = real(e)
+        if e.op == 'undef':
+            return e if e.w == n else E('undef', e.a, n)
+        if e.op == 'ins':
+            return self.lowest(e.a[1] if real(e.a[1]).w >= n else E('or', (e.a[0], mc.zx(e.a[1], e.w)), e.w), n) if real(e.a[1]).w >= n else tr(e, n)
+        if e.op == 'and' and e.w > 1 and isc(real(e.a[1])) and not real(e.a[1]).a & mc.MASK[n]:
+            return const(0, n)
+        if e.op in ('or', 'xor', 'and') and e.w > 1:
+            x, y = self.lowest(e.a[0], n), self.lowest(e.a[1], n)
+            if e.op != 'and' and isc(x, 0):
+                return y
+            if e.op != 'and' and isc(y, 0):
+                return x
+            return binary(e.op, x, y) if x.op != 'undef' and y.op != 'undef' else tr(e, n)
+        if e.op == 'zx' and real(e.a[0]).w > n:
+            return self.lowest(e.a[0], n)
+        return tr(e, n)
+
     def rewrite(self):
         """Library code that was folded into the method, as the calls it was."""
+        for b in self.blocks:                                             # List.Add: room left, or not
+            t = b.term
+            if t[0] != 'if':
+                continue
+            for n in t[2:4]:
+                c = next((q for q in n.stmts if q.op == 'call'), None)
+                if c is None or self.m.string(self.m.methods[c.a[0]].name) != 'AddWithResize':
+                    continue
+                k, owner, own, args, v = c.a
+                add = next(k for k in self.x.methods_of(owner) if self.m.string(self.m.methods[k].name) == 'Add')
+                c.a = (add, owner, own, args, v)
+                b.term = ('jump', n)
+                self.forget(b, owner, args[0])
+                break
+        self.alive()
         for b in self.blocks:
             for q in list(b.stmts):
                 if q.op not in ('load', 'store') or q.a[0] != 'elem':
@@ -191,21 +310,6 @@ class Writer:
                 c.block, c.seq = b, q.seq
                 b.stmts[b.stmts.index(q)] = c
                 q.op, q.a = 'same', E('part', (c, path), q.w, q.f, q.t) if path else c
-        for b in self.blocks:                                             # List.Add: room left, or not
-            t = b.term
-            if t[0] != 'if':
-                continue
-            for n in t[2:4]:
-                c = next((q for q in n.stmts if q.op == 'call'), None)
-                if c is None or self.m.string(self.m.methods[c.a[0]].name) != 'AddWithResize':
-                    continue
-                k, owner, own, args, v = c.a
-                add = next(k for k in self.x.methods_of(owner) if self.m.string(self.m.methods[k].name) == 'Add')
-                c.a = (add, owner, own, args, v)
-                b.term = ('jump', n)
-                self.forget(b, owner, args[0])
-                break
-
         for b in self.blocks:                                             # List.Clear
             for q in list(b.stmts):
                 if q.op != 'store' or q.a[0] != 'obj' or len(q.a[3]) != 1 or q.a[3][0][1].name != 'System.Collections.Generic.List`1' or not isc(real(q.a[4]), 0) or self.m.string(self.m.fields[q.a[3][0][0]].name) != '_size' or self.reach(q.a[3][0][0]):
@@ -228,8 +332,29 @@ class Writer:
                 q.op, q.a, q.w = 'call', (k, owner, (), (obj,), False), 0
                 self.forget(b, owner, obj)
 
+    def alive(self):
+        """Leave out blocks nothing leads to any more."""
+        live, todo = {self.blocks[0].index}, [self.blocks[0]]
+        while todo:
+            for n in self.x.targets(todo.pop()):
+                if n.index not in live:
+                    live.add(n.index)
+                    todo.append(n)
+        self.blocks = [b for b in self.blocks if b.index in live]
+
     def forget(self, b, owner, obj):
-        """Drop the list's own bookkeeping, which the call does again."""
+        """Drop the list's own bookkeeping, which the call does again; it may have been noted some way before."""
+        seen = set()
+        while b.index not in seen:
+            seen.add(b.index)
+            n = len(b.stmts)
+            self.forget_in(b, owner, obj)
+            ups = [q for q in self.blocks if b in self.x.targets(q)]
+            if len(b.stmts) < n or len(ups) != 1:
+                return
+            b = ups[0]
+
+    def forget_in(self, b, owner, obj):
         for q in list(b.stmts):
             if q.op == 'store' and q.a[0] == 'obj' and q.a[3] and q.a[3][-1][1] == owner and self.m.string(self.m.fields[q.a[3][-1][0]].name) == '_version' and self.x.equal(q.a[1], obj):
                 b.stmts.remove(q)
@@ -300,7 +425,7 @@ class Writer:
                 if ok:
                     for e in self.x.phis:
                         if e.op == 'phi' and e.block is j:
-                            vs = [real(v) for q, v in e.a['args'] if q in region or q is b]
+                            vs = [self.settled(v, region, b) for q, v in e.a['args'] if q in region or q is b]
                             if vs and all(self.x.equal(v, vs[0]) for v in vs):
                                 e.a['args'] = [(q, v) for q, v in e.a['args'] if q not in region and q is not b] + [(b, vs[0])]
                             else:
@@ -310,6 +435,15 @@ class Writer:
                     break
             else:
                 raise Unknown('a decision about the runtime\'s own data')
+
+    def settled(self, v, region, b, seen=()):
+        """A value that takes several ways through a region, as the one it is."""
+        v = real(v)
+        if v.op != 'phi' or v.block not in region or any(v is s for s in seen):
+            return v
+        vs = [self.settled(x, region, b, (*seen, v)) for q, x in v.a['args'] if q in region or q is b]
+        vs = [x for x in vs if not any(x is s for s in (*seen, v))]
+        return vs[0] if vs and all(self.x.equal(x, vs[0]) for x in vs) else v
 
     # ---- access --------------------------------------------------------------------------------
     def nested_in(self, i):
@@ -346,6 +480,8 @@ class Writer:
 
     def descends(self, i):
         t = self.x.me
+        if self.p.full[i] == 'System.Object':
+            return True
         while t is not None:
             if t.index == i:
                 return True
@@ -515,6 +651,15 @@ class Writer:
                 self.callable(k)
                 owner = Type('inst' if cls else 'def', self.p.full[self.m.methods[k].declaring], self.m.methods[k].declaring, tuple(cls))
                 return self.token(0xfe06, self.asm.method_token(k, owner, own))
+            if e.op == 'kfield' and real(e.a[0]).op == 'objklass' and len(e.a) == 2:         # a delegate for a virtual method
+                slot, odd = divmod(e.a[1] - self.x.at['virtual'], 2 * self.p.w)
+                o = real(real(e.a[0]).a[0])
+                if slot >= 0 and odd == self.p.w and o.t is not None:
+                    k, cls, own = self.x.virtual(o.t, slot)
+                    self.callable(k)
+                    owner = Type('inst' if cls else 'def', self.p.full[self.m.methods[k].declaring], self.m.methods[k].declaring, tuple(cls))
+                    self.push(o)
+                    return self.token(0xfe07, self.asm.method_token(k, owner, own))
             return self.push(e)
         w, f = self.x.natural(t)
         s = self.s.simple(t)
@@ -618,6 +763,10 @@ class Writer:
                 self.op(0x6a)
         elif op in ('tr', 'lo'):
             x = as_int(a[0])
+            if op == 'tr' and x.op in ('ins', 'or', 'xor'):
+                y = self.lowest(x, e.w)
+                if y.op != 'tr':
+                    return self.push(y)
             self.push(x)
             if x.w == 64 and e.w <= 32:
                 self.op(0x69)
@@ -864,9 +1013,20 @@ class Writer:
             return self.write_store(e)
         elif op == 'call':
             k, owner, own, args, virtual = a
-            self.callable(k)
             d = self.m.methods[k]
             _, ts, back = self.x.signature(k, owner.args, own)
+            stand = STAND_INS.get((owner.name, self.m.string(d.name))) if d.flags & 7 != 6 else None
+            if stand and self.m.image_of[owner.index] is not self.m.image_of[self.x.d.declaring]:      # older public methods that do just this
+                name, static = stand
+                self.push_as(args[0], ts[0])
+                if not static:
+                    n = self.local(ts[0])
+                    self.stloc(n)
+                    self.ldloca(n)
+                self.token(0x28, self.asm.member(self.asm.token(owner), name, bytes([0 if static else 0x20, int(static)]) + self.asm.sig(back) + (self.asm.sig(ts[0]) if static else b'')))
+                n = self.home.get(id(e))
+                return self.stloc(n) if n is not None else self.op(0x26)
+            self.callable(k)
             for i, (v, t) in enumerate(zip(args, ts)):
                 if real(v).op == 'undef':                                   # the compiler saw that the method does not look at it
                     self.unused(k, i, t, d)
@@ -1140,6 +1300,14 @@ class Recovery:
         self.friends = {}
         self.good, self.bad, self.reasons = 0, {}, collections.Counter()
 
+    def prepare(self):
+        """Find out now what every method asks for, so that worker processes share it."""
+        if self.machine:
+            self.r.endings, self.r.behind, self.p.usages
+        gc.collect()
+        if hasattr(gc, 'freeze'):
+            gc.freeze()
+
     def lift(self, k):
         if k not in self.lifted:
             try:
@@ -1156,7 +1324,7 @@ class Recovery:
             reason = 'the build has no code for it'
         else:
             try:
-                got = Writer(asm, self.machine(self.p, self.s, self.r).lift(k), self).write()
+                got = self.body(asm, k)
                 self.good += 1
                 return got
             except Unknown as e:
@@ -1164,6 +1332,18 @@ class Recovery:
             except RecursionError:
                 reason = 'an expression of extraordinary size'
         return self.give_up(asm, k, reason)
+
+    def body(self, asm, k):
+        x = self.last = self.machine(self.p, self.s, self.r)
+        try:
+            return Writer(asm, x.lift(k), self).write()
+        except Unknown as e:
+            if not x.homes:
+                raise
+            try:                                                    # a place on the stack that is only sometimes a struct
+                return Writer(asm, self.machine(self.p, self.s, self.r).lift(k, plain=True), self).write()
+            except Unknown:
+                raise e from None
 
     def give_up(self, asm, k, reason):
         self.bad[k] = reason
@@ -1179,6 +1359,9 @@ class Recovery:
         except Unknown:
             return False
         e = self.result(x)
+        if e is not None and e.op == 'make':                          # a large struct, copied piece by piece
+            rows = [(p, real(v)) for p, v in e.a[1]]
+            return len(rows) == len(self.s.leaves(e.a[0])) and all(v.op == 'load' and v.a[0] in ('obj', 'ref', 'statics') and (v.a[0] == 'statics' or real(v.a[1]).op == 'param') and v.a[3][:1] and v.a[3][0][0] == f and v.a[3][1:] == p for p, v in rows)
         return e is not None and (e.op == 'load' and (e.a[0] in ('obj', 'ref') and real(e.a[1]).op == 'param' or e.a[0] == 'statics') and [p[0] for p in e.a[3]] == [f]
                                   or e.op == 'part' and real(e.a[0]).op == 'param' and [p[0] for p in e.a[1]] == [f])
 

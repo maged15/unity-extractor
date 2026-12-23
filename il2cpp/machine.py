@@ -56,6 +56,11 @@ class E:
 def real(e):
     while e.op == 'same':
         e = e.a
+    if e.op == 'cat':                                             # halves that turned out to be of one value
+        lo, hi = real(e.a[0]), real(e.a[1])
+        if hi.op == 'hi' and lo.op in ('lo', 'tr') and real(lo.a[0]) is real(hi.a[0]):
+            e.op, e.a = 'same', real(hi.a[0])
+            return e.a
     return e
 
 
@@ -87,6 +92,8 @@ def as_int(e):
     e = real(e)
     if not e.f:
         return e
+    if e.op == 'undef':
+        return E('undef', e.a, e.w)
     if e.op == 'fconst':
         return const(bits_of(e.a, e.w), e.w)
     if e.op == 'float':
@@ -98,6 +105,8 @@ def as_float(e):
     e = real(e)
     if e.f:
         return e
+    if e.op == 'undef':
+        return E('undef', e.a, e.w, True)
     if e.op == 'const':
         return fconst(struct.unpack('<f' if e.w == 32 else '<d', struct.pack('<I' if e.w == 32 else '<Q', e.a))[0], e.w)
     if e.op == 'bits':
@@ -140,8 +149,12 @@ def tr(e, w):
         return zx(e, w)
     if e.op == 'const':
         return const(e.a, w)
+    if e.op == 'undef':
+        return E('undef', e.a, w)
     if e.op == 'fconst':
         return tr(as_int(e), w)
+    if e.op == 'tr' and e.t is None:
+        return tr(e.a[0], w)
     if e.op in ('zx', 'sx'):
         x = real(e.a[0])
         return x if x.w == w else tr(x, w) if x.w > w else zx(x, w) if e.op == 'zx' else sx(x, w)
@@ -176,7 +189,7 @@ def high(e):
         return const(0, 32)
     if e.op == 'cat':
         return real(e.a[1])
-    return E('hi', (e,), 32)
+    return E('hi', (e,), 32) if e.op != 'undef' else E('undef', e.a, 32)
 
 
 def low(e):
@@ -322,6 +335,11 @@ def known_bits(e):
 def binary(op, x, y):
     x, y = as_int(x), as_int(y)
     w = x.w
+    if op == 'sar' and w == 64 and y.op == 'const' and y.a <= 32 and x.op in ('add', 'shl') and x.t is None:      # (long)(int)(x + c) << n, the way compilers write it
+        s, c = (x, 0) if x.op == 'shl' else (real(x.a[0]), real(x.a[1]).a if real(x.a[1]).op == 'const' else 1)
+        if s.op == 'shl' and s.t is None and isc(real(s.a[1]), 32) and not c & MASK[32]:
+            v = sx(binary('add', tr(s.a[0], 32), const(c >> 32, 32)), 64)
+            return binary('shl', v, const(32 - y.a, 8)) if y.a < 32 else v
     if y.w != w and op not in ('shl', 'shr', 'sar', 'rol', 'ror'):
         y = tr(y, w) if y.w > w else zx(y, w)
     if x.op == 'const' and y.op == 'const':
