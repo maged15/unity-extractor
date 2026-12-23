@@ -82,6 +82,14 @@ class Controllers(unittest.TestCase):
         warnings = []
         return controllers.docs(tree, '0' * 32, lambda v, n=None: '{fileID: 0}', ef.PathNames(), warnings.append), warnings
 
+    def test_a_blend_tree_without_motions_is_kept(self):
+        writer = controllers.Controller({'m_TOS': [(crc('Speed'), 'Speed')], 'm_AnimationClips': []}, '0' * 32, None, ef.PathNames(), None)
+        node = {'m_ClipID': 0xffffffff, 'm_ChildIndices': [], 'm_BlendType': 0, 'm_BlendEventID': crc('Speed'), 'm_BlendEventYID': 0xffffffff, 'm_CycleOffset': 0.0}
+        self.assertRegex(writer.blend([node], 0, (), 'Blend Tree'), r'{fileID: \d+}')
+        self.assertIn('m_Childs: []', writer.out[0][1])
+        self.assertIn('m_BlendParameter: Speed', writer.out[0][1])
+        self.assertEqual(writer.blend([{**node, 'm_BlendEventID': 0xffffffff}], 0, (), 'Blend Tree'), '{fileID: 0}')
+
     def test_nested_state_machines_get_their_names_and_places(self):
         docs, warnings = self.docs()
         named = {i: re.search(r'm_Name: ?(.*)', d)[1] for i, d in docs}
