@@ -6,7 +6,7 @@
 Compares the build the project came from with the new one and edits only what the developers changed; new scenes and
 assets are written from the new build. Everything goes to <work folder>/staged first, every link is checked, and
 the project is touched only with --apply, which backs up each file it replaces. A step that has finished is not run
-again, so an interrupted update can simply be started again. Shaders and sounds that are new are listed, not staged."""
+again, so an interrupted update can simply be started again."""
 import argparse, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -62,6 +62,7 @@ def main():
         list(ex.map(lambda k: step(f'scenes, part {k + 1} of {a.jobs}', f'scenes-{k}of{a.jobs}', HERE / 'patch_scenes.py', a.old, a.new, types, a.project, work / 'patches', *both[k::a.jobs]), range(a.jobs)))
     step('linking assets', 'links', HERE / 'link_assets.py', a.old, types, a.project, work)
     step('changed and new assets', 'assets', HERE / 'merge_assets.py', a.old, a.new, types, a.project, work, work / 'staged', *(['--paths', a.paths] if a.paths else []))
+    step('changed and new texts, sounds and shaders', 'raw', HERE / 'raw_update.py', a.old, a.new, types, a.project, work, work / 'staged')
     if set(after) - set(before):
         step('new scenes', 'new-scenes', HERE / 'new_scenes.py', a.new, types, a.project, work, work / 'staged')
     cmd = [sys.executable, str(HERE / 'install_staged.py'), str(work / 'staged'), str(a.project), str(work)] + (['--apply', a.apply] if a.apply else [])

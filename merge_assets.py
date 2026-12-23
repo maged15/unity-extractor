@@ -18,6 +18,7 @@ from pairing import *  # noqa: E402,F403
 from link_assets import YAML  # noqa: E402
 from binary_asset import is_binary  # noqa: E402
 import editor_forms as ef  # noqa: E402
+import raw_files  # noqa: E402
 from UnityPy.helpers.ResourceReader import get_resource_data  # noqa: E402
 
 PART = {1, 4, 224}
@@ -272,7 +273,9 @@ class Merge:
                 if t in NEEDS_CONVERSION:
                     name = self.new.ident(sf, q)[1] or (self.new.tree(sf, q).get('m_ParsedForm') or {}).get('m_Name', '')
                     self.todo[t].append((sf.name, q, name))
-                    ext, fid = {'Shader': ('.shader', 4800000), 'ComputeShader': ('.compute', 7200000), 'AudioClip': ('.ogg', 8300000), 'TextAsset': ('.txt', 4900000)}.get(t, (None, 0))
+                    ext, fid = {'Shader': ('.shader', 4800000), 'ComputeShader': ('.compute', 7200000), 'AudioClip': ('.ogg', 8300000), 'TextAsset': ('.txt', 4900000), 'Font': ('.ttf', 12800000), 'VideoClip': ('.mp4', 32900000)}.get(t, (None, 0))
+                    if t in raw_files.EXTENSION:
+                        ext = raw_files.EXTENSION[t](self.new, sf, q)
                     if ext and name:                                   # its file comes from another tool: fix path and GUID now
                         rel = f"Assets/{t}/{re.sub(r'[/:]', '_', name)}{ext}"
                         n = 0
@@ -346,7 +349,8 @@ class Merge:
             p = self.pairs.get((x[1].name, x[2]))
             return ('obj', *p) if p else ('new', x[1].name, x[2])
         names = {c.name: c for c in self.new.node(sf, q).children}
-        diff = [n for n in names if n in tb and n not in ('m_Script', 'm_StreamData') and (n not in ta or settle(ta[n], ka) != settle(tb[n], kb))]
+        skip = {'m_StreamData'} | ({'m_Script'} if t == 'MonoBehaviour' else set())          # a TextAsset keeps its text in a field of that name
+        diff = [n for n in names if n in tb and n not in skip and (n not in ta or settle(ta[n], ka) != settle(tb[n], kb))]
         gone = [n for n in ta if n not in tb] if t == 'MonoBehaviour' else []
         sa, sb = ta.get('m_StreamData'), tb.get('m_StreamData')
         if t == 'AudioClip' and 'm_Resource' in diff:

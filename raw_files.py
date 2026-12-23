@@ -281,7 +281,7 @@ def prepare(r):
     for f in r.files.values():
         if f.kind == 'raw' and f.rel.endswith('.ogg'):
             name, pid, _ = f.objects[0]
-            sf = r.b.side.env.get_cab(name)
+            sf = r.b.side.env.get_cab(name) or r.b.side.file(name)
             try:
                 wanted[ac.fsb(resource(r.b, sf, sf.objects[pid].read_typetree()))[3]] += 1
             except Exception as e:  # noqa: BLE001

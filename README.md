@@ -14,6 +14,7 @@ There is a second mode for a project you already have:
 
 It brings a recovered project up to a newer build of the game and edits only what the developers changed, so your own
 repairs stay. Everything is staged and checked first; the project is touched only when you add `--apply <backup folder>`.
+Texts, sounds, fonts, videos and shaders that changed or are new are written too; what has to be replaced by hand is listed.
 
 A third mode exports chosen assets with everything they need:
 

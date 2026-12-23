@@ -85,9 +85,9 @@ def main():
         for old in (s['old'], s['old'] + '.meta'):             # moved into the backup, not deleted
             (backup / old).parent.mkdir(parents=True, exist_ok=True)
             shutil.move(project / old, backup / old)
-    gone = json.loads((run / 'removed-files.json').read_text()) if (run / 'removed-files.json').exists() and swap else []
-    for old in gone:
-        if (project / old).exists():
+    gone = json.loads((run / 'removed-files.json').read_text()) if (run / 'removed-files.json').exists() else []
+    for owner, old in gone:                                        # programs a rebuilt shader no longer uses
+        if (staged / owner).exists() and (project / old).exists():
             (backup / old).parent.mkdir(parents=True, exist_ok=True)
             shutil.move(project / old, backup / old)
     os.sync()

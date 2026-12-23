@@ -8,7 +8,7 @@ import collections, hashlib, re, sys
 from pathlib import Path
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / 'scripts'), str(Path(__file__).resolve().parent)]
-import compare_player_data as cpd, layouts, project_text as pt, unity_text as ut  # noqa: E401,E402
+import compare_player_data as cpd, game_settings, layouts, project_text as pt, unity_text as ut  # noqa: E401,E402
 
 layouts.install(cpd)
 MOVED = {'GHPC.Weapons.AmmoStoredVisual': 'GHPC.Weaponry.AmmoStoredVisual',
@@ -27,7 +27,8 @@ def is_ref(v):
 class Build:
     """One shipped version with cached trees, layouts and object identities."""
 
-    def __init__(self, game, reftypes=None, bundles=False, version='2022.3.62f2', managed=None):
+    def __init__(self, game, reftypes=None, bundles=False, version=None, managed=None):
+        version = version or game_settings.unity_version(cpd.data_dir(Path(game)))
         self.side = cpd.Side(Path(game), bundles, version, managed)
         layouts.use_reference_types(reftypes, self.side.generator, self.side.bundle_files)
         self.tags = ut.read_tags(self.side.file('globalgamemanagers').objects.values())
