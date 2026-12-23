@@ -50,7 +50,8 @@ class ArraysOfSeveralDimensions(unittest.TestCase):
         self.assertEqual(len(new), len(old))
         want = bytearray(assembly([bytes([FIELD]) + JAGGED, fields[1], fields[2], bytes([FIELD, 0x15, 0x12, 5, 1]) + JAGGED],
                                   [bytes([0x15, 0x12, 9, 2, 0x08]) + JAGGED]))
-        want[signatures.blobs(old)[3][2]] |= 0x80                          # a generic type given a float[,] is not saved at all
+        for n in 0, 3:                                                    # a float[,], and a generic type given one, are not saved at all
+            want[signatures.blobs(old)[n][2]] |= 0x80
         self.assertEqual(new, bytes(want))
 
     def test_pointer_sized_fields_are_marked_as_not_saved(self):
@@ -58,6 +59,15 @@ class ArraysOfSeveralDimensions(unittest.TestCase):
         new = signatures.saved_only(old)
         self.assertEqual([new[row] & 0x80 for _, _, row in signatures.blobs(old)], [0x80, 0x80, 0x80, 0])
         self.assertEqual(sum(a != b for a, b in zip(old, new)), 3)
+
+    def test_what_is_never_saved_is_told_by_shape(self):
+        names = {1: ('System.Collections.Generic', 'List`1'), 2: ('System.Collections.Generic', 'Dictionary`2'), 3: ('Game', 'Gen`1')}
+        of = lambda kind, *args: bytes([0x15, 0x12, kind << 2 | 1, len(args)]) + b''.join(args)
+        saved = lambda body, flags=6: not signatures.never_saved(bytes([FIELD]) + body, flags, names)
+        number_, array = bytes([R4]), bytes([0x1D, R4])
+        self.assertEqual([saved(x) for x in (number_, array, of(1, number_), of(3, array), bytes([0x1D]) + of(3, number_))], [True] * 5)
+        self.assertEqual([saved(x) for x in (bytes([0x1D]) + array, bytes([0x1D]) + of(1, number_), MULTI, of(1, array), of(1, of(1, number_)), of(2, number_, number_))], [False] * 6)
+        self.assertFalse(saved(number_, 0x16))                                # static
 
     def test_an_element_that_is_an_array_itself(self):
         sig = bytearray([FIELD, 0x14, 0x14, R4, 2, 0, 0, 2, 0, 0])

@@ -34,7 +34,7 @@ class ShippedLayouts(TypeTreeGenerator):
         native = sys.modules['TypeTreeGeneratorAPI.TypeTreeGenerator']
         nodes, count = ctypes.POINTER(native.TypeTreeNodeNative)(), ctypes.c_int()
         if native.DLL.TypeTreeGenerator_generateTreeNodesRaw(self.ptr, assembly.encode(), fullname.encode(), ctypes.byref(nodes), ctypes.byref(count)):
-            raise AssertionError('failed to dump nodes raw')
+            raise AssertionError(f'no layout for {fullname}: the library could not make one (an assembly that {assembly} refers to may be missing from the build)')
         try:
             array = ctypes.cast(nodes, ctypes.POINTER(native.TypeTreeNodeNative * count.value)).contents
             return [native.TypeTreeNode(n.m_Type.decode(), n.m_Name.decode(), n.m_Level, n.m_MetaFlag) for n in array]

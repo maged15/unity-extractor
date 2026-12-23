@@ -4,13 +4,15 @@ Unity saves T[] and List<T>, never float[,]; the generator lays such a field out
 It does know that arrays of arrays are not saved, so each float[,] in a field's (or generic base class's) signature is
 rewritten, in the same number of bytes, as float[][]...[]. Nor does Unity save IntPtr and UIntPtr, which the
 generator takes for numbers of their own, and nothing of a field whose generic type is given a float[,]
-(as a 2022.3 build writes it): such fields are marked [NonSerialized].
+(as a 2022.3 build writes it): such fields are marked [NonSerialized]. So are fields that are never saved whatever
+their types, because the generator looks those types up first and fails when a build lacks their assembly.
 """
 import struct
 
 ARRAY, SZARRAY = 0x14, 0x1D
 POINTER_SIZED = (0x18, 0x19)                                    # IntPtr, UIntPtr
 NOT_SERIALIZED = 0x80                                           # a bit of a field's flags
+STATIC_OR_READONLY = 0x10 | 0x20 | 0x40                         # static, initonly, literal
 # the columns of the metadata tables up to TypeSpec: 2/4 are fixed, 'S' 'G' 'B' heaps, int a table, str a coded index
 TABLES = {0: '2SGGG', 1: ('R', 'S', 'S'), 2: ('4', 'S', 'S', 'D', 4, 6), 3: (4,), 4: '2SB', 5: (6,), 6: ('4', '2', '2', 'S', 'B', 8), 7: (8,), 8: '22S', 9: (2, 'D'), 10: ('M', 'S', 'B'),
           11: ('2', 'C', 'B'), 12: ('A', 'T', 'B'), 13: ('F', 'B'), 14: ('2', 'P', 'B'), 15: ('2', '4', 2), 16: ('4', 4), 17: ('B',), 18: (2, 20), 19: (20,),
@@ -75,8 +77,33 @@ def pointer_sized(sig):
     return sig[at] in POINTER_SIZED
 
 
-def blobs(data):
-    """Where in the file the signatures of fields and type specifications are: [(start, length, where a field's flags are)]."""
+def never_saved(sig, flags, names):
+    """True for a field that Unity cannot save whatever its types are: static, const or readonly, an array of arrays or
+    of several dimensions, or a generic class of the framework other than a List of single values. names: {TypeRef row: (namespace, name)}."""
+    at = 1
+    while at < len(sig) and sig[at] in (0x1F, 0x20):
+        at = number(sig, at + 1)[1]
+    if flags & STATIC_OR_READONLY or sig[at] == ARRAY:
+        return True
+
+    def framework(at):
+        """The framework's name of the generic type at sig[at], or None for another one."""
+        token = number(sig, at + 2)[0]
+        space, name = names.get(token >> 2, ('', '')) if token & 3 == 1 else ('', '')
+        return name if space == 'System' or space.startswith('System.') else None
+    if sig[at] == SZARRAY:
+        return sig[at + 1] in (ARRAY, SZARRAY) or sig[at + 1] == 0x15 and framework(at + 1) == 'List`1'
+    if sig[at] != 0x15 or framework(at) is None:
+        return False
+    if framework(at) != 'List`1':
+        return True
+    inside = number(sig, number(sig, at + 2)[1])[1]
+    return sig[inside] in (ARRAY, SZARRAY) or sig[inside] == 0x15 and framework(inside) == 'List`1'
+
+
+def blobs(data, names=None):
+    """Where in the file the signatures of fields and type specifications are: [(start, length, where a field's flags are)].
+    `names`, a dict, is filled with the names of the types referred to."""
     u2, u4 = lambda o: struct.unpack_from('<H', data, o)[0], lambda o: struct.unpack_from('<I', data, o)[0]
     pe = u4(0x3C)
     optional = pe + 24
@@ -119,11 +146,20 @@ def blobs(data):
             return 4 if rows.get(column, 0) > 0xFFFF else 2
         bits, among = CODED[column]
         return 4 if max(rows.get(t, 0) for t in among if t is not None) >= 1 << 16 - bits else 2
-    out = []
+    out, strings = [], streams.get('#Strings')
+
+    def text(row, column, widths):
+        at = row + sum(widths[:column])
+        start = strings + int.from_bytes(data[at:at + widths[column]], 'little')
+        return bytes(data[start:data.index(b'\0', start)]).decode('utf-8', 'replace')
     for t in sorted(rows):
         if t > 27:
             break
         widths = [width(c) for c in TABLES[t]]
+        if t == 1 and names is not None and strings is not None:
+            for i in range(rows[t]):
+                row = at + i * sum(widths)
+                names[i + 1] = text(row, 2, widths), text(row, 1, widths)
         if t in (4, 27):
             offset, size = sum(widths[:-1]), widths[-1]
             for i in range(rows[t]):
@@ -137,13 +173,14 @@ def blobs(data):
 def saved_only(dll):
     """The assembly's bytes with what Unity does not save made into what the generator leaves out."""
     out = bytearray(dll)
-    for start, length, flags in blobs(dll):
+    names = {}
+    for start, length, flags in blobs(dll, names):
         sig = bytearray(dll[start:start + length])
         flatten(sig, 0 if flags is None else 1)
         out[start:start + length] = sig
         if flags is None:
             continue
         generic_of_one = sig[1:2] == b'\x15' and sig != dll[start:start + length]        # Name<float[,]>: a build saves nothing of it
-        if generic_of_one or pointer_sized(sig):
+        if generic_of_one or pointer_sized(sig) or never_saved(dll[start:start + length], dll[flags], names):
             out[flags] |= NOT_SERIALIZED
     return bytes(out)
