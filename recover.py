@@ -683,6 +683,8 @@ class Recover:
             self.code = scripts.Scripts(self.managed, self.b.side.generator, monos, self.w, scripts.find_editor(self.version, self.a.editor), self.a.scripts,
                                         json.loads(Path(self.a.manifest).read_text(encoding='utf-8-sig'))['dependencies'] if self.a.manifest else None, self.log)
             self.code.names = game_settings.product(self.b)
+            self.code.originals = [x for x in (self.a.originals or '').split(',') if x]
+            self.code.skip_plugins = self.skip_plugins
             self.code.run(self.version)
         self.step(0.3, 'Finding prefabs and shaders')
         game_settings.write(self)
@@ -709,6 +711,10 @@ class Recover:
             r['methods recovered from machine code'] = {a: m for a, m in sorted(self.methods.items()) if not self.code or self.code.fate.get(a) in ('source', 'library')}
             r['methods in all'] = count = methods(self.methods, self.code.fate if self.code else {})
             self.log('Il2Cpp: ' + '; '.join(f'{text} {good} of {good + bad} methods recovered' for text, (good, bad) in count.items() if good + bad))
+        if self.code and self.code.originals:
+            for a, x in self.code.libraries.items():
+                x['methods no longer to recover'] = self.methods.get(a, {}).get('not recovered', 0)
+            r['libraries from original releases'] = self.code.libraries
         (self.out / 'recovery-report.json').write_text(json.dumps(r, indent=1, ensure_ascii=False), encoding='utf-8')
         self.log('written: ' + ', '.join(f'{v} {k}' for k, v in r['written'].items()))
         for k, v in r['problems'].items():
@@ -718,9 +724,9 @@ class Recover:
 
 def methods(found, fate):
     """{which methods: [recovered, not recovered]}: those the project runs on, and those that Unity's own packages bring anyway."""
-    out = {'needed by the project:': [0, 0], 'replaced by real packages:': [0, 0]}
+    out = {'needed by the project:': [0, 0], 'replaced by real packages and releases:': [0, 0]}
     for a, m in found.items():
-        row = out['replaced by real packages:' if fate.get(a) in ('package', 'engine') else 'needed by the project:']
+        row = out['replaced by real packages and releases:' if fate.get(a) in ('package', 'engine', 'original') else 'needed by the project:']
         row[0] += m['recovered']
         row[1] += m['not recovered']
     return out
@@ -743,6 +749,7 @@ def main():
     p.add_argument('--new-prefabs', action='store_true', help='also make prefabs for objects that repeat in the scenes or inside prefabs but have none in the game')
     p.add_argument('--no-outline', action='store_true', help='write copies of prefabs in scenes as plain objects')
     p.add_argument('--no-shaders', action='store_true', help='write shaders as property lists only')
+    p.add_argument('--originals', help='releases of third-party libraries (.unitypackage, .zip or folder), comma separated: used instead of the DLL where they are the version in the game')
     p.add_argument('--skip-plugins', help='native plugin files to leave out, comma separated')
     p.add_argument('--jobs', type=int, default=4)
     Recover(p.parse_args()).run()

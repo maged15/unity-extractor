@@ -33,6 +33,7 @@ A third mode exports chosen assets with everything they need:
 |---|---|
 | **Shaders** | Every shipped program becomes readable HLSL inside a ShaderLab file, with Unity's own names put back, from Direct3D 11, Vulkan, Metal, OpenGL or OpenGL ES code. Compute shaders too, except from Metal. A build step keeps exactly the shipped variants. Direct3D needs [d3dasm](#shader-decompiler), the others nothing extra |
 | **Static meshes** | Objects merged by static batching get their original mesh back when the game still ships it. Otherwise their part is cut out of the merged mesh and shared by every object that has the same geometry |
+| **Sprite atlases** | A build keeps only the packed page. The atlas comes back with its settings and the list of what it packs, and every packed sprite gets its source texture cut out of the page, so Unity can pack it again. Sprites packed turned by 90 degrees, scaled down or with their alpha in a second texture are reported instead |
 | **Prefab instances and variants** | A build turns prefabs in scenes, prefabs inside prefabs and prefab variants into loose objects. They are matched with the game's prefabs again: instances, nested prefabs and variants (variants of variants too) come back, and only the values that differ are kept, as overrides. From Unity 2022.2 on, added and removed objects and components are kept too. `--new-prefabs` also makes a prefab for anything that repeats in the scenes or inside prefabs and has none |
 | **Duplicate assets** | Assets and prefabs that a build put into several files become one again, but only when type, name, content and everything they point at agree. Shaders get the variants of all copies, and of a mesh the copy with the most vertex data is kept |
 | **Packages** | Unity packages the game was built with are recognised from their classes and go into `Packages/manifest.json` instead of being decompiled |
@@ -61,8 +62,10 @@ Work in progress, and not everything below is proven yet:
 - **One large released game** (Unity 2022.3, Mono, Built-in Render Pipeline, Windows x64, Addressables, 166 scenes) is
   recovered completely, without a reference that leads nowhere. Unity opened the project and built it with all 166 scenes.
   Every object of that build was compared with the shipped game: 98.8 % of the 309,523 objects in its bundles and 98.5 %
-  of the 2,387,157 in its scenes are identical. **What causes the remaining differences is still being sorted out, and
-  nobody has played the build yet.**
+  of the 2,387,157 in its scenes are identical. The mistakes found that way are fixed since (empty sprite
+  atlases, lost font fallbacks, shaders listed twice, names that got a number), each proven in a small test game. **The large
+  game has not been built again with these fixes, and nobody has played the build yet.** Unity's own import drops one of its
+  16,070 terrain trees, for a reason not found yet
 - **A small released Il2Cpp game** (Unity 2020.3, Universal Render Pipeline, Windows x64, Addressables) comes back as a whole
   project in 75 seconds: scenes, prefabs, sounds, all 29 of its shaders and its own code as C# source. **It was opened and
   built in Unity 2022.3, not in the 2020.3 it was made with, and nobody has played the result yet.**
@@ -155,6 +158,18 @@ Add `--help` to any of them for the options. On Windows files are written one at
 `python -m unittest discover tests` checks an installation without needing a game.
 
 Use this only on games you own, and don't share what you extract. No game files are included here.
+
+If you have the original release of an open-source library that a game uses, name it, and the project gets the real source
+with its own GUIDs instead of the DLL:
+
+    python unity_extractor.py recover "<game folder>" "<new project folder>" --originals Library.unitypackage,Other.zip
+
+A release replaces a DLL only when it matches in everything that can be checked: types, fields, signatures and constants,
+the strings its methods use, the library's fields they write, the calls they make, and members that a build could not have
+removed. What an Il2Cpp build leaves undecided, mostly single numbers and virtual calls, is listed by name in the report: a
+match is strong evidence, not proof. Of two versions that both nearly match, the closer one is used. This needs an installed
+Unity editor, whichever version. In the small released game all 12 third-party assemblies matched their releases. Eight
+releases that were a little older or newer were tried as well: each time, the assemblies that differ were refused.
 
 ## Licence
 

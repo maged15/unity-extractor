@@ -319,7 +319,7 @@ class Folders(unittest.TestCase):
         r = recover.Recover.__new__(recover.Recover)
         r.folders, r.taken = {'assets': 'Assets', 'assets/resources': 'Assets/Resources'}, set()
         self.assertEqual(r.free('Assets/Resources/Prefabs/Infantry/A.prefab'), 'Assets/Resources/Prefabs/Infantry/A.prefab')
-        self.assertEqual(r.free('assets/resources/prefabs/infantry/a.prefab'), 'Assets/Resources/Prefabs/Infantry/a_1.prefab')
+        self.assertEqual(r.free('assets/resources/prefabs/infantry/a.prefab'), 'Assets/1/Resources/Prefabs/Infantry/a.prefab')
         r.given, r.bare = {1: 'Assets/Resources/x v1.asset', 2: 'Assets/Resources/x v1.asset'}, {2}
         self.assertEqual((r.stem(1), r.stem(2)), ('Assets/Resources/x v1', 'Assets/Resources/x v1.asset'))
 
