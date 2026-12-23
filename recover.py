@@ -14,6 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import catalog, project_files as pf, unity_text as ut  # noqa: E402
+import animation_names  # noqa: E402
 import editor_forms as ef  # noqa: E402
 import binary_writer, game_settings, mixers, outline, raw_files, words  # noqa: E402
 from merge_assets import inline  # noqa: E402
@@ -141,19 +142,26 @@ class Recover:
         for sf in self.shared:
             self.h[sf.name] = Hierarchy(self.b, sf)
             self.names.add(self.h[sf.name])
-        paths, params = set(), set()
+        paths, params, unnamed = set(), set(), set()
         for sf in self.shared:
             for p in self.h[sf.name].rest:
                 t = sf.objects[p].type.name
                 if t == 'AnimatorController':
                     self.words.update((k, v) for k, v in sf.objects[p].read_typetree()['m_TOS'])
                 elif t == 'AnimationClip':
-                    for g in sf.objects[p].read_typetree()['m_ClipBindingConstant']['genericBindings']:
+                    bound = sf.objects[p].read_typetree()['m_ClipBindingConstant']['genericBindings']
+                    unnamed |= animation_names.wanted(bound)
+                    for g in bound:
                         paths.add(g['path'])
                         if g['typeID'] == 95 and g['customType'] == 0:
                             params.add(g['attribute'])
         if params - self.words.keys():
             self.words.update(words.find(params - self.words.keys(), self.strings(), [w for w in self.words.values() if '.' not in w and ' ' not in w], 2))
+        for kind in ('Shader', 'Material', 'Mesh') if unnamed else ():
+            for sf in self.shared:
+                for o in sf.objects.values():
+                    if o.type.name == kind and any(w[0] == ('shape' if kind == 'Mesh' else 'material') for w in unnamed):
+                        unnamed = animation_names.learn(o.read_typetree(), kind, self.names.properties, unnamed)
         lost = self.names.find(paths)
         for c in lost:
             self.names.invent(c)
@@ -423,7 +431,7 @@ class Recover:
         if t == 'AnimatorController':
             return ef.controller_docs(tree, guid, ref, self.names, lambda why: self.notes['controller simplified'].append(f"{tree['m_Name']}: {why}"))
         if t == 'AnimationClip':
-            tree = ef.clip_tree(tree, self.names, lambda why: self.notes['animation incomplete'].append(f"{tree['m_Name']}: {why}"), lambda v: self.fields(sf, v))
+            return ef.clip_docs(fid, self.b.node(sf, pid), tree, ref, self.names, lambda why: self.notes['animation incomplete'].append(f"{tree['m_Name']}: {why}"), lambda v: self.fields(sf, v))
         if t == 'AudioMixerController' or t in mixers.PARTS:
             mixer = tree if t == 'AudioMixerController' else sf.objects[tree['m_AudioMixer']['m_PathID']].read_typetree()
             return mixers.docs(t, fid, tree, mixer, guid, ref, self.strings, lambda why: self.notes['mixer simplified'].append(f"{mixer['m_Name']}: {why}"))

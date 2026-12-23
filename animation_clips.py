@@ -3,7 +3,7 @@
 
 The player keeps only the compiled curves (m_MuscleClip): streamed cubic segments, evenly sampled
 dense curves, and constants. This gives the curves back key for key, with the exact shipped values,
-times and slopes. With strict, humanoid muscle curves raise.
+times and slopes.
 """
 import math, struct, zlib
 from collections import defaultdict
@@ -70,7 +70,7 @@ def fill(keys, times):
     return have
 
 
-def curves(tree, strict=True):
+def curves(tree):
     """[(binding, axis or None, [(time, value, in, out)])] for every curve of the clip."""
     m = tree['m_MuscleClip']
     clip = m['m_Clip']['data']
@@ -91,10 +91,6 @@ def curves(tree, strict=True):
         return [(0.0, v, 0.0, 0.0)] + ([(stop, v, 0.0, 0.0)] if stop > 0 else [])
     out, at = [], 0
     for b in tree['m_ClipBindingConstant']['genericBindings']:
-        if strict and (b['typeID'] == 95 or b['customType'] == 8):
-            raise ValueError('humanoid muscle curve')
-        if strict and b['isPPtrCurve']:
-            continue
         if b['typeID'] == 4:
             for k in range(SIZE[b['attribute']]):
                 out.append((b, k, one(at + k)))

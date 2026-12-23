@@ -316,7 +316,7 @@ class Merge:
                 self.paths_of = ef.PathNames()
                 for h in self.hnew.values():
                     self.paths_of.add(h)
-            tree = ef.clip_tree(tree, self.paths_of)
+            return ef.clip_docs(fid, self.new.node(sf, q), tree, ref, self.paths_of)
         text = ut.document(obj.type.value, fid, self.new.node(sf, q), tree, ref)
         return [(fid, ef.sprite_key(text, tree) if t == 'Sprite' else text)]
 

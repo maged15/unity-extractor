@@ -7,15 +7,10 @@ import hashlib, re, zlib
 from collections import defaultdict
 
 from animation_clips import AXES, FIELD, curves
+import animation_names
 import muscles
 import unity_text as ut
 
-PROPERTIES = {zlib.crc32(n.encode()): n for n in ('m_IsActive', 'm_Enabled', 'm_Intensity', 'm_Range', 'm_SpotAngle', 'field of view', 'm_Volume',
-                                                  'm_Color.r', 'm_Color.g', 'm_Color.b', 'm_Color.a', 'm_Alpha', 'm_Mass', 'm_IsKinematic', 'near clip plane', 'far clip plane', 'orthographic size',
-                                                  'm_Pitch', 'm_Sprite', 'm_FlipX', 'm_FlipY', 'm_Size.x', 'm_Size.y', 'm_Interactable', 'm_BlocksRaycasts',
-                                                  *(f'{v}.{a}' for v in ('m_AnchoredPosition', 'm_SizeDelta', 'm_AnchorMin', 'm_AnchorMax', 'm_Pivot') for a in 'xy'),
-                                                  *(f'{v}.{a}' for v in ('m_LocalPosition', 'm_LocalScale', 'localEulerAnglesRaw') for a in 'xyz'))}
-CLASS = {1: 'GameObject', 4: 'Transform', 20: 'Camera', 23: 'MeshRenderer', 54: 'Rigidbody', 82: 'AudioSource', 95: 'Animator', 108: 'Light', 111: 'Animation', 114: 'MonoBehaviour', 137: 'SkinnedMeshRenderer', 212: 'SpriteRenderer', 224: 'RectTransform', 225: 'CanvasGroup'}
 SETTINGS = {'m_StartTime': 'm_StartTime', 'm_StopTime': 'm_StopTime', 'm_OrientationOffsetY': 'm_OrientationOffsetY', 'm_Level': 'm_Level',
             'm_CycleOffset': 'm_CycleOffset', 'm_LoopTime': 'm_LoopTime', 'm_LoopBlend': 'm_LoopBlend', 'm_LoopBlendOrientation': 'm_LoopBlendOrientation',
             'm_LoopBlendPositionY': 'm_LoopBlendPositionY', 'm_LoopBlendPositionXZ': 'm_LoopBlendPositionXZ',
@@ -35,6 +30,7 @@ class PathNames:
     """Transform paths behind the CRC32 values clips store, looked up in the hierarchies of the build."""
     def __init__(self):
         self.names, self.hierarchies = {0: ''}, []
+        self.properties = {}                      # names of material properties and blend shapes, see animation_names
 
     def add(self, h):
         self.hierarchies.append(h)
@@ -94,21 +90,43 @@ def curve(keys, wide=None, order=4):
     return {'m_Curve': [key(*k, wide) for k in keys], 'm_PreInfinity': 2, 'm_PostInfinity': 2, 'm_RotationOrder': order}
 
 
-CONSTRAINTS = {1773428102: 'ParentConstraint'}
-
-
 def attribute_of(b, fields, names=None):
     """Editor name of the animated property of a binding, or None."""
+    a = b['attribute']
     if b['typeID'] == 95 and b['customType'] == 8:
-        return muscles.NAMES[b['attribute']] if b['attribute'] < len(muscles.NAMES) else None
+        return muscles.NAMES[a] if a < len(muscles.NAMES) else None
+    try:
+        return animation_names.name_of(b, names.properties if names else {}, names.invent if names else None)
+    except KeyError:
+        pass
+    known = animation_names.BUILT_IN.get(a)
     if b['typeID'] == 114:
-        return fields(b['script']).get(b['attribute']) if fields else None
+        return (fields(b['script']) if fields else {}).get(a) or known
     if b['typeID'] == 95:
-        known = (fields(None) if fields else {}).get(b['attribute'])
-        return known or (names.invent(b['attribute'], 'parameter_') if names else None)      # another name with the same hash binds the same
-    if b['typeID'] in CONSTRAINTS and b['attribute'] & 15 == 15:
-        return f"m_Sources.Array.data[{b['attribute'] >> 4}].weight"
-    return PROPERTIES.get(b['attribute']) if b['typeID'] in CLASS else None
+        known = (fields(None) if fields else {}).get(a) or known
+        return known or (names.invent(a, 'parameter_') if names else None)      # another name with the same hash binds the same
+    return known
+
+
+def settings(m):
+    return {'m_AdditiveReferencePoseClip': {'m_FileID': 0, 'm_PathID': 0}, 'm_AdditiveReferencePoseTime': 0.0, 'm_HasAdditiveReferencePose': bool(m.get('m_ValueArrayReferencePose')),
+            **{a: m[b] for a, b in SETTINGS.items() if b in m}}
+
+
+def reference_pose(tree):
+    """The pose an additive clip is measured from, as a clip of its own that holds still; None for other clips."""
+    m = tree['m_MuscleClip']
+    pose = m.get('m_ValueArrayReferencePose')
+    if not pose or tree.get('m_Legacy'):
+        return None
+    clip = dict(m['m_Clip']['data'])
+    clip['m_StreamedClip'] = {**clip['m_StreamedClip'], 'data': [], 'curveCount': 0, 'discreteCurveCount': 0}
+    clip['m_DenseClip'] = {**clip['m_DenseClip'], 'm_CurveCount': 0, 'm_FrameCount': 0, 'm_SampleArray': []}
+    clip['m_ConstantClip'] = {'data': pose}
+    keep = [b for b in tree['m_ClipBindingConstant']['genericBindings'] if not b['isPPtrCurve']]
+    if len(keep) < len(tree['m_ClipBindingConstant']['genericBindings']):
+        return None
+    return {**tree, 'm_Name': tree['m_Name'] + ' reference pose', 'm_Events': [], 'm_MuscleClip': {**m, 'm_Clip': {'data': clip}, 'm_ValueArrayReferencePose': [], 'm_StartTime': 0.0, 'm_StopTime': 0.0}}
 
 
 def clip_tree(tree, names, warn=None, fields=None):
@@ -120,15 +138,15 @@ def clip_tree(tree, names, warn=None, fields=None):
         if warn is None:
             raise ValueError(why)
         warn(why)
-    got = curves(tree, strict=warn is None)
+    if tree.get('m_Legacy'):                             # these keep their curves, packed or not, the way the editor stores them
+        return {**{k: v for k, v in tree.items() if k not in ('m_MuscleClip', 'm_MuscleClipSize')}, 'm_AnimationClipSettings': settings(tree['m_MuscleClip']), 'm_EditorCurves': [], 'm_EulerEditorCurves': []}
+    got = curves(tree)
     lost = names.find({b['path'] for b, _, _ in got})
     lost = [c for c in lost if not (len(lost) < len(got) and names.invent(c))]
     if lost:
         fail(f'{len(lost)} animated paths not found in any hierarchy')
         got = [g for g in got if g[0]['path'] not in lost]
     mapping = tree['m_ClipBindingConstant']['pptrCurveMapping']
-    if mapping and warn is None:
-        raise ValueError('object reference curves')
     out = {k: v for k, v in tree.items() if k not in ('m_MuscleClip', 'm_MuscleClipSize')}
     for f in (*FIELD.values(), 'm_FloatCurves', 'm_PPtrCurves'):
         out[f] = []
@@ -158,10 +176,19 @@ def clip_tree(tree, names, warn=None, fields=None):
         keys = [(t, *({a: table[i][t][n] for i, a in enumerate(wide)} for n in (1, 2, 3))) for t in times]
         order = axes[0][1]['customType'] if attribute == 4 else 4
         out[FIELD[attribute]].append({'curve': curve(keys, wide, order), 'path': names.names[path]})
-    m = tree['m_MuscleClip']
-    out['m_AnimationClipSettings'] = {'m_AdditiveReferencePoseClip': {'m_FileID': 0, 'm_PathID': 0}, 'm_AdditiveReferencePoseTime': 0.0, 'm_HasAdditiveReferencePose': False,
-                                      **{a: m[b] for a, b in SETTINGS.items() if b in m}}
+    out['m_AnimationClipSettings'] = settings(tree['m_MuscleClip'])
     out['m_EditorCurves'], out['m_EulerEditorCurves'] = [], []
+    return out
+
+
+def clip_docs(fid, node, tree, ref, names, warn=None, fields=None):
+    """[(file id, text)] of a clip, followed by the pose it is added to when it has one."""
+    pose = reference_pose(tree)
+    out = [(fid, ut.document(74, fid, node, clip_tree(tree, names, warn, fields), ref))]
+    if pose:
+        other = fid + 1
+        out[0] = (fid, out[0][1].replace('m_AdditiveReferencePoseClip: {fileID: 0}', 'm_AdditiveReferencePoseClip: {fileID: %d}' % other, 1))
+        out.append((other, ut.document(74, other, node, clip_tree(pose, names, warn, fields), ref)))
     return out
 
 
