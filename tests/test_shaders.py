@@ -1,10 +1,10 @@
 """Checks of the shader rebuild on programs made up on the spot: python -m unittest discover tests"""
-import sys, types, unittest
+import struct, sys, types, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / 'shader_rebuild')]
-import cross, naming, spirv, unity_shader as us  # noqa: E401,E402
+import cross, naming, rebuild, spirv, unity_shader as us  # noqa: E401,E402
 
 GLSL = '''#ifdef VERTEX
 #version 310 es
@@ -62,6 +62,21 @@ fragment Mtl_FragmentOut xlatMtlMain(
     return output;
 }
 '''
+
+
+def container(*names):
+    """A DXBC container with empty chunks of these names."""
+    offsets = [32 + 4 * len(names) + 8 * i for i in range(len(names))]
+    body = struct.pack(f'<{len(names)}I', *offsets) + b''.join(n + struct.pack('<I', 0) for n in names)
+    return b'DXBC' + bytes(16) + struct.pack('<III', 1, 32 + len(body), len(names)) + body
+
+
+class Direct3D12(unittest.TestCase):
+    def test_dxil_is_named_and_plain_bytecode_is_not(self):
+        plain = container(b'ISGN', b'SHEX')
+        self.assertEqual(us._program_dxbc(b'head' + plain + b'tail'), plain)
+        with self.assertRaisesRegex(rebuild.RebuildError, 'DXIL'):
+            rebuild.decompile(us._program_dxbc(b'head' + container(b'ISG1', b'DXIL')), 'unused')
 
 
 class ReducedPrecision(unittest.TestCase):

@@ -80,6 +80,8 @@ def without_names(dxbc: bytes) -> bytes:
     from there would be used instead of the plain registers that `naming` replaces with Unity's own names."""
     count = struct.unpack_from('<I', dxbc, 28)[0]
     chunks = [dxbc[at:at + 8 + struct.unpack_from('<I', dxbc, at + 4)[0]] for at in struct.unpack_from(f'<{count}I', dxbc, 32)]
+    if any(c[:4] == b'DXIL' for c in chunks):          # the same container, with LLVM bitcode inside
+        raise RebuildError('a program compiled to DXIL (#pragma use_dxc or shader model 6), which cannot be decompiled')
     kept = [c for c in chunks if c[:4] not in (b'RDEF', b'SDBG', b'SPDB', b'STAT')]
     if len(kept) == count:
         return dxbc
