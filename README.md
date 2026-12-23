@@ -42,16 +42,27 @@ game's code and hierarchies, and are used only when the hash matches.
 
 ## Status
 
-Work in progress. It has been developed on **one game**: Unity 2022.3, Mono, Built-in Render Pipeline, Windows x64,
-Addressables. Expect other games and Unity versions to need changes.
+Work in progress. It was developed on **one game**: Unity 2022.3, Mono, Built-in Render Pipeline, Windows x64,
+Addressables. Only there was the recovered project opened, built and compared in Unity itself.
+
+Two more were recovered but not opened in Unity: a Universal Render Pipeline game made with Unity 2023.2 (complete) and
+a build made with Unity 6000.6 (some scenes and all shaders). Values in four of their scenes were compared with the
+shipped ones. Every Direct3D 11 shader of both could be decompiled, and a random sample of 640 programs gave the same
+results as the shipped ones. Expect other games and versions to need changes.
+
+Works with a game folder from Windows, Linux or macOS (macOS untested), and with builds packed into one `data.unity3d`.
+Android and web packages are not supported.
 
 Not there yet:
 
 - **Il2Cpp** games (experimental): assemblies are rebuilt from `global-metadata.dat` and the x64 machine code. On one
-  game converted for testing, 87 % of the methods of its main assembly came back; the rest throw an exception that says
-  why. Tested only on libraries built with Clang for Linux, not yet on a released game or a whole recovery
+  game converted for testing, 95 % of the methods of its main assembly came back; the rest throw an exception that says
+  why. Scenes and assets came back the same as from the Mono build. Tested only on libraries built with Clang for
+  Linux, not on a released Il2Cpp game
+- **Code without the editor**: source comes back only when the Unity version the game was made with is installed;
+  otherwise the game's DLLs are used as they are
 - **Nested prefabs**: a prefab that contained other prefabs comes back as one
-- **Shaders**: geometry and tessellation programs come back from Direct3D 11 only; from the other graphics APIs such a
+- **Shaders**: reduced precision (`min16float`) becomes full precision. Direct3D 12 programs are not read. Geometry and tessellation programs come back from Direct3D 11 only; from the other graphics APIs such a
   shader keeps just its properties. A game that ships only OpenGL or OpenGL ES code has OpenGL's depth direction built
   into some programs (shadow casters, mobile fog), so those are right on OpenGL and can be off elsewhere
 

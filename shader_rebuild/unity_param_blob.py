@@ -36,7 +36,8 @@ validated by exact-length consumption over every blob in the recovery set:
 """
 import struct
 
-MAGIC = 0x0C0A75BA
+MAGIC = 0x0C0A75BA          # the blob version, a date: 2020-12-09
+SPLIT = 202605290           # Unity 6000.6: another layout, see parse_split
 
 
 class BlobError(Exception):
@@ -133,6 +134,81 @@ def _parse_tail(data, start):
                 tail_shape="%dtex+%dbind+%dsampler" % (len(textures),len(bindings),len(samplers))), None
 
 
+def parse_split(data):
+    """The layout of Unity 6000.6, checked by using up every byte:
+
+        u32 version; u32 count; CB[count]; then five counted lists: textures, one that was
+        empty everywhere so far, constant buffer bindings, buffers, samplers
+
+        CB      := str name; u32 size; counted VECTOR, MATRIX and STRUCT lists
+        VECTOR  := str name; u16 components; u16 type; u32 array_size; u32 byte offset
+        MATRIX  := the same with rows for components
+        STRUCT  := str name; u32 offset; u32 array_size; u32 size; counted VECTOR and MATRIX lists
+        BINDING := u32 encoded; u32 slot
+        texture := str name; BINDING; BINDING of its sampler; u32 dimension << 1 | multisampled
+        cbuffer := str name; BINDING        sampler := BINDING; u32 state
+        buffer  := str name; BINDING; u32 array_size; u32 resource type
+    """
+    r = _Reader(data)
+    r.u32()
+
+    def many(read, *args):
+        count = r.u32()
+        if count > 4096:
+            raise BlobError("implausible count %d at %d" % (count, r.p))
+        return [read(*args) for _ in range(count)]
+
+    def param(matrix):
+        name, shape, array_size, index = r.string(), r.u32(), r.u32(), r.u32()
+        lanes, kind = shape & 0xFFFF, shape >> 16
+        if not 1 <= lanes <= 4 or kind > 5 or not _plausible_name(name):
+            raise BlobError("implausible param %r %#x" % (name, shape))
+        return {"name": name, "array_size": array_size, "rows": lanes if matrix else 1, "cols": 4 if matrix else lanes,
+                "is_matrix": matrix, "param_type": kind, "index": index,
+                "size": max(array_size, 1) * lanes * 16 if matrix else array_size * 16 if array_size else lanes * 4}
+
+    def struct_():
+        out = {"name": r.string(), "index": r.u32(), "array_size": r.u32(), "size": r.u32()}
+        return {**out, "params": many(param, False) + many(param, True)}
+
+    def buffer():
+        name, size = r.string(), r.u32()
+        return {"name": name, "size": size, "params": many(param, False) + many(param, True), "structs": many(struct_)}
+
+    def binding():
+        encoded, slot = r.u32(), r.u32()
+        if encoded:
+            raise BlobError("binding outside of register space 0 at %d" % r.p)
+        return slot
+
+    def texture():
+        name, index, sampler, kind = r.string(), binding(), binding(), r.u32()
+        return dict(name=name, index=index, sampler_index=sampler if sampler < 2**31 else sampler - 2**32,
+                    kind=kind, dimension=kind >> 1, multisampled=bool(kind & 1))
+
+    def named():
+        return dict(name=r.string(), index=binding(), flags=0)
+
+    def resource():
+        out = named()
+        if r.u32() != 1:
+            raise BlobError("array of buffers %r" % out["name"])
+        return dict(out, flags=r.u32())
+
+    def unknown():
+        raise BlobError("a record in the list that was empty so far")
+
+    def sampler():
+        return dict(index=binding(), sampler=r.u32())
+
+    buffers = [b for b in many(buffer) if b["name"]]
+    out = dict(constant_buffers=buffers, tail_note=None, textures=many(texture), uavs=many(unknown), bindings=many(named),
+               buffers=many(resource), samplers=many(sampler))
+    if r.p != len(data):
+        raise BlobError("trailing bytes")
+    return out
+
+
 def parse(data, strict=True):
     """Parse a parameter blob.
 
@@ -143,8 +219,11 @@ def parse(data, strict=True):
     `tail_note` set, so callers never receive guessed bindings.
     """
     r = _Reader(data)
-    if r.u32() != MAGIC:
-        raise BlobError("bad magic")
+    version = r.u32()
+    if version >= SPLIT:
+        return parse_split(data)
+    if version != MAGIC:
+        raise BlobError("unknown parameter blob version %d" % version)
     cbs = []
     for _ in range(r.u32()):
         name = r.string()

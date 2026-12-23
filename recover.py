@@ -13,7 +13,7 @@ import argparse, atexit, collections, contextlib, functools, gc, json, multiproc
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import catalog, project_files as pf, unity_text as ut  # noqa: E402
+import catalog, project_files as pf, unity_text as ut, unpack  # noqa: E402
 import animation_names  # noqa: E402
 import editor_forms as ef  # noqa: E402
 import binary_writer, game_settings, mixers, outline, raw_files, words  # noqa: E402
@@ -56,17 +56,35 @@ class File:
         self.rel, self.guid, self.kind, self.main, self.source, self.objects = rel, guid, kind, main, source, []
 
 
+def scene_numbers(text):
+    """The numbers in a list such as 0,3,7-9."""
+    out = []
+    for part in filter(None, (x.strip() for x in text.split(','))):
+        m = re.fullmatch(r'(\d+)(?:\s*-\s*(\d+))?', part)
+        if not m:
+            raise SystemExit(f'"{part}" is not a scene number; write them like 0,3,7-9')
+        out += range(int(m[1]), int(m[2] or m[1]) + 1)
+    return list(dict.fromkeys(out))
+
+
 class Recover:
     def __init__(self, a):
         self.a, self.t0 = a, time.time()
-        self.game = Path(a.game).resolve()
-        self.data = cpd.data_dir(self.game)
         self.out = Path(a.project).resolve()
+        self.shipped = Path(a.game).resolve()            # the game's own folder; self.game has its files unpacked
+        if self.out.exists() and any(self.out.iterdir()):
+            raise SystemExit(f'{self.out} is not empty')
         self.w = pf.Writer(self.out)
+        self.step(0.0, 'Opening the game')
+        temporary = self.out / '.unity-extractor/unpacked'
+        atexit.register(lambda pid=os.getpid(): os.getpid() == pid and shutil.rmtree(temporary, True))
+        self.game = unpack.loose(self.shipped, temporary)
+        self.data = cpd.data_dir(self.game)
+        self.name = unpack.game_name(self.data)
         self.version = game_settings.unity_version(self.data)
         ut.set_version(self.version)
-        self.il2cpp = (self.game / 'GameAssembly.dll').exists() or (self.data / 'il2cpp_data').exists()
-        self.log(f'{self.data.name[:-5]}: Unity {self.version}, {"Il2Cpp" if self.il2cpp else "Mono"}')
+        self.il2cpp = any((self.shipped / n).exists() for n in ('GameAssembly.dll', 'GameAssembly.so', 'Contents/Frameworks/GameAssembly.dylib')) or (self.data / 'il2cpp_data').exists()
+        self.log(f'{self.name}: Unity {self.version}, {"Il2Cpp" if self.il2cpp else "Mono"}')
         self.managed, self.methods = self.data / 'Managed', {}
         if self.il2cpp:
             self.step(0.01, 'Recovering code from the machine code')
@@ -86,7 +104,7 @@ class Recover:
         """DLLs like those of a Mono build, made from the game's metadata and machine code."""
         sys.path.insert(0, str(Path(__file__).resolve().parent / 'il2cpp'))
         import managed
-        where = managed.find(self.game, self.data)
+        where = managed.find(self.shipped, self.data)
         if where is None:
             raise SystemExit('this is an Il2Cpp game, but its GameAssembly library or global-metadata.dat is missing')
         folder = Path(tempfile.mkdtemp(prefix='recover-il2cpp-'))
@@ -249,7 +267,7 @@ class Recover:
             yield from pool.imap(call, [(func, i) for i in items])
 
     def picked(self):
-        got = range(len(self.scenes)) if self.a.scenes is None else [int(x) for x in self.a.scenes.split(',') if x.strip()]
+        got = range(len(self.scenes)) if self.a.scenes is None else scene_numbers(self.a.scenes)
         if any(not 0 <= i < len(self.scenes) for i in got):
             raise SystemExit(f'this game has scenes 0 to {len(self.scenes) - 1}; --scenes asks for {self.a.scenes}')
         return sorted(got, key=lambda i: -(self.data / f'level{i}').stat().st_size)
@@ -391,7 +409,7 @@ class Recover:
                 s = local.get(t[2])
                 if s:
                     return '{fileID: %d}' % s[0] if s[1] == home else '{fileID: %d, guid: %s, type: %d}' % s
-                if t[2] in sf.objects:
+                if t[2] in sf.objects and sf.objects[t[2]].type.name != 'MonoScript':      # a scene file may hold script records
                     return '{fileID: %d}' % t[2]
             o = t[1].objects.get(t[2])
             if o is None:
@@ -672,13 +690,11 @@ class Recover:
 
     def run(self):
         import scripts
-        if self.out.exists() and any(self.out.iterdir()):
-            raise SystemExit(f'{self.out} is not empty')
         self.step(0.01, 'Reading the game')
         self.plan()
         self.step(0.12, 'Recovering code')
         monos, seen = [], set()
-        for sf in self.shared + [self.b.side.file('globalgamemanagers.assets')]:
+        for sf in self.shared + [self.b.side.file('globalgamemanagers.assets')] + [self.b.side.file(f'level{i}') for i in self.picked()]:
             for o in sf.objects.values():
                 if o.type.name == 'MonoScript':
                     x = o.read_typetree()
@@ -709,7 +725,7 @@ class Recover:
         self.step(1, 'Done')
 
     def report(self):
-        r = {'game': self.data.name[:-5], 'unity': self.version, 'seconds': round(time.time() - self.t0), 'written': dict(sorted(self.stats.items())),
+        r = {'game': self.name, 'unity': self.version, 'seconds': round(time.time() - self.t0), 'written': dict(sorted(self.stats.items())),
              'references without a target': dict(self.missing.most_common()), 'problems': {k: v for k, v in sorted(self.notes.items())},
              'assemblies': {a: [f, self.code.why.get(a, '')] for a, f in sorted(self.code.fate.items()) if f != 'engine'} if self.code else {}}
         if self.methods:                        # packages and the engine come from Unity, so only the rest matters
@@ -729,7 +745,7 @@ def main():
     p.add_argument('--scripts', choices=('auto', 'all', 'libraries'), default='auto', help='auto: the game\'s own code as source, third-party code as DLLs; all: try source for everything; libraries: DLLs only')
     p.add_argument('--manifest', help='a Packages/manifest.json to take package versions from')
     p.add_argument('--paths', help='JSON {"<asset file>/<path id>": "Assets/..."} to choose where assets go')
-    p.add_argument('--scenes', help='only these scene numbers, comma separated (empty: none)')
+    p.add_argument('--scenes', help='only these scene numbers, such as 0,3,7-9 (empty: none)')
     p.add_argument('--limit', help=argparse.SUPPRESS)
     p.add_argument('--no-assets', action='store_true', help='only scenes, code and settings')
     p.add_argument('--no-join', action='store_true', help='keep every copy of an asset that several bundles contain')

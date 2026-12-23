@@ -230,6 +230,7 @@ def _struct_read(bmap: BufferMap, s: StructArray, element: str, register: int, s
 
 
 _SCALED = re.compile(r'(.+) (<<|\*) (\d+)')
+_SCALED_LEFT = re.compile(r'(\d+) \* (\w*\(.+\)|\w+(?:\.[xyzw])?)')
 _VECTOR_SCALED = re.compile(r'(.+)\.([xyzw]{2,4}) \* int\d\(([\d, ]+)\)')
 
 
@@ -246,6 +247,16 @@ def _balanced(expr: str) -> str:
     if depth:
         raise NamingError(f'unbalanced element expression {expr!r}')
     return expr
+
+
+def _one_term(expr: str) -> bool:
+    """Whether nothing follows the parenthesis that the term opens first."""
+    depth = 0
+    for i, c in enumerate(expr):
+        depth += (c == '(') - (c == ')')
+        if c == ')' and depth == 0:
+            return i == len(expr) - 1
+    return depth == 0
 
 
 def _element_index(text: str, index: str, stride: int) -> str:
@@ -283,6 +294,9 @@ def _element_index(text: str, index: str, stride: int) -> str:
         if stride == 1:
             return index
         raise NamingError(f'index {index} = {rhs} is not a scaled element index')
+    left = _SCALED_LEFT.fullmatch(rhs)
+    if left and int(left.group(1)) == stride and _one_term(left.group(2)):
+        return left.group(2)
     m = _SCALED.fullmatch(rhs)
     if m and _scale(m.group(2), m.group(3)) == stride:
         return _balanced(m.group(1))

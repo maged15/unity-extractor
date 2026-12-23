@@ -1,3 +1,15 @@
+diff --git a/crates/decompiler/src/cfg.rs b/crates/decompiler/src/cfg.rs
+index 949c26c..572bc6d 100644
+--- a/crates/decompiler/src/cfg.rs
++++ b/crates/decompiler/src/cfg.rs
+@@ -22,6 +22,7 @@ use cfglib::{BuildError, Cfg, CfgBuilder};
+ use dxbc::shex::Program;
+ 
+ mod instruction;
++pub(crate) use instruction::is_declaration;
+ 
+ pub use instruction::{
+     Sm4Component, Sm4Effect, Sm4Fence, Sm4Index, Sm4Instruction, Sm4MemoryAlias, Sm4MemoryEvent,
 diff --git a/crates/decompiler/src/dialect.rs b/crates/decompiler/src/dialect.rs
 index 77a07a8..490cb22 100644
 --- a/crates/decompiler/src/dialect.rs
@@ -1085,7 +1097,7 @@ index 51473d3..feb4ca3 100644
 +    }
 +}
 diff --git a/crates/decompiler/src/lib.rs b/crates/decompiler/src/lib.rs
-index 6693ad2..ed1a94e 100644
+index 6693ad2..cc39cc4 100644
 --- a/crates/decompiler/src/lib.rs
 +++ b/crates/decompiler/src/lib.rs
 @@ -18,7 +18,7 @@ mod render;
@@ -1125,8 +1137,44 @@ index 6693ad2..ed1a94e 100644
          }
      }
      if let Some(signature) = shader.patch_constant_signature() {
+@@ -86,6 +94,26 @@ fn decompile_with_semantics(
+     program: &Program,
+     semantics: &SemanticNames,
+     resources: ResourceNames,
++) -> Result<String, Unsupported> {
++    match decompile_flow(program, semantics, resources.clone()) {
++        // A return out of nested branches leaves the code behind them
++        // without the single entry the structuring looks for.
++        Err(error) if error.0.starts_with(UNSTRUCTURED) => {
++            match lift::without_early_returns(program)? {
++                Some(program) => decompile_flow(&program, semantics, resources),
++                None => Err(error),
++            }
++        }
++        result => result,
++    }
++}
++
++const UNSTRUCTURED: &str = "control flow did not structure";
++
++fn decompile_flow(
++    program: &Program,
++    semantics: &SemanticNames,
++    resources: ResourceNames,
+ ) -> Result<String, Unsupported> {
+     let lifted = lift_program(program)?;
+     let structured = |function: &cfglib::ir::rtl::Function<ShaderDialect>| {
+@@ -107,7 +135,7 @@ fn decompile_with_semantics(
+             .map_err(|error| Unsupported(format!("HLIL recovery: {error}")))?;
+         if !hlil.report.is_fully_structured() {
+             return Err(Unsupported(format!(
+-                "control flow did not structure: {:?}",
++                "{UNSTRUCTURED}: {:?}",
+                 hlil.report
+             )));
+         }
 diff --git a/crates/decompiler/src/lift.rs b/crates/decompiler/src/lift.rs
-index 0667f27..4b9c55b 100644
+index 0667f27..ae4d803 100644
 --- a/crates/decompiler/src/lift.rs
 +++ b/crates/decompiler/src/lift.rs
 @@ -56,6 +56,25 @@ pub struct Declarations {
@@ -1155,7 +1203,7 @@ index 0667f27..4b9c55b 100644
      /// `dcl_uav_typed` entries: register, dimension, return types.
      pub uavs: Vec<(u32, &'static str, [dxbc::shex::ReturnType; 4])>,
      /// `dcl_thread_group` sizes for compute shaders.
-@@ -171,9 +190,12 @@ struct Walk {
+@@ -171,9 +190,13 @@ struct Walk {
      structure: StructuredWalk<BlockId>,
      blocks: u32,
      ret_block: Option<BlockId>,
@@ -1165,10 +1213,11 @@ index 0667f27..4b9c55b 100644
  
  mod declarations;
 +mod switches;
++pub(crate) use switches::without_early_returns;
  mod walk;
  
  use declarations::collect_declaration;
-@@ -259,11 +281,13 @@ fn operand_scalar(opcode: Opcode) -> ScalarType {
+@@ -259,11 +282,13 @@ fn operand_scalar(opcode: Opcode) -> ScalarType {
      match opcode {
          Opcode::Iadd
          | Opcode::IMad
@@ -1182,7 +1231,7 @@ index 0667f27..4b9c55b 100644
          | Opcode::ILt
          | Opcode::IGe
          | Opcode::IEq
-@@ -274,6 +298,8 @@ fn operand_scalar(opcode: Opcode) -> ScalarType {
+@@ -274,6 +299,8 @@ fn operand_scalar(opcode: Opcode) -> ScalarType {
          | Opcode::Xor
          | Opcode::Not
          | Opcode::UMad
@@ -1191,7 +1240,7 @@ index 0667f27..4b9c55b 100644
          | Opcode::UMin
          | Opcode::UMax
          | Opcode::Ushr
-@@ -281,7 +307,13 @@ fn operand_scalar(opcode: Opcode) -> ScalarType {
+@@ -281,7 +308,13 @@ fn operand_scalar(opcode: Opcode) -> ScalarType {
          | Opcode::UGe
          | Opcode::UDiv
          | Opcode::Bfi
@@ -1205,7 +1254,7 @@ index 0667f27..4b9c55b 100644
          Opcode::Mov => ScalarType::Bits,
          _ => ScalarType::F32,
      }
-@@ -292,17 +324,21 @@ fn result_scalar(opcode: Opcode, bindings: &[&Operand], declarations: &Declarati
+@@ -292,17 +325,21 @@ fn result_scalar(opcode: Opcode, bindings: &[&Operand], declarations: &Declarati
      match opcode {
          Opcode::Iadd
          | Opcode::IMad
@@ -1227,7 +1276,7 @@ index 0667f27..4b9c55b 100644
          | Opcode::UMin
          | Opcode::UMax
          | Opcode::Ushr
-@@ -319,18 +355,74 @@ fn result_scalar(opcode: Opcode, bindings: &[&Operand], declarations: &Declarati
+@@ -319,18 +356,74 @@ fn result_scalar(opcode: Opcode, bindings: &[&Operand], declarations: &Declarati
          | Opcode::ULt
          | Opcode::UGe
          | Opcode::Bfi
@@ -1303,7 +1352,7 @@ index 0667f27..4b9c55b 100644
  /// The element interpretation of the resource a fetch reads.
  fn resource_scalar(bindings: &[&Operand], declarations: &Declarations) -> ScalarType {
      let Some(index) = bindings.iter().find_map(|operand| {
-@@ -356,13 +448,10 @@ fn resource_scalar(bindings: &[&Operand], declarations: &Declarations) -> Scalar
+@@ -356,13 +449,10 @@ fn resource_scalar(bindings: &[&Operand], declarations: &Declarations) -> Scalar
          })
  }
  
@@ -1321,7 +1370,7 @@ index 0667f27..4b9c55b 100644
          .iter()
          .find_map(|operand| {
              (operand.reg_type == RegisterType::Resource)
-@@ -379,7 +468,16 @@ fn coordinate_lanes(
+@@ -379,7 +469,16 @@ fn coordinate_lanes(
                  .find(|(declared, ..)| *declared == index)
                  .map(|(_, dimension, _)| *dimension)
          })
@@ -1339,7 +1388,7 @@ index 0667f27..4b9c55b 100644
      if load {
          match dimension {
              "texture1d" => &[0, 3],
-@@ -397,6 +495,16 @@ fn coordinate_lanes(
+@@ -397,6 +496,16 @@ fn coordinate_lanes(
      }
  }
  
@@ -1356,7 +1405,7 @@ index 0667f27..4b9c55b 100644
  /// Maps a variable-backed register file, or `None` for files that
  /// materialize differently.
  fn variable_file(register: RegisterType) -> Option<RegFile> {
-@@ -409,6 +517,9 @@ fn variable_file(register: RegisterType) -> Option<RegFile> {
+@@ -409,6 +518,9 @@ fn variable_file(register: RegisterType) -> Option<RegFile> {
          RegisterType::ThreadID => Some(RegFile::System(SystemInput::ThreadId)),
          RegisterType::ThreadGroupID => Some(RegFile::System(SystemInput::ThreadGroupId)),
          RegisterType::ThreadIDInGroup => Some(RegFile::System(SystemInput::ThreadIdInGroup)),
@@ -1366,7 +1415,7 @@ index 0667f27..4b9c55b 100644
          RegisterType::Coverage => Some(RegFile::System(SystemInput::Coverage)),
          RegisterType::InputPrimitiveID => Some(RegFile::System(SystemInput::PrimitiveId)),
          RegisterType::DomainLocation => Some(RegFile::System(SystemInput::DomainPoint)),
-@@ -437,9 +548,11 @@ fn operand_register(operand: &Operand) -> Result<Register, Unsupported> {
+@@ -437,9 +549,11 @@ fn operand_register(operand: &Operand) -> Result<Register, Unsupported> {
  /// # Errors
  ///
  /// Returns [`Unsupported`] for shader shapes outside the modeled subset
@@ -1379,7 +1428,7 @@ index 0667f27..4b9c55b 100644
      let source = format!(
          "{}_{}_{}",
          program.shader_type, program.major_version, program.minor_version
-@@ -453,6 +566,14 @@ pub fn lift_program(program: &Program) -> Result<LiftedShader, Unsupported> {
+@@ -453,6 +567,14 @@ pub fn lift_program(program: &Program) -> Result<LiftedShader, Unsupported> {
          indexable_temps: Vec::new(),
          immediate_constants: Vec::new(),
          structured: Vec::new(),
@@ -1394,7 +1443,7 @@ index 0667f27..4b9c55b 100644
          uavs: Vec::new(),
          thread_group: None,
          geometry: None,
-@@ -499,6 +620,14 @@ fn walk_range(
+@@ -499,6 +621,14 @@ fn walk_range(
                  indexable_temps: Vec::new(),
                  immediate_constants: Vec::new(),
                  structured: Vec::new(),
@@ -1409,7 +1458,7 @@ index 0667f27..4b9c55b 100644
                  uavs: Vec::new(),
                  thread_group: None,
                  geometry: None,
-@@ -508,6 +637,7 @@ fn walk_range(
+@@ -508,6 +638,7 @@ fn walk_range(
          structure: StructuredWalk::new(entry),
          blocks: 0,
          ret_block: None,
@@ -1417,7 +1466,7 @@ index 0667f27..4b9c55b 100644
      };
      for index in range {
          let instruction = &program.instructions[index];
-@@ -597,8 +727,21 @@ fn lift_hull(
+@@ -597,8 +728,21 @@ fn lift_hull(
              _ => constants.push((instances, function)),
          }
      }
@@ -1553,10 +1602,10 @@ index fd86364..40300d9 100644
              return_type,
 diff --git a/crates/decompiler/src/lift/switches.rs b/crates/decompiler/src/lift/switches.rs
 new file mode 100644
-index 0000000..a31f6ee
+index 0000000..c8fdf26
 --- /dev/null
 +++ b/crates/decompiler/src/lift/switches.rs
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,408 @@
 +//! `switch` flow, rewritten as `if` chains before the walk.
 +//!
 +//! The compiler never emits a fall through out of a label with statements,
@@ -1796,6 +1845,174 @@ index 0000000..a31f6ee
 +        chain.push(plain(Opcode::EndLoop, Vec::new()));
 +    }
 +    Ok(chain)
++}
++
++/// The program without early returns, or `None` when it has none: a return
++/// sets a flag, and what follows its branch runs only while that is unset.
++pub(crate) fn without_early_returns(program: &Program) -> Result<Option<Program>, Unsupported> {
++    if !matches!(program.shader_type, "vs" | "ps" | "cs") {
++        return Ok(None);
++    }
++    let mut changed = lower(program)?.unwrap_or_else(|| program.clone());
++    let Some((last, body)) = changed.instructions.split_last() else {
++        return Ok(None);
++    };
++    let returns = |instruction: &Instruction| {
++        matches!(instruction.opcode, Opcode::Ret | Opcode::Retc)
++    };
++    if last.opcode != Opcode::Ret || !body.iter().any(returns) {
++        return Ok(None);
++    }
++    let start = body
++        .iter()
++        .position(|instruction| !crate::cfg::is_declaration(instruction.opcode))
++        .unwrap_or(0);
++    let mut returns = Returns {
++        code: &body[start..],
++        at: 0,
++        flag: 1 + highest_temp(&changed),
++        out: body[..start].to_vec(),
++    };
++    returns.set(0);
++    returns.block(false)?;
++    if returns.at != returns.code.len() {
++        return Err(Unsupported("unbalanced control flow".into()));
++    }
++    let mut instructions = returns.out;
++    instructions.push(last.clone());
++    changed.instructions = instructions;
++    Ok(Some(changed))
++}
++
++struct Returns<'a> {
++    code: &'a [Instruction],
++    at: usize,
++    flag: u32,
++    out: Vec<Instruction>,
++}
++
++impl Returns<'_> {
++    fn register(&self, components: ComponentSelect) -> Operand {
++        Operand {
++            reg_type: RegisterType::Temp,
++            components,
++            negate: false,
++            abs: false,
++            min_precision: dxbc::shex::MinPrecision::Default,
++            non_uniform: false,
++            indices: [OperandIndex::Imm32(self.flag)].into_iter().collect::<Indices>(),
++            immediate_values: core::iter::empty().collect(),
++        }
++    }
++
++    fn set(&mut self, value: u32) {
++        let mut constant = self.register(ComponentSelect::OneComponent);
++        constant.reg_type = RegisterType::Immediate32;
++        constant.indices = core::iter::empty().collect();
++        constant.immediate_values = [value].into_iter().collect();
++        let flag = self.register(ComponentSelect::Mask(1));
++        self.out.push(plain(Opcode::Mov, vec![flag, constant]));
++    }
++
++    fn test(&mut self, opcode: Opcode, nonzero: bool) {
++        let flag = self.register(ComponentSelect::Scalar(0));
++        let mut test = plain(opcode, vec![flag]);
++        test.test_nonzero = nonzero;
++        self.out.push(test);
++    }
++
++    fn leave(&mut self, in_loop: bool) {
++        self.set(1);
++        if in_loop {
++            self.out.push(plain(Opcode::Break, Vec::new()));
++        }
++    }
++
++    fn close(&mut self, opcode: Opcode) -> Result<(), Unsupported> {
++        match self.code.get(self.at) {
++            Some(instruction) if instruction.opcode == opcode => {
++                self.out.push(instruction.clone());
++                self.at += 1;
++                Ok(())
++            }
++            _ => Err(Unsupported("unbalanced control flow".into())),
++        }
++    }
++
++    /// Copies statements up to the end of the enclosing block. Returns
++    /// whether the flag may be set behind it.
++    fn block(&mut self, in_loop: bool) -> Result<bool, Unsupported> {
++        let (mut guards, mut any, mut dead) = (0usize, false, false);
++        while let Some(instruction) = self.code.get(self.at) {
++            if matches!(
++                instruction.opcode,
++                Opcode::Else | Opcode::EndIf | Opcode::EndLoop
++            ) {
++                break;
++            }
++            if dead {
++                return Err(Unsupported("code behind a return".into()));
++            }
++            self.at += 1;
++            let left = match instruction.opcode {
++                Opcode::If => {
++                    self.out.push(instruction.clone());
++                    let mut left = self.block(in_loop)?;
++                    if self
++                        .code
++                        .get(self.at)
++                        .is_some_and(|next| next.opcode == Opcode::Else)
++                    {
++                        self.close(Opcode::Else)?;
++                        left |= self.block(in_loop)?;
++                    }
++                    self.close(Opcode::EndIf)?;
++                    // Inside a loop the return has left it already.
++                    any |= left;
++                    left && !in_loop
++                }
++                Opcode::Loop => {
++                    self.out.push(instruction.clone());
++                    let left = self.block(true)?;
++                    self.close(Opcode::EndLoop)?;
++                    if left && in_loop {
++                        self.test(Opcode::Breakc, true);
++                    }
++                    any |= left;
++                    left && !in_loop
++                }
++                Opcode::Ret => {
++                    self.leave(in_loop);
++                    any = true;
++                    dead = true;
++                    false
++                }
++                Opcode::Retc => {
++                    let mut test = instruction.clone();
++                    test.opcode = Opcode::If;
++                    self.out.push(test);
++                    self.leave(in_loop);
++                    self.out.push(plain(Opcode::EndIf, Vec::new()));
++                    any = true;
++                    !in_loop
++                }
++                _ => {
++                    self.out.push(instruction.clone());
++                    false
++                }
++            };
++            let more = self.code.get(self.at).is_some_and(|next| {
++                !matches!(next.opcode, Opcode::Else | Opcode::EndIf | Opcode::EndLoop)
++            });
++            if left && more {
++                self.test(Opcode::If, false);
++                guards += 1;
++            }
++        }
++        self.out
++            .extend((0..guards).map(|_| plain(Opcode::EndIf, Vec::new())));
++        Ok(any)
++    }
 +}
 diff --git a/crates/decompiler/src/lift/walk.rs b/crates/decompiler/src/lift/walk.rs
 index 51ac834..fcc5821 100644
@@ -4195,3 +4412,101 @@ index a370bd9..1fafb85 100644
      /// Renders one addressable-file place expression.
      pub(super) fn memory(
          &self,
+diff --git a/crates/dxbc/src/shex/decode.rs b/crates/dxbc/src/shex/decode.rs
+index 4169828..711292d 100644
+--- a/crates/dxbc/src/shex/decode.rs
++++ b/crates/dxbc/src/shex/decode.rs
+@@ -221,16 +221,73 @@ fn validate_operand_count(instruction: &Instruction, offset: usize) -> Result<()
+     Ok(())
+ }
+ 
+-fn validate_canonical_encoding(program: &Program, data: &[u8]) -> Result<(), DecodeError> {
++/// Whether `data` only has more tokens than `encoded` because operands carry
++/// a modifier token that modifies nothing. Older compilers write those.
++fn differs_by_empty_modifiers(encoded: &[u8], data: &[u8]) -> bool {
++    const EMPTY: u32 = 1;
++    let words = |bytes: &[u8]| -> Vec<u32> {
++        bytes
++            .chunks_exact(4)
++            .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
++            .collect()
++    };
++    let (ours, theirs) = (words(encoded), words(data));
++    let length = |token: u32| (token >> 24 & 0x7f) as usize;
++    let (mut i, mut k) = (2, 2);
++    while i < ours.len() && k < theirs.len() {
++        let (mine, original) = (length(ours[i]), length(theirs[k]));
++        if mine == 0 || original == 0 {
++            // Custom data has its own length word and no operands.
++            let count = ours.get(i + 1).map_or(0, |&count| count as usize);
++            if count == 0 || ours.get(i..i + count) != theirs.get(k..k + count) {
++                return false;
++            }
++            i += count;
++            k += count;
++            continue;
++        }
++        let (end, stop) = (i + mine, k + original);
++        if end > ours.len() || stop > theirs.len() || ours[i] & !0x7f00_0000 != theirs[k] & !0x7f00_0000 {
++            return false;
++        }
++        i += 1;
++        k += 1;
++        while i < end && k < stop {
++            if ours[i] == theirs[k] {
++                k += 1;
++            } else if ours[i] | 1 << 31 == theirs[k] && theirs.get(k + 1) == Some(&EMPTY) {
++                k += 2;
++            } else {
++                return false;
++            }
++            i += 1;
++        }
++        if i != end || k != stop {
++            return false;
++        }
++    }
++    i == ours.len() && k == theirs.len()
++}
++
++fn validate_canonical_encoding(program: &mut Program, data: &[u8]) -> Result<(), DecodeError> {
+     let encoded = super::encode::encode(program);
+     if encoded == data {
+         return Ok(());
+     }
++    if differs_by_empty_modifiers(&encoded, data) {
++        program
++            .warnings
++            .push("operand modifiers without effect were dropped; assembling this again gives a shorter program".into());
++        return Ok(());
++    }
++    // The length in the header differs whenever anything else does; the
++    // instruction behind it is what tells.
+     let difference = encoded
+         .iter()
+         .zip(data)
++        .skip(8)
+         .position(|(encoded, original)| encoded != original)
+-        .unwrap_or(encoded.len().min(data.len()));
++        .map_or(encoded.len().min(data.len()), |position| position + 8);
+     Err(DecodeError {
+         message: format!("unsupported or non-canonical token encoding at byte offset {difference}"),
+     })
+@@ -244,7 +301,7 @@ fn validate_canonical_encoding(program: &Program, data: &[u8]) -> Result<(), Dec
+ /// be read.
+ pub fn decode_with_fourcc(data: &[u8], fourcc: [u8; 4]) -> Result<Program, DecodeError> {
+     let header = decode_header(data, fourcc)?;
+-    let program = Program {
++    let mut program = Program {
+         shader_type: header.shader_type,
+         major_version: header.major,
+         minor_version: header.minor,
+@@ -252,7 +309,7 @@ pub fn decode_with_fourcc(data: &[u8], fourcc: [u8; 4]) -> Result<Program, Decod
+         warnings: Vec::new(),
+         fourcc,
+     };
+-    validate_canonical_encoding(&program, data)?;
++    validate_canonical_encoding(&mut program, data)?;
+     Ok(program)
+ }
+ 

@@ -13,7 +13,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import compare_player_data as cpd, game_settings, layouts  # noqa: E402
+import compare_player_data as cpd, game_settings, layouts, unpack  # noqa: E402
 
 
 def scenes(game):
@@ -31,6 +31,7 @@ def main():
     a = p.parse_args()
     work = a.work.resolve()
     (work / 'patches').mkdir(parents=True, exist_ok=True)
+    a.old, a.new = unpack.loose(a.old.resolve(), work / 'unpacked-old'), unpack.loose(a.new.resolve(), work / 'unpacked-new')
     versions = [game_settings.unity_version(cpd.data_dir(g)) for g in (a.old, a.new)]
     if versions[0] != versions[1]:
         raise SystemExit(f'the builds were made with different Unity versions ({versions[0]}, {versions[1]}): recover the new one from scratch instead')

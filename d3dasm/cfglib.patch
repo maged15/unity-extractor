@@ -18,3 +18,386 @@ index b8f235c..27b2f54 100644
      /// The block statements land in, materializing it if needed.
      ///
      /// A materialized block receives every pending edge; landing with
+diff --git a/crates/cfglib/src/ir/ast/lift.rs b/crates/cfglib/src/ir/ast/lift.rs
+index d40c501..ba95a4d 100644
+--- a/crates/cfglib/src/ir/ast/lift.rs
++++ b/crates/cfglib/src/ir/ast/lift.rs
+@@ -49,6 +49,12 @@ struct LoopContext {
+ 
+ struct LiftState<'a> {
+     pdom: &'a DominatorTree,
++    /// The dominator tree when branches may also join where only some of
++    /// their paths meet again; `None` for the ordinary walk.
++    joins: Option<&'a DominatorTree>,
++    /// Join points of the enclosing branches, innermost last (only kept
++    /// while `joins` is set).
++    stops: Vec<BlockId>,
+     /// Dominance-proven and explicitly tagged back-edge endpoint pairs.
+     ///
+     /// Machine frontends normally describe every native jump as
+@@ -267,11 +273,40 @@ fn lift_with_report_by<'a, I, E, O>(
+         .collect();
+     let order = cfg.reverse_postorder();
+     let anchors = try_catch::region_anchors(cfg, &order);
++    let mut walk = |joins| lift_all(cfg, &pdom, joins, &back_edges, &natural_loops, &anchors, &order, map);
++    let first = walk(None);
++    // Exception regions bound what may move; their transfers stay explicit.
++    if first.1.is_fully_structured() || !cfg.regions().is_empty() {
++        return first;
++    }
++    // A path that returns or leaves its loop early hides where the others
++    // meet again from the post-dominators. The dominators still show it.
++    let second = walk(Some(&dom));
++    if second.1.is_fully_structured() && second.1.swept_blocks.is_empty() {
++        second
++    } else {
++        first
++    }
++}
++
++#[allow(clippy::too_many_arguments)]
++fn lift_all<'a, I, E, O>(
++    cfg: &'a Cfg<I, E>,
++    pdom: &DominatorTree,
++    joins: Option<&DominatorTree>,
++    back_edges: &BTreeSet<(u32, u32)>,
++    natural_loops: &BTreeMap<u32, NaturalLoop>,
++    anchors: &BTreeMap<u32, Vec<&Region>>,
++    order: &[BlockId],
++    map: &mut impl FnMut(&'a I) -> O,
++) -> (AstNode<O>, LiftReport) {
+     let mut state = LiftState {
+-        pdom: &pdom,
+-        back_edges: &back_edges,
+-        loops: &natural_loops,
+-        anchors: &anchors,
++        pdom,
++        joins,
++        stops: Vec::new(),
++        back_edges,
++        loops: natural_loops,
++        anchors,
+         visited: alloc::vec![false; cfg.block_count()],
+         goto_targets: BTreeSet::new(),
+         labeled_blocks: BTreeSet::new(),
+@@ -356,7 +391,7 @@ fn lift_region<'a, I, E, O>(
+             result.push(node);
+             break;
+         }
+-        if state.is_visited(block) {
++        if state.is_visited(block) || state.stops.contains(&block) {
+             // Convergence is only silent at `stop`; any other transfer into
+             // already-emitted code is a real control transfer.
+             push_goto(cfg, state, &mut result, block, GotoReason::RevisitedTarget);
+@@ -423,13 +458,13 @@ fn lift_block<'a, I, E, O>(
+     }
+ 
+     if flow == BlockFlowKind::Conditional {
+-        let node = lift_conditional(cfg, state, block, allowed_blocks, map);
++        let node = lift_conditional(cfg, state, block, allowed_blocks, stop, map);
+         result.push(node);
+         return advance_merge(cfg, state, block, allowed_blocks);
+     }
+ 
+     if flow == BlockFlowKind::Switch {
+-        let node = lift_switch(cfg, state, block, allowed_blocks, map);
++        let node = lift_switch(cfg, state, block, allowed_blocks, stop, map);
+         result.push(node);
+         return advance_merge(cfg, state, block, allowed_blocks);
+     }
+@@ -483,6 +518,11 @@ fn lift_block<'a, I, E, O>(
+ 
+     if successor_edges.is_empty() {
+         let insts = map_block(cfg, block, map);
++        if insts.is_empty() && !state.stops.is_empty() {
++            // Nothing would mark the exit, so the walk would seem to go on
++            // at the join behind the branch.
++            push_goto(cfg, state, result, block, GotoReason::ExplicitJump);
++        }
+         if !insts.is_empty() {
+             result.push(AstNode::Return {
+                 id: block,
+@@ -607,15 +647,78 @@ fn push_goto<I, E, O>(
+ /// The post-dominator merge of `block`, kept only when it stays inside the
+ /// enclosing structural bound.
+ fn effective_merge<I, E>(
+-    _cfg: &Cfg<I, E>,
++    cfg: &Cfg<I, E>,
+     state: &LiftState<'_>,
+     block: BlockId,
+     allowed_blocks: Option<&BTreeSet<BlockId>>,
+ ) -> Option<BlockId> {
+-    state
++    let after_all = state
+         .pdom
+         .idom(block)
+-        .filter(|merge| block_is_allowed(allowed_blocks, *merge))
++        .filter(|merge| block_is_allowed(allowed_blocks, *merge));
++    match state.joins {
++        None => after_all,
++        Some(dom) => partial_merge(cfg, state, dom, block, allowed_blocks, after_all),
++    }
++}
++
++/// The one block that several paths from `block` reach and nothing else
++/// does, although not every path from `block` gets there. Among several,
++/// only one that every path reaches will do.
++///
++/// A join outside of `block`'s own code, such as the header a `continue`
++/// goes to, is never one: the enclosing branch or loop deals with it.
++fn partial_merge<I, E>(
++    cfg: &Cfg<I, E>,
++    state: &LiftState<'_>,
++    dom: &DominatorTree,
++    block: BlockId,
++    allowed_blocks: Option<&BTreeSet<BlockId>>,
++    after_all: Option<BlockId>,
++) -> Option<BlockId> {
++    let children = dom.children(block);
++    let mut candidates = children.iter().copied().filter(|&child| {
++        let forward = cfg
++            .predecessor_edges(child)
++            .iter()
++            .filter(|&&edge| {
++                !is_exception_edge(cfg.edge(edge).kind())
++                    && !is_back_edge(cfg, state.back_edges, edge)
++            })
++            .count();
++        forward > 1 && block_is_allowed(allowed_blocks, child)
++    });
++    let merge = candidates.next()?;
++    if candidates.next().is_none() {
++        Some(merge)
++    } else {
++        after_all.filter(|merge| children.contains(merge))
++    }
++}
++
++/// Where the arms of a branch end. A branch without a join of its own ends
++/// the enclosing one, so its arms run up to that one's join.
++fn arm_stop(state: &LiftState<'_>, merge: Option<BlockId>, stop: Option<BlockId>) -> Option<BlockId> {
++    if state.joins.is_some() {
++        merge.or(stop)
++    } else {
++        merge
++    }
++}
++
++/// Runs `lift` for the arms of a branch that end at `stop`.
++fn with_stop<'s, T>(
++    state: &mut LiftState<'s>,
++    stop: Option<BlockId>,
++    lift: impl FnOnce(&mut LiftState<'s>) -> T,
++) -> T {
++    let depth = state.stops.len();
++    if state.joins.is_some() {
++        state.stops.extend(stop);
++    }
++    let lifted = lift(state);
++    state.stops.truncate(depth);
++    lifted
+ }
+ 
+ /// Get the in-bound post-dominator merge point if it hasn't been visited yet.
+@@ -634,6 +737,7 @@ fn lift_conditional<'a, I, E, O>(
+     state: &mut LiftState<'_>,
+     block: BlockId,
+     allowed_blocks: Option<&BTreeSet<BlockId>>,
++    stop: Option<BlockId>,
+     map: &mut impl FnMut(&'a I) -> O,
+ ) -> AstNode<O> {
+     let mut true_target = None;
+@@ -647,13 +751,16 @@ fn lift_conditional<'a, I, E, O>(
+     }
+ 
+     let merge = effective_merge(cfg, state, block, allowed_blocks);
++    let merge = arm_stop(state, merge, stop);
+ 
+-    let then_body = true_target
+-        .map(|target| lift_region(cfg, state, target, allowed_blocks, merge, map))
+-        .unwrap_or_default();
+-    let else_body = false_target
+-        .map(|target| lift_region(cfg, state, target, allowed_blocks, merge, map))
+-        .unwrap_or_default();
++    let (then_body, else_body) = with_stop(state, merge, |state| {
++        let mut arm = |target: Option<BlockId>| {
++            target
++                .map(|target| lift_region(cfg, state, target, allowed_blocks, merge, map))
++                .unwrap_or_default()
++        };
++        (arm(true_target), arm(false_target))
++    });
+ 
+     AstNode::IfThenElse {
+         condition: block,
+@@ -669,9 +776,11 @@ fn lift_switch<'a, I, E, O>(
+     state: &mut LiftState<'_>,
+     block: BlockId,
+     allowed_blocks: Option<&BTreeSet<BlockId>>,
++    stop: Option<BlockId>,
+     map: &mut impl FnMut(&'a I) -> O,
+ ) -> AstNode<O> {
+     let merge = effective_merge(cfg, state, block, allowed_blocks);
++    let merge = arm_stop(state, merge, stop);
+ 
+     // Group dispatch edges by target in first-encounter order, and find the
+     // explicit default edge (the sequential non-case successor).
+@@ -714,7 +823,9 @@ fn lift_switch<'a, I, E, O>(
+     let mut cases = Vec::new();
+     for target in case_targets {
+         let edges = case_edges.remove(&target.0).unwrap_or_default();
+-        let body = lift_switch_arm(cfg, state, target, allowed_blocks, merge, map);
++        let body = with_stop(state, merge, |state| {
++            lift_switch_arm(cfg, state, target, allowed_blocks, merge, map)
++        });
+         cases.push(SwitchCase {
+             id: target,
+             edges,
+@@ -722,7 +833,11 @@ fn lift_switch<'a, I, E, O>(
+         });
+     }
+     let default_body = default_target
+-        .map(|target| lift_switch_arm(cfg, state, target, allowed_blocks, merge, map))
++        .map(|target| {
++            with_stop(state, merge, |state| {
++                lift_switch_arm(cfg, state, target, allowed_blocks, merge, map)
++            })
++        })
+         .unwrap_or_default();
+ 
+     AstNode::Switch {
+diff --git a/crates/cfglib/src/ir/ast/lift/loops.rs b/crates/cfglib/src/ir/ast/lift/loops.rs
+index 7373486..91a91fc 100644
+--- a/crates/cfglib/src/ir/ast/lift/loops.rs
++++ b/crates/cfglib/src/ir/ast/lift/loops.rs
+@@ -364,13 +364,13 @@ fn lift_header_body<'a, I, E, O>(
+     let has_switch = has_edge_kind(cfg, successor_edges, EdgeKind::SwitchCase);
+ 
+     if is_conditional {
+-        let node = lift_conditional(cfg, state, header, Some(bound), map);
++        let node = lift_conditional(cfg, state, header, Some(bound), None, map);
+         body.push(node);
+         if let Some(merge) = advance_merge(cfg, state, header, Some(bound)) {
+             body.extend(lift_region(cfg, state, merge, Some(bound), stop, map));
+         }
+     } else if has_switch {
+-        let node = lift_switch(cfg, state, header, Some(bound), map);
++        let node = lift_switch(cfg, state, header, Some(bound), None, map);
+         body.push(node);
+         if let Some(merge) = advance_merge(cfg, state, header, Some(bound)) {
+             body.extend(lift_region(cfg, state, merge, Some(bound), stop, map));
+diff --git a/crates/cfglib/src/ir/ast/lift/tests.rs b/crates/cfglib/src/ir/ast/lift/tests.rs
+index a7a0a13..fa54a36 100644
+--- a/crates/cfglib/src/ir/ast/lift/tests.rs
++++ b/crates/cfglib/src/ir/ast/lift/tests.rs
+@@ -791,8 +791,8 @@ fn lift_jump_to_the_merge_converges_silently() {
+ 
+ #[test]
+ fn lift_jump_target_gets_label() {
+-    // The jump crosses into a sibling arm's interior with no shared merge
+-    // (both tails return), so it stays an explicit labeled goto.
++    // Both arms reach both returning tails, so neither tail is the one
++    // merge and a transfer stays an explicit labeled goto.
+     let mut cfg: Cfg<MockInst> = Cfg::new();
+     let jumper = cfg.new_block(); // 1
+     let normal = cfg.new_block(); // 2
+@@ -808,7 +808,8 @@ fn lift_jump_target_gets_label() {
+ 
+     cfg.add_edge(cfg.entry(), jumper, EdgeKind::ConditionalTrue);
+     cfg.add_edge(cfg.entry(), normal, EdgeKind::ConditionalFalse);
+-    cfg.add_edge(jumper, target, EdgeKind::Jump);
++    cfg.add_edge(jumper, target, EdgeKind::ConditionalTrue);
++    cfg.add_edge(jumper, other, EdgeKind::ConditionalFalse);
+     cfg.add_edge(normal, target, EdgeKind::ConditionalTrue);
+     cfg.add_edge(normal, other, EdgeKind::ConditionalFalse);
+ 
+@@ -823,6 +824,89 @@ fn lift_jump_target_gets_label() {
+     );
+ }
+ 
++/// entry -> (a, b); a -> (exit, join); b -> join; join returns.
++fn early_exit(exit_is_empty: bool) -> (Cfg<MockInst>, BlockId, BlockId) {
++    let mut cfg: Cfg<MockInst> = Cfg::new();
++    let [a, b, exit, join] = [(); 4].map(|()| cfg.new_block());
++    let entry = cfg.entry();
++    for (block, name) in [(entry, "entry"), (a, "a"), (b, "b"), (join, "join")] {
++        cfg.block_mut(block).push(ff(name));
++    }
++    if !exit_is_empty {
++        cfg.block_mut(exit).push(ff("exit"));
++    }
++    cfg.add_edge(entry, a, EdgeKind::ConditionalTrue);
++    cfg.add_edge(entry, b, EdgeKind::ConditionalFalse);
++    cfg.add_edge(a, exit, EdgeKind::ConditionalTrue);
++    cfg.add_edge(a, join, EdgeKind::ConditionalFalse);
++    cfg.add_edge(b, join, EdgeKind::Fallthrough);
++    (cfg, exit, join)
++}
++
++#[test]
++fn a_return_inside_a_branch_leaves_the_join_behind_it() {
++    let (cfg, exit, join) = early_exit(false);
++    let (ast, report) = lift_with_report(&cfg);
++    assert!(report.is_fully_structured(), "{report:?}");
++    let AstNode::Sequence { body } = &ast else {
++        panic!("a sequence: {ast:?}")
++    };
++    // The join follows the outer branch and is not part of either arm.
++    assert!(
++        matches!(body.last(), Some(AstNode::Return { id, .. }) if *id == join),
++        "{ast:?}"
++    );
++    let mut returns = Vec::new();
++    ast.visit(&mut |node| {
++        if let AstNode::Return { id, .. } = node {
++            returns.push(*id);
++        }
++    });
++    assert_eq!(returns, [exit, join], "{ast:?}");
++}
++
++#[test]
++fn an_empty_exit_is_not_mistaken_for_the_way_to_the_join() {
++    let (cfg, _, _) = early_exit(true);
++    let (ast, report) = lift_with_report(&cfg);
++    assert!(!report.is_fully_structured(), "{ast:?}");
++}
++
++#[test]
++fn a_break_inside_a_nested_branch_keeps_the_loop_structured() {
++    // while (head) { if (a) { if (b) break; c } latch } after
++    let mut cfg: Cfg<MockInst> = Cfg::new();
++    let [head, a, b, c, latch, after] = [(); 6].map(|()| cfg.new_block());
++    let entry = cfg.entry();
++    for (block, name) in [
++        (entry, "entry"),
++        (head, "head"),
++        (a, "a"),
++        (b, "b"),
++        (c, "c"),
++        (latch, "latch"),
++        (after, "after"),
++    ] {
++        cfg.block_mut(block).push(ff(name));
++    }
++    cfg.add_edge(entry, head, EdgeKind::Fallthrough);
++    cfg.add_edge(head, a, EdgeKind::ConditionalTrue);
++    cfg.add_edge(head, after, EdgeKind::ConditionalFalse);
++    cfg.add_edge(a, b, EdgeKind::ConditionalTrue);
++    cfg.add_edge(a, latch, EdgeKind::ConditionalFalse);
++    cfg.add_edge(b, after, EdgeKind::ConditionalTrue);
++    cfg.add_edge(b, c, EdgeKind::ConditionalFalse);
++    cfg.add_edge(c, latch, EdgeKind::Fallthrough);
++    cfg.add_edge(latch, head, EdgeKind::Back);
++
++    let (ast, report) = lift_with_report(&cfg);
++    assert!(report.is_fully_structured(), "{report:?} {ast:?}");
++    assert!(
++        has_node_kind(&ast, |n| matches!(n, AstNode::Break { label: None })),
++        "{ast:?}"
++    );
++}
++
+ #[test]
+ fn structured_lifts_report_no_degradation() {
+     let cfg = CfgBuilder::build(vec![

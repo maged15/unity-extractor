@@ -4,6 +4,7 @@ from pathlib import Path
 
 import UnityPy
 
+import compare_player_data as cpd
 import project_files as pf
 import unity_text as ut
 
@@ -63,18 +64,14 @@ namespace UnityExtractor
 
 
 def unity_version(data):
-    for name in ('globalgamemanagers', 'mainData', 'data.unity3d'):
+    for name in ('globalgamemanagers', 'mainData'):
         if (data / name).exists():
-            env = UnityPy.load(str(data / name))
-            sf = next(iter(env.objects)).assets_file
-            if name == 'data.unity3d':
-                raise SystemExit('this game keeps its files in one data.unity3d archive: unpack it first (UnityPy can), then run again')
-            return sf.unity_version
+            return next(iter(UnityPy.load(str(data / name)).objects)).assets_file.unity_version
     raise SystemExit(f'no globalgamemanagers in {data}: not a Unity game folder?')
 
 
 def product(b):
-    p = next(o for o in b.side.file('globalgamemanagers').objects.values() if o.type.name == 'PlayerSettings').read_typetree()
+    p, _ = cpd.settings_tree(next(o for o in b.side.file('globalgamemanagers').objects.values() if o.type.name == 'PlayerSettings'))
     return (p['productName'], p['companyName'], p['companyName'].split(' ')[0])
 
 
@@ -139,7 +136,10 @@ def write(r):
         name = FILES.get(t) or (t if t in PLAIN else None)
         if name:
             try:
-                w.put(f'ProjectSettings/{name}.asset', ut.HEADER + ut.document(o.type.value, 1, ut.editor_layout(o.type.value), {**editor_form(t, o.read_typetree()), **more.get(t, {})}, ref) + tail.get(t, ''))
+                tree, left = cpd.settings_tree(o)
+                if left:
+                    r.notes['project settings partly read'].append(f'{t}: {left} bytes at the end are newer than the known layout')
+                w.put(f'ProjectSettings/{name}.asset', ut.HEADER + ut.document(o.type.value, 1, ut.editor_layout(o.type.value), {**editor_form(t, tree), **more.get(t, {})}, ref) + tail.get(t, ''))
                 r.stats['project settings'] += 1
             except Exception as e:  # noqa: BLE001
                 r.notes['project settings not written'].append(f'{t}: {type(e).__name__} {str(e)[:160]}')

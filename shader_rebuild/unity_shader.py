@@ -166,12 +166,23 @@ def _names(pass_tree: dict) -> dict:
     return {index: name for name, index in pass_tree['m_NameIndices']}
 
 
+def _slot(record: dict, key: str = 'm_Index') -> int:
+    """A register: a plain number, or since Unity 6000.6 a record with a register space that Direct3D 11 has no use for."""
+    if key in record:
+        return record[key]
+    binding = record[{'m_Index': 'm_Binding', 'm_SamplerIndex': 'm_SamplerBinding', 'bindPoint': 'm_Binding'}[key]]
+    if binding['m_EncodedData']:
+        raise ValueError(f'binding outside of register space 0: {binding}')
+    slot = binding['m_Slot']
+    return slot if slot < 2**31 else slot - 2**32
+
+
 def _common(stage: dict, names: dict) -> Parameters:
     cp = stage['m_CommonParameters']
     out = Parameters()
 
     def param(p, matrix):
-        return Param(name=names[p['m_NameIndex']], offset=p['m_Index'], kind=PARAM_TYPES.get(p['m_Type'], 'float'),
+        return Param(name=names[p['m_NameIndex']], offset=p['m_Index'] if 'm_Index' in p else p['m_OffsetInConstantBuffer'], kind=PARAM_TYPES.get(p['m_Type'], 'float'),
                      rows=p['m_RowCount'] if matrix else 1,
                      cols=p.get('m_ColumnCount', 4) if matrix else p['m_Dim'],
                      array=p['m_ArraySize'], matrix=matrix)
@@ -186,20 +197,20 @@ def _common(stage: dict, names: dict) -> Parameters:
             buf.params[q.name] = q
         for st in cb.get('m_StructParams', []):
             members = [(param(q, m)) for m, key in ((False, 'm_VectorParams'), (True, 'm_MatrixParams')) for q in st.get(key, st.get(key.replace('Params', 'Members'), []))]
-            buf.structs.append(dict(name=names[st['m_NameIndex']], index=st['m_Index'], array_size=st['m_ArraySize'], size=st['m_StructSize'],
+            buf.structs.append(dict(name=names[st['m_NameIndex']], index=st['m_Index'] if 'm_Index' in st else st['m_OffsetInConstantBuffer'], array_size=st['m_ArraySize'], size=st['m_StructSize'],
                                     params=[dict(name=q.name, index=q.offset, rows=q.rows, cols=q.cols, array_size=q.array, is_matrix=q.matrix, param_type={v: k for k, v in PARAM_TYPES.items()}[q.kind]) for q in members]))
         out.buffers[buf.name] = buf
     for b in cp['m_ConstantBufferBindings']:
-        out.bindings[names[b['m_NameIndex']]] = b['m_Index']
+        out.bindings[names[b['m_NameIndex']]] = _slot(b)
     for t in cp['m_TextureParams']:
-        out.textures[names[t['m_NameIndex']]] = dict(index=t['m_Index'], sampler=t['m_SamplerIndex'],
+        out.textures[names[t['m_NameIndex']]] = dict(index=_slot(t), sampler=_slot(t, 'm_SamplerIndex'),
                                                      dim=t['m_Dim'], multisampled=t['m_MultiSampled'])
     for s in cp['m_Samplers']:
-        out.samplers[s['bindPoint']] = s['sampler']
+        out.samplers[_slot(s, 'bindPoint')] = s['sampler']
     for b in cp['m_BufferParams']:
-        out.buffers_srv[names[b['m_NameIndex']]] = b['m_Index']
+        out.buffers_srv[names[b['m_NameIndex']]] = _slot(b)
     for u in cp['m_UAVParams']:
-        out.uavs[names[u['m_NameIndex']]] = u['m_Index']
+        out.uavs[names[u['m_NameIndex']]] = _slot(u)
     return out
 
 

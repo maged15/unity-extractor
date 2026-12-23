@@ -16,7 +16,7 @@ def find(game, data):
     """(global-metadata.dat, the library with the machine code) of a game, or None."""
     meta = next((p for p in (data / 'il2cpp_data/Metadata/global-metadata.dat', data / 'Managed/Metadata/global-metadata.dat') if p.exists()), None)
     names = ('GameAssembly.dll', 'GameAssembly.so', 'GameAssembly.dylib', 'libil2cpp.so', 'UserAssembly.dll')
-    code = next((d / n for d in (game, data, data.parent / 'Frameworks', data / 'Frameworks', data / 'Plugins') for n in names if (d / n).exists()), None)
+    code = next((d / n for d in (game, data, data.parent.parent / 'Frameworks', data / 'Frameworks', data / 'Plugins') for n in names if (d / n).exists()), None)
     return (meta, code) if meta and code else None
 
 

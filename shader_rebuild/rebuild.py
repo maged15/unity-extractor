@@ -13,6 +13,7 @@ The shipped keyword combinations of every rebuilt pass go to a whitelist the edi
 """
 from __future__ import annotations
 
+import struct
 import argparse
 import hashlib
 import json
@@ -54,19 +55,39 @@ def _tool_stamp() -> str:
     return hashlib.sha256(D3DASM.read_bytes()).hexdigest()[:12]
 
 
+def without_names(dxbc: bytes) -> bytes:
+    """The program without its reflection chunk. Only shaders built with debug symbols still have one, and names
+    from there would be used instead of the plain registers that `naming` replaces with Unity's own names."""
+    count = struct.unpack_from('<I', dxbc, 28)[0]
+    chunks = [dxbc[at:at + 8 + struct.unpack_from('<I', dxbc, at + 4)[0]] for at in struct.unpack_from(f'<{count}I', dxbc, 32)]
+    kept = [c for c in chunks if c[:4] not in (b'RDEF', b'SDBG', b'SPDB', b'STAT')]
+    if len(kept) == count:
+        return dxbc
+    offsets, at = [], 32 + 4 * len(kept)
+    for c in kept:
+        offsets.append(at)
+        at += len(c)
+    return dxbc[:24] + struct.pack(f'<II{len(kept)}I', at, len(kept), *offsets) + b''.join(kept)
+
+
 def decompile(dxbc: bytes, stamp: str) -> str:
+    dxbc = without_names(dxbc)
     sha = hashlib.sha256(dxbc).hexdigest()
     folder = CACHE / stamp
     folder.mkdir(parents=True, exist_ok=True)
     out = folder / f'{sha}.hlsl'
     if not out.exists():
-        src = folder / f'{sha}.dxbc'
-        src.write_bytes(dxbc)
-        result = subprocess.run([str(D3DASM), str(src), '--emit', 'hlsl', '-o', str(out)],
-                                capture_output=True, text=True, timeout=120)
-        src.unlink()
-        if result.returncode:
-            raise RebuildError(f'd3dasm failed on {sha}: {result.stderr[:300]}')
+        src, part = folder / f'{sha}.{os.getpid()}.dxbc', folder / f'{sha}.{os.getpid()}.part'   # other workers may be at the same program
+        try:
+            src.write_bytes(dxbc)
+            result = subprocess.run([str(D3DASM), str(src), '--emit', 'hlsl', '-o', str(part)],
+                                    capture_output=True, text=True, timeout=120)
+            if result.returncode:
+                raise RebuildError(f'd3dasm failed on {sha}: {result.stderr[:300]}')
+            os.replace(part, out)
+        finally:
+            src.unlink(missing_ok=True)
+            part.unlink(missing_ok=True)
     text = out.read_text()
     if 'not decompiled' in text:
         raise RebuildError(f'{sha[:12]}: ' + re.search(r'not decompiled: (.*)', text).group(1))
@@ -223,7 +244,7 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
                      f'{sl.quote(entry["renderPipelineType"])}')
     lines.append('}')
 
-    folder.mkdir(exist_ok=True)
+    folder.mkdir(parents=True, exist_ok=True)
     rel_folder = str(folder.relative_to(assets))
     (folder.parent / (folder.name + '.meta')).write_text(meta_folder(guid_for(rel_folder)))
     for existing in folder.glob('*.hlsl'):

@@ -28,11 +28,13 @@ import argparse
 import collections
 import hashlib
 import json
-import mmap, math
+import mmap, math, re
 import sys
 from pathlib import Path
 
 import UnityPy
+import newer_unity  # noqa: F401
+from unpack import data_dir  # noqa: F401
 from UnityPy.helpers import TypeTreeHelper
 from UnityPy.helpers.TypeTreeGenerator import TypeTreeGenerator
 
@@ -45,8 +47,17 @@ EXAMPLES = 12
 BOOST = TypeTreeHelper.read_typetree_boost
 
 
-def data_dir(game: Path) -> Path:
-    return next(p for p in game.iterdir() if p.name.endswith('_Data') and p.is_dir())
+def settings_tree(obj):
+    """(tree, bytes left over) of a settings object. Unity adds fields at the end of PlayerSettings within one release
+    line, so a few unknown bytes behind the last known field are allowed there; everything before them reads the same."""
+    try:
+        return obj.read_typetree(), 0
+    except ValueError as e:
+        read = re.search(r'only read (\d+) bytes', str(e))
+        left = obj.byte_size - int(read[1]) if read else 0
+        if obj.type.name != 'PlayerSettings' or not 0 < left <= 16:
+            raise
+        return obj.read_typetree(check_read=False), left
 
 
 class Side:
@@ -57,8 +68,8 @@ class Side:
         self.data = data_dir(game)
         self.env = UnityPy.Environment(path=str(self.data))
         self.generator = TypeTreeGenerator(version)
-        if managed:                           # DLLs made from an Il2Cpp build
-            self.generator.load_local_dll_folder(str(managed))
+        if managed or not self.data.name.endswith('_Data'):      # DLLs made from an Il2Cpp build, or a macOS game
+            self.generator.load_local_dll_folder(str(managed or self.data / 'Managed'))
         else:
             self.generator.load_local_game(str(game))
         self.env.typetree_generator = self.generator

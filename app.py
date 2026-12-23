@@ -8,6 +8,8 @@ open it; what the extractor needs is checked here, and the Python packages can b
 import json, os, queue, re, shutil, signal, subprocess, sys, threading, time
 from pathlib import Path
 
+import unpack
+
 try:
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
@@ -29,12 +31,15 @@ def game_folder(path):
     p = Path(path).expanduser()
     if p.is_file():
         p = p.parent
-    if p.name.endswith('_Data') and p.is_dir():
+    if not p.is_dir():
+        return None, None
+    if p.name.endswith('_Data') and unpack.is_data(p):
         return p.parent, p
-    for q in (p, *(sorted(x for x in p.iterdir() if x.is_dir()) if p.is_dir() else ())):
-        for d in sorted(q.glob('*_Data')) if q.is_dir() else ():
-            if d.is_dir() and any((d / n).exists() for n in ('globalgamemanagers', 'mainData', 'data.unity3d')):
-                return q, d
+    for q in (p, *sorted(x for x in p.iterdir() if x.is_dir())):
+        try:
+            return q, unpack.data_dir(q)
+        except unpack.NoGame:
+            pass
     return None, None
 
 
@@ -43,7 +48,7 @@ def look(path):
     folder, data = game_folder(path)
     if not folder:
         return None
-    got = {'folder': folder, 'data': data, 'name': data.name[:-5], 'archive': False, 'il2cpp': (folder / 'GameAssembly.dll').exists() or (folder / 'GameAssembly.so').exists() or (data / 'il2cpp_data').exists()}
+    got = {'folder': folder, 'data': data, 'name': unpack.game_name(data), 'archive': False, 'il2cpp': (folder / 'GameAssembly.dll').exists() or (folder / 'GameAssembly.so').exists() or (data / 'il2cpp_data').exists()}
     for n in ('globalgamemanagers', 'mainData', 'data.unity3d'):
         if (data / n).exists():
             with open(data / n, 'rb') as f:
@@ -296,7 +301,7 @@ class App:
         ttk.Label(row, text='parts at once (1 or 2 is best for a hard disk).    Only these scenes:', style='Card.TLabel').pack(side='left')
         self.scenes = tk.StringVar()
         ttk.Entry(row, textvariable=self.scenes, width=16).pack(side='left', padx=8)
-        ttk.Label(row, text='numbers, e.g. 0,3,12', style='Soft.TLabel').pack(side='left')
+        ttk.Label(row, text='numbers, e.g. 0,3,7-9', style='Soft.TLabel').pack(side='left')
 
     def unfold(self):
         if self.options.winfo_ismapped():
@@ -343,9 +348,8 @@ class App:
                 threading.Thread(target=lambda: self.sizes.update({k: size(k)}), daemon=True).start()
                 self.root.after(1500, self.check_recover)
             if g['archive']:
-                ok = False
-                self.say(self.game_note, text + '\nThis game keeps its files in one data.unity3d archive, which is not supported yet.', 'Bad')
-            elif g['il2cpp']:
+                text += '\nIts files are packed in one archive. It is unpacked into the project folder while the work runs, which needs room for a while.'
+            if g['il2cpp']:
                 self.say(self.game_note, text + '\nIL2CPP support is experimental: methods that cannot be recovered are marked in the code.', 'Warn')
             else:
                 self.say(self.game_note, text, 'Good')
@@ -427,7 +431,7 @@ class App:
         for k, (v, flag) in self.flags.items():
             if v.get() == (flag == '--new-prefabs'):
                 args.append(flag)
-        if re.fullmatch(r'[\d, ]+', self.scenes.get().strip()):
+        if re.fullmatch(r'[\d, -]+', self.scenes.get().strip()):
             args += ['--scenes', self.scenes.get().replace(' ', '')]
         if self.kept.get('editor'):
             args += ['--editor', self.kept['editor']]
