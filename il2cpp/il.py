@@ -1,15 +1,17 @@
 """IL for lifted methods. Whatever cannot be expressed raises Unknown and the method says so instead of having a body."""
 import collections, gc, struct
 
+import guards
 import machine as mc
 from assembly import packed
 from machine import E, as_int, binary, compare, const, isc, negate, real, tr, zx
 from program import Type, prim
-from shapes import BYTES, SIGNED, Unknown
+from shapes import BYTES, NULL, RANGE, SIGNED, Unknown
 
 RUNTIME = {'kfield', 'rgctx', 'objklass', 'ancestor', 'klass', 'helper', 'helped', 'code', 'statics'}
-STATEMENTS = {'load', 'store', 'call', 'newobj', 'newarr', 'len', 'box', 'boxed', 'as', 'cast', 'throw', 'new', 'begin', 'helper', 'helped'}
-EFFECTS = STATEMENTS - {'load', 'len', 'helped', 'as'}
+STATEMENTS = {'caught', 'check', 'load', 'store', 'call', 'either', 'newobj', 'newarr', 'len', 'box', 'boxed', 'as', 'cast', 'throw', 'new', 'begin', 'helper', 'helped'}
+EFFECTS = STATEMENTS - {'caught', 'load', 'len', 'helped', 'as'}
+HAPPENS = {'call', 'either', 'store', 'newobj', 'throw'}                             # what else can be noticed from outside
 BIN = {'add': 0x58, 'sub': 0x59, 'mul': 0x5a, 'sdiv': 0x5b, 'udiv': 0x5c, 'srem': 0x5d, 'urem': 0x5e, 'and': 0x5f, 'or': 0x60, 'xor': 0x61, 'shl': 0x62, 'sar': 0x63, 'shr': 0x64, 'fadd': 0x58, 'fsub': 0x59, 'fmul': 0x5a, 'fdiv': 0x5b}
 # comparison: (opcode after FE, negated)
 TEST = {'eq': (1, 0), 'ne': (1, 1), 'slt': (4, 0), 'sge': (4, 1), 'sgt': (2, 0), 'sle': (2, 1), 'ult': (5, 0), 'uge': (5, 1), 'ugt': (3, 0), 'ule': (3, 1),
@@ -88,6 +90,7 @@ class Writer:
     def plan(self):
         x = self.x
         self.blocks = [b for b in x.blocks if b.index in x.reached]
+        self.demands()
         self.narrow()
         self.rewrite()
         self.merge_tests()
@@ -143,6 +146,113 @@ class Writer:
                 continue
             for v in self.parts(e):
                 use(v, here)
+        self.enclose()
+
+    def demands(self):
+        """Checks that nothing afterwards repeats: an object that is never used again, or a loop that ends in an error."""
+        rows = [b for b in self.blocks if b.check]
+        if not rows:
+            return
+        need, todo = set(), []
+
+        def want(e):
+            e = real(e)
+            if id(e) not in need:
+                need.add(id(e))
+                todo.append(e)
+        for b in self.blocks:
+            for q in b.stmts:
+                if q.op in EFFECTS:
+                    want(q)
+            for e in b.term[1:2]:
+                if isinstance(e, E) and b.term[0] in ('if', 'switch', 'return', 'throw'):
+                    want(e)
+        while todo:
+            e = todo.pop()
+            for v in (v for _, v in e.a['args']) if e.op == 'phi' else self.parts(e):
+                want(v)
+        notes = {}
+
+        def touched(b):
+            """[(objects used, arrays read or written, whether anything happens)] of the statements of a block."""
+            if b.index not in notes:
+                out = notes[b.index] = []
+                for q in b.stmts:
+                    if id(q) not in need:
+                        continue
+                    if q.op in ('cast', 'as'):
+                        out.append((id(real(q.a[0])), id(q), None))
+                        continue
+                    objects, arrays = set(), set()
+                    for w in (q, *(w for v in self.parts(q) for w in self.inside(v) if w.op not in STATEMENTS)):
+                        if w.op in ('load', 'store', 'addr') and w.a[0] in ('obj', 'elem', 'unboxed'):
+                            objects.add(id(real(w.a[1])))
+                            if w.a[0] == 'elem':
+                                arrays.add(id(real(w.a[1])))
+                        elif w.op in ('len', 'throw'):
+                            objects.add(id(real(w.a[0])))
+                        elif w.op == 'call' and w.a[3] and not self.m.methods[w.a[0]].flags & 0x10:
+                            objects.add(id(real(w.a[3][0])))
+                        elif w.op == 'either':
+                            objects.add(id(real(w.a[1].a[3][0])))
+                    if objects or q.op in HAPPENS:
+                        out.append((objects, arrays, q.op in HAPPENS))
+            return notes[b.index]
+
+        def repeated(b, v, which):
+            seen, todo = set(), []
+
+            def follow(b, same):
+                for n in self.x.targets(b):
+                    more, met = set(same), False
+                    for e in merges.get(n.index, ()):                    # the way there may already use it, or go on under another name
+                        for q, x in e.a['args']:
+                            if q is b:
+                                x = real(x)
+                                if id(x) in same:
+                                    more.add(id(e))
+                                met = met or any(w.op == 'addr' and w.a[0] in ('elem', 'obj')[:2 - which] and id(real(w.a[1])) in same for w in self.inside(x))
+                    if not met and (n.index, frozenset(more)) not in seen:
+                        seen.add((n.index, frozenset(more)))
+                        todo.append((n, more))
+            follow(b, {id(v)})
+            while todo:
+                n, same = todo.pop()
+                if len(seen) > 500:
+                    return False
+                for row in touched(n):
+                    if row[2] is None:
+                        if row[0] in same:
+                            same = same | {row[1]}
+                    elif not same.isdisjoint(row[which]):
+                        break
+                    elif row[2]:
+                        return False
+                else:
+                    if not self.x.targets(n):
+                        return False
+                    follow(n, same)
+            return True
+        merges = collections.defaultdict(list)
+        for e in self.x.phis:
+            if e.op == 'phi' and id(e) in need:
+                merges[e.block.index].append(e)
+        for b in rows:
+            c, error = b.check
+            c = real(c)
+            v, which = None, int(error == RANGE)
+            if which:
+                v = next((real(w.a[0]) for w in self.inside(c) if w.op == 'len'), None)
+                if v is None:
+                    continue
+            elif c.op == 'cmp' and c.a[0] == 'ne' and any(isc(real(y), 0) for y in c.a[1:]):
+                v = next(real(y) for y in c.a[1:] if not isc(real(y), 0))
+                if v.op in ('new', 'newobj', 'newarr', 'box', 'text') or v.w != 64:
+                    continue
+            if v is None or not repeated(b, v, which):
+                e = E('check', (c, error), 0)
+                e.block = b
+                b.stmts.append(e)
 
     def parts(self, e):
         """The values a value is made of."""
@@ -153,6 +263,9 @@ class Writer:
             yield from (v for _, v in a[1])
         elif e.op == 'call':
             yield from a[3]
+        elif e.op == 'either':
+            yield a[0]
+            yield from a[1].a[3]
         elif e.op == 'newobj':
             yield from a[2]
         elif e.op in ('load', 'store', 'addr'):
@@ -687,6 +800,8 @@ class Writer:
                 raise Unknown('a number in place of a struct')
             return self.push(e)
         if self.s.reference(t):
+            if e.op == 'cat':
+                raise Unknown('an object in two halves')
             return self.op(0x14) if isc(e, 0) else self.push(e)
         if self.s.pointer(t):
             if isc(e):
@@ -818,6 +933,8 @@ class Writer:
             if x.w == 64 and e.w <= 32:
                 self.op(0x69)
         elif op == 'hi':
+            if a[0].t is not None and self.s.reference(a[0].t):
+                raise Unknown('an object in two halves')
             self.push(as_int(a[0]))
             self.number(32)
             self.op(0x64)
@@ -1133,8 +1250,24 @@ class Writer:
     # ---- statements ----------------------------------------------------------------------------
     def statement(self, e):
         op, a = e.op, e.a
-        if op in ('helped', 'begin') or op == 'boxed':
+        if op in ('helped', 'begin', 'caught') or op == 'boxed':
             return
+        if op == 'either':
+            yes, end = self.label(), self.label()
+            for q in a[1:]:
+                if id(e) in self.home:
+                    self.home[id(q)] = self.home[id(e)]
+            self.branch(a[0], yes)
+            self.statement(a[2])
+            self.jump(0x38, end)
+            self.mark(yes)
+            self.statement(a[1])
+            return self.mark(end)
+        if op == 'check':
+            fine = self.label()
+            self.branch(a[0], fine)
+            self.fail(a[1])
+            return self.mark(fine)
         if op == 'load':
             self.write_load(e)
         elif op == 'store':
@@ -1196,6 +1329,8 @@ class Writer:
             self.push(a[0])
             self.token(0x74, self.asm.token(e.t))
         elif op == 'throw':
+            if real(a[0]).op == 'caught' and self.inmost(e.block) is real(a[0]).a[0]:
+                return self.op(0xfe1a)
             self.push(a[0])
             return self.op(0x7a)
         else:
@@ -1265,18 +1400,26 @@ class Writer:
                     raise Unknown('structs that merge')
                 self.home[id(e)] = self.local(self.type_for(e))
             elif e.op in STATEMENTS:
+                if e.op == 'throw' and real(e.a[0]).op == 'caught' and self.inmost(e.block) is real(e.a[0]).a[0]:
+                    self.uses[id(real(e.a[0]))] -= 1                    # passed on as it is
                 if self.uses[id(e)] and e.op not in ('store', 'throw', 'begin', 'boxed', 'helped'):
                     self.home[id(e)] = self.local(self.type_for(e))
             elif e.block is not None and e.op not in RUNTIME and e.op not in ('local', 'sp', 'usage', 'text', 'unbox', 'addr', 'undef'):
                 if e.op == 'table' or self.uses[id(e)] > 1 and e.op not in ('part', 'zx', 'sx', 'tr', 'lo', 'hi') and not (e.op == 'select' and mc_mask(e)):
                     keep[e.block.index].append(e)
+        self.present(keep)
         order = {b.index: i for i, b in enumerate(self.blocks)}
         marks = {b.index: self.label() for b in self.blocks}
         if self.m.string(x.d.name) == '.ctor' and not x.me.value:
             self.begin()
-        for i, b in enumerate(self.blocks):
+        self.over = self.last = None
+        steps = self.sequence()
+        for i, b in enumerate(steps):
+            if callable(b):
+                b(marks)
+                continue
             self.mark(marks[b.index])
-            after = self.blocks[i + 1] if i + 1 < len(self.blocks) else None
+            after = steps[i + 1] if i + 1 < len(steps) and not callable(steps[i + 1]) else None
             rows = keep.get(b.index, [])
             homes = {id(e): self.local(self.type_for(e)) for e in rows}
             for e in rows:
@@ -1307,7 +1450,68 @@ class Writer:
             for e in rows:
                 settle(e)
             self.finish(b, after, marks)
+        if self.over is not None:                                         # `return` is not possible inside a try block
+            self.mark(self.over)
+            if self.last is not None:
+                self.ldloc(self.last)
+            self.op(0x2a)
         return self.encode()
+
+    def present(self, keep):
+        """Every value has to be there wherever it is used, on every way. One that is only worked out can be worked out again."""
+        up, _, _, at = guards.dominators(self.blocks[0], self.blocks, lambda b: list(dict.fromkeys(self.x.targets(b))))
+        row = {id(q): i for b in self.blocks for i, q in enumerate(b.stmts)}
+        shared = {id(e): e for rows in keep.values() for e in rows}
+
+        def missing(e, b, i):
+            if e.block is b:
+                return e.op in STATEMENTS and row.get(id(e), -1) >= i
+            while b is not e.block and up.get(b, b) is not b:
+                b = up[b]
+            return b is not e.block
+
+        def look(roots, b, i):
+            """Shared values below these that are not there yet at statement i of block b."""
+            seen, todo, bad = set(), list(roots), []
+            while todo:
+                e = real(todo.pop())
+                if id(e) in seen or e.op == 'undef':
+                    continue
+                seen.add(id(e))
+                if id(e) in shared or id(e) in self.home:
+                    if missing(e, b, i):
+                        if id(e) not in shared or e.op == 'table':
+                            raise Unknown('a value that is not there on every way')
+                        bad.append(e)
+                elif e.op not in STATEMENTS and e.op != 'phi':
+                    todo += self.parts(e)
+            return bad
+        while True:
+            bad = []
+            for b in self.blocks:
+                if b not in at:
+                    continue
+                for i, q in enumerate(b.stmts):
+                    if id(q) in self.need:
+                        bad += look(self.parts(q), b, i)
+                bad += look([e for e in b.term[1:2] if isinstance(e, E) and b.term[0] in ('if', 'switch', 'return', 'throw')], b, len(b.stmts))
+                for n in self.x.targets(b):
+                    bad += look([v for e in self.phis.get(n.index, ()) for q, v in e.a['args'] if q is b and real(v) is not e], b, len(b.stmts))
+                for e in shared.values():
+                    if e.block is b:
+                        bad += look(self.parts(e), b, len(b.stmts))
+            if not bad:
+                break
+            for e in bad:
+                shared.pop(id(e), None)
+        for i, rows in keep.items():
+            keep[i] = [e for e in rows if id(e) in shared]
+
+    def fail(self, error):
+        if error == NULL:
+            return self.op(0x14), self.op(0x7a)                       # throwing null is that very error
+        self.token(0x73, self.asm.member(self.asm.named(error), '.ctor', b'\x20\x00\x01'))
+        self.op(0x7a)
 
     def begin(self):
         """Constructors call the one of their base class first; an empty one leaves no trace in the machine code."""
@@ -1345,48 +1549,228 @@ class Writer:
             self.stloc(self.home[id(e)])
         return bool(rows)
 
+    # ---- try blocks ----------------------------------------------------------------------------
+    def enclose(self):
+        """Which try blocks and handlers each block belongs to; IL wants each of them in one piece."""
+        self.clauses, self.places, self.handlers, self.hidden = [], {}, {}, set()
+        live = {b.index: b for b in self.blocks}
+        self.trys = [t for t in self.x.trys if t.begin.index in live and t.begin.term[0] == 'try']
+        if not self.trys:
+            return
+        ups = {b: [] for b in self.blocks}
+        for b in self.blocks:
+            for n in self.x.targets(b):
+                ups[n].append(b)
+        gone = []
+        areas = []                                                       # (try block, number of its part, blocks)
+        for t in self.trys:
+            areas.append((t, 0, {b for b in t.body if b.index in live}))
+        for t in self.trys:
+            rows, b = [], t.hand
+            chain = [b]
+            ways = list(dict.fromkeys(b.term[1])) if b.term[0] == 'landing' else [b.term[1]]
+            if any(self.moves(b, n) for n in ways):
+                raise Unknown('a handler that depends on where the exception came from')
+            while len(ways) > 1:                                         # landing places that lead to the same handler
+                ways.sort(key=lambda q: q.index)
+                q = ways.pop(0)
+                if q.term[0] != 'jump' or any(s.op in EFFECTS for s in q.stmts) or self.moves(q, q.term[1]):
+                    raise Unknown('a handler that depends on where the exception came from')
+                chain.append(q)
+                ways = list(dict.fromkeys([*ways, q.term[1]]))
+            b = ways[0]
+            while True:
+                plain = all(q in chain for q in ups[b]) and not any(s.op in EFFECTS for s in b.stmts)
+                if plain and b.term[0] == 'jump' and not self.moves(b, b.term[1]) and b.term[1].term[0] in ('jump', 'if') and all(q is b for q in ups[b.term[1]]):
+                    chain.append(b)
+                    b = b.term[1]
+                    continue
+                if plain and b.term[0] == 'rethrow':
+                    chain.append(b)
+                    break
+                if plain and b.term[0] == 'if':
+                    c, yes, no = b.term[1:]
+                    c = real(c)
+                    if c.op == 'not':
+                        c, yes, no = real(c.a[0]), no, yes
+                    if c.op == 'is' and real(c.a[0]).op == 'caught' and real(c.a[0]).a[0] is t and not self.moves(b, no):
+                        chain.append(b)
+                        rows.append((c.t, b, yes))
+                        self.uses[id(real(c.a[0]))] -= 1
+                        b = no
+                        continue
+                rows.append((None, chain[-1], b))
+                break
+            if not rows and not any(s.op == 'caught' and self.uses[id(s)] for s in t.hand.stmts):      # it only passes everything on
+                t.begin.term = ('jump', t.first)
+                gone.append((t, chain))
+                continue
+            if not rows:
+                rows = [(None, chain[-1], None)]
+            self.hidden |= {b.index for b in chain}
+            self.handlers[t] = rows
+            e = next((s for s in t.hand.stmts if s.op == 'caught'), None)
+            if e is not None and len(rows) == 1 and rows[0][0] is not None and self.s.derives(rows[0][0], e.t):
+                e.t = rows[0][0]
+            for n, (_, before, b) in enumerate(rows):
+                if b is None or any(q not in chain for q in ups[b]):
+                    continue
+                mine, todo = {b}, [b]
+                while todo:                                              # what can only be reached through the handler
+                    for q in self.x.targets(todo.pop()):
+                        if q not in mine and q not in chain:
+                            mine.add(q)
+                            todo.append(q)
+                areas.append((t, n + 1, mine))
+        for t, chain in gone:
+            self.trys.remove(t)
+            areas = [a for a in areas if a[0] is not t]
+            self.blocks = [b for b in self.blocks if b not in chain]
+        for _ in range(60):
+            again = False
+            for t, n, mine in areas:
+                if not n:
+                    continue
+                around = [a for u, k, a in areas if t.begin in a and a is not mine]
+                first = self.handlers[t][n - 1][2]
+                for b in list(mine):
+                    if b is not first and (any(b not in a for a in around) or any(q not in mine for q in ups[b])):
+                        mine.discard(b)
+                        again = True
+            if not again:
+                break
+        areas.sort(key=lambda a: -len(a[2]))
+        for b in self.blocks:
+            self.places[b.index] = tuple((t, n) for t, n, mine in areas if b in mine)
+        for t, n, mine in areas:                                          # each in one piece: all its blocks have the same around it
+            around = self.places[t.begin.index]
+            for b in mine:
+                if self.places[b.index][:len(around) + 1] != (*around, (t, n)) and b.index not in self.hidden:
+                    raise Unknown('try blocks that cross each other')
+        for b in self.blocks:
+            if b.index in self.hidden or b.term[0] == 'try':
+                continue
+            for n in self.x.targets(b):
+                if self.places[b.index][:len(self.places[n.index])] != self.places[n.index]:
+                    raise Unknown('a jump into a try block')
+
+    def place(self, b):
+        return self.places.get(b.index, ())
+
+    def inmost(self, b):
+        """The try block whose handler a block is in."""
+        return next((t for t, n in reversed(self.place(b)) if n), None)
+
+    def go(self, b, n, marks):
+        """Jump to another block, out of try blocks where necessary."""
+        self.jump(0x38 if self.place(b) == self.place(n) else 0xdd, marks[n.index])
+
+    def sequence(self):
+        """The blocks in the order they are written, with what has to happen where try blocks and handlers begin and end."""
+        out = []
+
+        def add(around):
+            for b in self.blocks:
+                if self.place(b) == around and b.index not in self.hidden:
+                    out.append(b)
+                    if b.term[0] == 'try':
+                        guard(b.term[1], next(t for t in self.trys if t.begin is b), around)
+
+        def guard(first, t, around):
+            a, z = self.label(), self.label()
+            out.append(lambda marks: self.mark(a))
+            add((*around, (t, 0)))
+            out.append(lambda marks: self.mark(z))
+            rows = []
+            for n, (kind, before, b) in enumerate(self.handlers[t]):
+                c, d = self.label(), self.label()
+                out.append(lambda marks, kind=kind, before=before, b=b, c=c: self.arrive(t, kind, before, b, c, marks, around, n))
+                if b is not None and (t, n + 1) in self.place(b):
+                    add((*around, (t, n + 1)))
+                out.append(lambda marks, d=d: self.mark(d))
+                rows.append((kind, c, d))
+            out.append(lambda marks: self.clauses.extend((0, a, z, c, d, self.asm.number(self.asm.token(self.kind(t, kind)))) for kind, c, d in rows))
+        add(())
+        return out
+
+    def kind(self, t, kind):
+        if kind is not None:
+            return kind
+        e = next((s for s in t.hand.stmts if s.op == 'caught'), None)
+        return e.t if e is not None and id(e) in self.home else prim('object')
+
+    def arrive(self, t, kind, before, b, label, marks, around, n):
+        """The start of a handler: the exception is on the stack."""
+        self.mark(label)
+        e = next((s for s in t.hand.stmts if s.op == 'caught'), None)
+        if e is not None and id(e) in self.home:
+            self.stloc(self.home[id(e)])
+        else:
+            self.op(0x26)
+        if b is None:
+            self.op(0xfe1a)
+            return
+        self.edge(before, b)
+        if not any(q == (t, k + 1) for q in self.place(b) for k in range(len(self.handlers[t]))):
+            self.jump(0xdd, marks[b.index])
+
     def moves(self, b, n):
         return any(real(v) is not e and real(v).op != 'undef' for e in self.phis.get(n.index, ()) for q, v in e.a['args'] if q is b)
 
     def finish(self, b, after, marks):
         t = b.term
-        if t[0] == 'jump':
+        if t[0] == 'try':
+            self.edge(b, t[1])                                            # the try block itself follows
+        elif t[0] == 'jump':
             self.edge(b, t[1])
             if t[1] is not after:
-                self.jump(0x38, marks[t[1].index])
+                self.go(b, t[1], marks)
         elif t[0] == 'if':
             c, yes, no = t[1:]
             if yes is after and not self.moves(b, yes):
                 c, yes, no = negate(c), no, yes
-            if self.moves(b, yes):
+            if self.moves(b, yes) or self.place(b) != self.place(yes):
                 way = self.label()
                 self.branch(c, way)
                 self.edge(b, no)
-                self.jump(0x38, marks[no.index])
+                self.go(b, no, marks)
                 self.mark(way)
                 self.edge(b, yes)
-                self.jump(0x38, marks[yes.index])
+                self.go(b, yes, marks)
             else:
                 self.branch(c, marks[yes.index])
                 self.edge(b, no)
                 if no is not after:
-                    self.jump(0x38, marks[no.index])
+                    self.go(b, no, marks)
         elif t[0] == 'switch':
             i, rows, last = t[1:]
             self.push(i)
-            ways = {n.index: self.label() if self.moves(b, n) else marks[n.index] for n in rows}
+            ways = {n.index: self.label() if self.moves(b, n) or self.place(b) != self.place(n) else marks[n.index] for n in rows}
             self.items.append(('switch', b'\x45', [ways[n.index] for n in rows]))
             self.edge(b, rows[0])
-            self.jump(0x38, marks[rows[0].index])
+            self.go(b, rows[0], marks)
             for n in dict.fromkeys(rows):
                 if ways[n.index] != marks[n.index]:
                     self.mark(ways[n.index])
                     self.edge(b, n)
-                    self.jump(0x38, marks[n.index])
+                    self.go(b, n, marks)
         elif t[0] == 'return':
             if t[1] is not None:
                 self.push_as(t[1], self.x.back)
-            self.op(0x2a)
+            if self.place(b):
+                self.over = self.over or self.label()
+                if t[1] is not None:
+                    self.last = self.local(self.x.back) if self.last is None else self.last
+                    self.stloc(self.last)
+                self.jump(0xdd, self.over)
+            else:
+                self.op(0x2a)
+        elif t[0] == 'rethrow':
+            if self.inmost(b) is None:
+                raise Unknown('an exception passed on outside of its handler')
+            self.op(0xfe1a)
+        elif t[0] == 'fail':
+            self.fail(t[1])
         elif t[0] == 'stop':
             if not any(q.op == 'throw' for q in b.stmts):
                 self.op(0x14)
@@ -1411,7 +1795,8 @@ class Writer:
                 end = len(out) + 5 + 4 * len(it[2])
                 out += it[1] + struct.pack('<I', len(it[2])) + b''.join(struct.pack('<i', where[l] - end) for l in it[2])
         sig = b'\x07' + packed(len(self.locals)) + b''.join(self.asm.sig(t) for t in self.locals) if self.locals else b''
-        return bytes(out), 32, sig, ()
+        rows = tuple((kind, where[a], where[b] - where[a], where[c], where[d] - where[c], token) for kind, a, b, c, d, token in self.clauses)
+        return bytes(out), 32, sig, rows
 
 
 def mc_mask(e):

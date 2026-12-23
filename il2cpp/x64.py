@@ -1,6 +1,7 @@
 """x86-64 instructions for the lifter."""
 import collections, re
 
+import guards
 import machine as mc
 from machine import E, Block, as_float, as_int, binary, compare, const, fconst, high, insert, isc, join, low, negate, real, select, sx, tr, zx
 from lift import Lifter, same
@@ -39,12 +40,21 @@ class X64(Lifter):
     def graph(self):
         a, end = self.start, self.p.end_of(self.start)
         code = self.r.code(a)
+        self.trys, guard = [], guards.of(self.p.l, self.r, a)
+        self.guard, self.stores = guard, []
+        if guard:
+            code = [*code, *guard.code]
         at = {c[0]: i for i, c in enumerate(code)}
         self.throws, self.slot_cache, self.quiet, self.tables = {}, {}, set(), {}
         self.made, self.data = {}, set()                                   # data: tables between the code
-        if self.r.guarded(a):
-            raise Unknown('exception handlers')
         heads, todo, reached, behind = {a}, [a], set(), []
+        if guard:
+            if not guard.tries:
+                guard.arrive(code, at)
+            for t in guard.tries:
+                heads |= {*t.entries, *(t.back or ())}
+                todo += [*t.entries, *(t.back or ())]
+            behind += guard.refused
         known = self.looked_up(code)
         ends = {}
         while todo:
@@ -70,6 +80,10 @@ class X64(Lifter):
                         heads.add(to)
                         todo.append(to)
                         ends[pc] = ('jump', to)
+                    elif guard and pc in guard.decided:
+                        heads.add(guard.decided[pc])
+                        todo.append(guard.decided[pc])
+                        ends[pc] = ('jump', guard.decided[pc])
                     elif op in ('je', 'jne') and to in at and known and self.tests(code, i) in known:
                         on, off = (to, pc + size) if op == 'jne' else (pc + size, to)
                         heads.add(on)
@@ -87,7 +101,7 @@ class X64(Lifter):
                         ends[pc] = ('if', to, pc + size)
                     break
                 if op == 'ret' or op in ('ud2', 'int3', 'hlt'):
-                    ends[pc] = ('ret',) if op == 'ret' else ('stop',)
+                    ends[pc] = ('stop',) if op != 'ret' else ('back',) if guard and pc in guard.parts else ('ret',)
                     break
                 if op == 'call' and args.startswith('0x') and (int(args, 16) in self.r.endings or self.r.gone(int(args, 16)) or self.r.thrower(int(args, 16))):
                     ends[pc] = ('stop',)
@@ -113,24 +127,140 @@ class X64(Lifter):
             left = [c for c in code if c[0] not in reached and c[0] not in excused and c[2] not in IDLE and c[0] + c[1] <= min(self.data, default=1 << 64)]
             if not all(self.filler(c) for c in left):
                 self.unwinding(left)
-        blocks = {}
-        for h in heads:
-            b = blocks[h] = Block(h)
-            i = at[h]
-            while True:
-                b.code.append(code[i])
-                pc, size = code[i][:2]
-                if pc in ends:
-                    b.end = ends[pc]
-                    break
-                i += 1
-                if code[i][0] in heads:
-                    b.end = ('jump', code[i][0])
-                    break
+
+        def cut():
+            blocks = {}
+            for h in sorted(heads):
+                b = blocks[h] = Block(h)
+                b.index = len(blocks)
+                i = at[h]
+                while True:
+                    b.code.append(code[i])
+                    pc, size = code[i][:2]
+                    if pc in ends:
+                        b.end = ends[pc]
+                        break
+                    i += 1
+                    if code[i][0] in heads:
+                        b.end = ('jump', code[i][0])
+                        break
+                if guard:
+                    b.part = guard.parts.get(h)
+            for b in blocks.values():
+                e = b.end
+                b.next = [blocks[x] for x in {'jump': lambda: [e[1]], 'if': lambda: [e[1], e[2]], 'table': lambda: list(dict.fromkeys(e[1])), 'back': lambda: list(dict.fromkeys(b.part.back or ()))}.get(e[0], lambda: [])()]
+            self.throws = {}
+            return blocks
+        blocks = cut()
+        self.arrange(self.enclose(cut, blocks, heads, a) if guard else blocks[a])
+
+    def enclose(self, cut, blocks, heads, a):
+        """Put the try blocks into the control flow: a block before each, which goes on to its code and to its handler."""
+        guard = self.guard
+        calls = lambda b: [i for i, c in enumerate(b.code) if c[2] == 'call' and guard.chain(c[0]) is not None]
+
+        def checked():
+            """{block: the try blocks around the check that comes just before it}: what it reads was checked there, and in C# only the read itself is there."""
+            out = {}
+            for b in blocks.values():
+                if b.end[0] == 'if':
+                    for n, other in ((b.next[0], b.next[1]), (b.next[1], b.next[0])):
+                        for _ in range(8):
+                            if n.end[0] != 'jump' or not all(c[2] in IDLE or c[2] == 'jmp' for c in n.code):
+                                break
+                            n = n.next[0]
+                        if self.only_throws(n) and calls(n):
+                            c = guard.chain(n.code[calls(n)[-1]][0])
+                            if c and len(c) >= len(out.get(other, ())):
+                                out[other] = c
+            return out
+        if not guard.parts:                                               # which try block a handler is in shows in what it passes on
+            for t in guard.tries:
+                seen, todo = set(), [next(b for b in blocks.values() if any(c[0] == t.low for c in b.code))]
+                while todo:
+                    b = todo.pop()
+                    if b in seen:
+                        continue
+                    seen.add(b)
+                    names = {self.r.name(int(c[3], 16)): c[0] for c in b.code if c[2] == 'call' and c[3].startswith('0x') and c[0] >= (t.low if b.at <= t.low else 0)}
+                    for name, pc in names.items():
+                        if name in guards.AGAIN and guard.inner(pc) not in (None, False, t):
+                            t.up = guard.inner(pc)
+                    if not guards.DONE & set(names):
+                        todo += b.next
+        first = checked()
         for b in blocks.values():
-            e = b.end
-            b.next = [blocks[x] for x in {'jump': lambda: [e[1]], 'if': lambda: [e[1], e[2]], 'table': lambda: list(dict.fromkeys(e[1]))}.get(e[0], lambda: [])()]
-        self.arrange(blocks[a])
+            if self.only_throws(b):
+                continue
+            rows, last = calls(b), None
+            lead = first.get(b, ()) if any('[' in c[3] and '[rsp' not in c[3] and '[rip' not in c[3] for c in b.code[:rows[0] if rows else None]) else ()
+            for i in rows:
+                c = guard.chain(b.code[i][0])
+                before = lead if last is None else guard.chain(b.code[last][0])
+                if c != before:
+                    start = 0 if last is None else last + 1
+                    j = i if lead and last is None else guard.begins(b.code, start, i) if len(c) >= len(before) else start
+                    heads.add(b.code[j][0])
+                last = i
+            if last is not None and last + 1 < len(b.code) and not b.part:
+                heads.add(b.code[last + 1][0])
+        blocks = cut()
+        first, chains, checks = checked(), {}, set()
+        for b in blocks.values():
+            rows = calls(b)
+            if self.only_throws(b):
+                checks.add(b)
+            elif rows:
+                chains[b] = guard.chain(b.code[rows[0]][0])
+            elif b in first and any('[' in c[3] and '[rsp' not in c[3] and '[rip' not in c[3] for c in b.code):
+                chains[b] = first[b]
+        for b in [b for b in blocks.values() if b.end[0] == 'back']:       # the end of a handler, once for each way to it: which one it was says where to go on
+            for q in [q for q in blocks.values() if b in q.next][1:]:
+                n = Block(b.at)
+                n.code, n.end, n.next, n.part = b.code, b.end, list(b.next), b.part
+                q.next = [n if x is b else x for x in q.next]
+                blocks[b.at, q.at] = n
+        start, rows = blocks[a], []
+        for t in guard.tries:
+            t.entries_at = [blocks[e] for e in dict.fromkeys(t.entries)]
+            got = guards.region(t, {b for b, c in chains.items() if c and t in c}, start, blocks, {}, [])
+            if got:
+                rows.append((len(got[1]), t))
+        depth = lambda t: 0 if t.up is None else 1 + depth(t.up)
+        for _, t in sorted(rows, key=lambda r: (-depth(r[1]), r[0])):
+            wanted = {b for b, c in chains.items() if c and t in c} | {u.begin for u in self.trys if u.up is t}
+            t.first, t.body = guards.region(t, wanted, start, blocks, chains, self.trys)
+            t.begin, t.hand = Block(t.first.at), Block(t.first.at)
+            t.begin.kind, t.hand.kind = ('try', t), ('hand', t)
+            t.begin.end = t.hand.end = ('kind',)
+            t.hand.next = [blocks[e] for e in dict.fromkeys(t.entries)]
+            for b in blocks.values():
+                if b not in t.body:
+                    b.next = [t.begin if n is t.first else n for n in b.next]
+            t.begin.next = [t.first, t.hand]
+            blocks['try', len(self.trys)], blocks['hand', len(self.trys)] = t.begin, t.hand
+            for u in self.trys:
+                if t.first is u.begin or t.begin in u.body:
+                    u.up = u.up or t
+            if start is t.first:
+                start = t.begin
+            self.trys.append(t)
+        ways, inside = collections.Counter(n for b in blocks.values() for n in b.next), {}
+        for t in self.trys:
+            for b in t.body:
+                inside.setdefault(b, set()).add(id(t))
+        gone = set()
+        for b in sorted((b for b in blocks.values() if not b.kind), key=lambda b: b.at):      # what was cut for nothing
+            while b not in gone and b.end[0] == 'jump' and b.code[-1][2] != 'jmp' and b.code[-1][2] not in JUMPS and len(b.next) == 1:
+                n = b.next[0]
+                if n is b or n is start or n.kind or ways[n] != 1 or n.part is not b.part or inside.get(n) != inside.get(b) or any(t.first is n for t in self.trys):
+                    break
+                b.code, b.end, b.next = [*b.code, *n.code], n.end, n.next
+                gone.add(n)
+        for t in self.trys:
+            t.body -= gone
+        self.throws = {}
+        return start
 
     @staticmethod
     def flag_place(c):
@@ -327,10 +457,21 @@ class X64(Lifter):
                     return False
                 if role == 'raise' and not made:                       # an exception the runtime made itself is a check, too
                     return False
+                if role is None and self.guard and not made and self.handed(b, pc) and self.r.error(to) is None:
+                    return False                                          # it passes on an exception that was put aside
                 made = True
             elif op not in ('mov', 'lea', 'xor', 'push', 'pop', 'sub', 'add', 'movaps', 'movups') or op != 'lea' and '[' in operands(args)[0] and '[rsp' not in args:
                 return False
         return True
+
+    def handed(self, b, pc):
+        """True when a register is moved into the first argument's place right before a call."""
+        a = None
+        for c in b.code:
+            if c[0] == pc:
+                return a is not None and a[2] == 'mov' and operands(a[3])[0] == self.conv.ints[0] and (operands(a[3])[1] in PART or '[rsp' in a[3])
+            if c[2] not in IDLE:
+                a = c
 
     # ---- operands ------------------------------------------------------------------------------
     def address(self, text):
@@ -603,6 +744,10 @@ class X64(Lifter):
         self.do_pop('rbp')
 
     def do_ret(self, *_):
+        if self.b.end == ('back',):
+            return self.go_on()
+        if self.trys and real(self.get('rsp')).a != 0:
+            raise Unknown('a stack out of balance')
         self.pushed = 0
         self.leave()
 

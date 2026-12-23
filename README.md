@@ -78,9 +78,11 @@ Not there yet:
 
 - **Il2Cpp** games (experimental): assemblies are rebuilt from `global-metadata.dat` and the x64 machine code, whether it
   was built by Clang or by Microsoft's compiler. Two builds are used for testing. In a game converted for the purpose
-  (Clang, Unity 2022.3), 95 % of the methods of its main assembly come back. In a small released game (Microsoft,
-  Unity 2020.3) it is 93 % of the methods in its four main assemblies that the build has code for. The rest throw an
-  exception that says why: mostly `try` blocks, and generic methods. Scenes and assets of the converted game came back
+  (Clang, Unity 2022.3), 95 % of the methods of its main assembly come back, `try` blocks included. In a small released
+  game (Microsoft, Unity 2020.3) it is 87 % of all methods in its four main assemblies. The rest throw an exception that
+  says why, never a guess: most of them are generic methods, and `finally` is still missing in some shapes. In the
+  converted game, thousands of recovered methods were run side by side with the originals and gave the same results,
+  errors included. Scenes and assets of the converted game came back
   the same as from its Mono build; the released game has not been recovered as a whole project yet
 - **Code without the editor**: source comes back only when the Unity version the game was made with is installed;
   otherwise the game's DLLs are used as they are

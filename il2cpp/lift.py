@@ -7,12 +7,13 @@ learns about them is handed to the next, until nothing changes. Whatever has no 
 """
 import bisect, collections, functools, re, struct, sys, time
 
+import guards
 import machine as mc
 from machine import alike as same
 from machine import E, Block, as_float, as_int, binary, compare, const, fconst, high, insert, isc, join, low, negate, real, select, sx, tr, zx
 from program import Type, prim
 from assembly import FULL
-from shapes import BYTES, SIGNED, Unknown
+from shapes import BYTES, CAST, NULL, RANGE, SIGNED, Unknown
 
 sys.setrecursionlimit(20000)
 BOOL, INT = prim('bool'), prim('int')
@@ -218,6 +219,36 @@ class Runtime:
         """True for the class library's methods that do nothing but throw."""
         m = self.p.m
         return any(s is None and self.p.full[m.methods[k].declaring] == 'System.ThrowHelper' and m.string(m.methods[k].name).startswith('Throw') and self.p.type(m.methods[k].returns).name == 'void' and 'IfNull' not in m.string(m.methods[k].name) for k, s in self.p.at_code.get(a, ()))
+
+    @functools.lru_cache(None)
+    def error(self, a, depth=0):
+        """The exception a function of the runtime makes, by the name it mentions."""
+        if self.what(a) == 'null':
+            return NULL
+        calls, page = [], {}
+        try:
+            code = self.code(a)[:60]
+        except (KeyError, Unknown):
+            return None
+        for at, size, op, args in code:
+            to = None
+            if op == 'lea' and (m := re.search(r'\[rip ([+-]) (0x[0-9a-f]+)\]', args)):
+                to = at + size + int(m[1] + m[2], 16)
+            elif op == 'adrp':
+                r, v = args.split(', ')
+                page[r] = int(v.lstrip('#'), 16)
+            elif op == 'add' and (m := re.fullmatch(r'x\d+, (x\d+), #(0x[0-9a-f]+|\d+)', args)) and m[1] in page:
+                to = page[m[1]] + int(m[2], 0)
+            elif op in ('call', 'bl', 'jmp', 'b') and args.lstrip('#').startswith('0x'):
+                calls.append(int(args.lstrip('#'), 16))
+            if to is not None:
+                try:
+                    text = bytes(self.p.l.bytes(to, 64)).split(b'\0')[0]
+                except KeyError:
+                    continue
+                if re.fullmatch(rb'[A-Z][A-Za-z]+Exception', text):
+                    return 'System.' + text.decode()
+        return next((e for q in calls if depth < 4 and q != a and (e := self.error(q, depth + 1))), None)
 
     @functools.cached_property
     def endings(self):
@@ -458,7 +489,7 @@ class Lifter:
         self.types = ([] if self.static else [me.ref() if me.value else me]) + [self.p.type(self.m.params[d.parameterStart + j].type) for j in range(d.parameterCount)]
         self.back = self.p.type(d.returns)
         self.graph()
-        self.hints, self.banned = {}, set()
+        self.hints, self.banned, self.moved = {}, set(), set()
         self.late = time.monotonic() + 30
         for _ in range(16):
             self.changed, stopped = False, None
@@ -490,6 +521,7 @@ class Lifter:
         self.seq, self.vars, self.unboxed, self.news, self.phis = 0, [], {}, [], []
         self.same_code, self.based = 0, False
         self.finished, self.promises, self.refs = False, [], {}
+        self.kept, self.stores = [], []
         for b in self.blocks:
             b.reset()
         first = self.blocks[0]
@@ -513,6 +545,8 @@ class Lifter:
             self.b = b
             self.flags = None
             b.term = None
+            if b.kind:
+                self.special(b)
             if time.monotonic() > self.late:
                 raise TooLong('a method that takes too long to work out')
             for i, insn in enumerate(b.code):
@@ -531,6 +565,10 @@ class Lifter:
             for v, phi in list(b.waiting.items()):
                 self.fill(b, v, phi)
             b.waiting = {}
+        for t, v in self.kept:
+            if (id(t), v) not in self.moved and any(b in t.body and off < v[1] + 4 and v[1] < off + n for b, off, n in self.stores):
+                self.moved.add((id(t), v))
+                self.changed = True
         for b, v, value in self.promises:
             for q in b.preds:
                 if q.done and b.index in q.live and q in b.loop and not self.equal(self.get(v, q), value):
@@ -541,7 +579,7 @@ class Lifter:
 
     def targets(self, b):
         t = b.term
-        return {'jump': lambda: [t[1]], 'if': lambda: [t[2], t[3]], 'switch': lambda: [*t[2], t[3]]}.get(t[0], lambda: [])()
+        return {'jump': lambda: [t[1]], 'if': lambda: [t[2], t[3]], 'try': lambda: [t[1], t[2]], 'landing': lambda: t[1], 'switch': lambda: [*t[2], t[3]]}.get(t[0], lambda: [])()
 
     def meaning(self, c):
         """Checks of an object's class as `is`."""
@@ -555,14 +593,14 @@ class Lifter:
         op = c.a[0]
         for x, y, o in ((real(c.a[1]), real(c.a[2]), op), (real(c.a[2]), real(c.a[1]), mc.SWAP[op])):
             got = None
-            if isc(y, 0) and x.op in ('rgctx', 'klass', 'usage') and o in ('eq', 'ne') and x.a is not None:
+            if isc(y, 0) and x.op in ('rgctx', 'klass', 'usage', 'caught') and o in ('eq', 'ne') and x.a is not None:
                 return const(int(o == 'ne'), 1)
             if y.op == 'klass' and o in ('eq', 'ne'):
                 if x.op == 'ancestor' and x.a[0].op == 'objklass':
                     got = x.a[0].a[0]
                 elif x.op == 'objklass' and self.closed(y.t):
                     got = x.a[0]
-            elif x.op == y.op == 'kfield' and real(x.a[0]).op == 'objklass' and real(y.a[0]).op == 'klass' and x.a[1] == y.a[1]:
+            elif x.op == y.op == 'kfield' and not any(x.a[2:]) and not any(y.a[2:]) and real(x.a[0]).op == 'objklass' and real(y.a[0]).op == 'klass' and x.a[1] == y.a[1]:
                 if x.a[1] == self.at['depth'] and o in ('uge', 'ult') or x.a[1] == self.at['element'] and o in ('eq', 'ne') and real(y.a[0]).t.value:
                     got, y = real(x.a[0]).a[0], real(y.a[0])
             if got is not None:
@@ -609,15 +647,29 @@ class Lifter:
                 t = k
         return t
 
-    def null_only(self, b):
-        """True when the error a block raises is the one for a missing object."""
+    def failure(self, b):
+        """The error a block raises, by name."""
+        for _ in range(8):
+            if b.end[0] != 'jump':
+                break
+            b = b.next[0]
         call = next((c for c in reversed(b.code) if c[2] in ('call', 'bl', 'jmp', 'b')), None)
         a = call[3].lstrip('#') if call else ''
-        return a.startswith('0x') and self.r.what(int(a, 16)) == 'null'
+        return self.r.error(int(a, 16)) if a.startswith('0x') else None
 
-    def passed(self, b, c, soft=False):
+    def passed(self, b, c, way):
         """A check that throws when it fails: from here on what it checked is certain."""
-        c = real(c)
+        c, error = real(c), self.failure(way)
+        soft = error == NULL
+        if c.op == 'cmp' and c.a[0] == 'ne' and error == CAST:                   # `as` that must not fail
+            e, o = real(c.a[1]), None
+            if e.op == 'as' and isc(real(c.a[2]), 0) and len(e.a) == 1 and self.s.reference(e.t):
+                e.op, o = 'cast', real(e.a[0])
+                for v, x in list(b.defs.items()):
+                    if real(x) is o:
+                        b.defs[v] = e
+        if c.op != 'is' and error in (NULL, RANGE):
+            b.check = c, error
         if c.op == 'is':
             o, t = real(c.a[0]), c.t
             if t.value:
@@ -627,6 +679,8 @@ class Lifter:
             for v, x in list(b.defs.items()):
                 if real(x) is o or self.equal(x, o):
                     b.defs[v] = e
+            if soft:
+                b.check = E('cmp', ('ne', e, const(0)), 1), NULL
 
     def prune(self, b):
         t = b.term
@@ -636,10 +690,10 @@ class Lifter:
             if isc(c):
                 b.term = ('jump', t[2] if c.a else t[3])
             elif self.only_throws(t[2]):                          # null, range and cast checks: the managed instruction makes them itself
-                self.passed(b, negate(c), self.null_only(t[2]))
+                self.passed(b, negate(c), t[2])
                 b.term = ('jump', t[3])
             elif self.only_throws(t[3]):
-                self.passed(b, c, self.null_only(t[3]))
+                self.passed(b, c, t[3])
                 b.term = ('jump', t[2])
             elif t[2] is t[3]:
                 b.term = ('jump', t[2])
@@ -663,6 +717,9 @@ class Lifter:
         preds = [q for q in b.preds if q.index in self.known_reached(b, q)]
         if b is self.blocks[0]:
             e = b.defs[v] = E('undef', v, self.width(v))
+            return e
+        if b.kind and b.kind[0] == 'hand':
+            e = b.defs[v] = self.thrown(b.kind[1], v)
             return e
         ready = [q for q in preds if q.done]
         if b.loop is not None and self.untouched(b, v):
@@ -899,8 +956,9 @@ class Lifter:
             if e.a['kind'] == 'whole':
                 if e.w == 32 and (isinstance(v, tuple) or '.' in v):
                     other, lower = self.partner(v)
-                    halves = [real(x.a[0]) for x in args if x.op in ('lo', 'hi') or x.op == 'tr' and x.a[0].w == 64]
-                    if halves and len(halves) == len([x for x in args if not isc(mc.as_c(x))]) and all(x.w == 64 for x in halves) and not any(x.op == 'phi' and x is e for x in halves):
+                    ends = self.sources(e)
+                    halves = [real(x.a[0]) for x in ends if x.op in ('lo', 'hi') or x.op == 'tr' and x.a[0].w == 64]
+                    if halves and len(halves) == len([x for x in ends if not isc(mc.as_c(x))]) and all(x.w == 64 for x in halves) and not any(x.op == 'phi' and x is e for x in halves):
                         note('pair', True)
                         if any(x.f for x in halves):
                             note('f', True)
@@ -938,6 +996,21 @@ class Lifter:
                             break
                 if t is not None:
                     note('t', t)
+
+    def sources(self, e):
+        """What a merged half can be, seen through other merges of halves."""
+        out, seen, todo = [], {id(e)}, [e]
+        while todo:
+            for _, x in todo.pop().a['args']:
+                x = real(x)
+                if x.op == 'undef' or id(x) in seen:
+                    continue
+                seen.add(id(x))
+                if x.op == 'phi' and x.w == 32 and x.a['kind'] == 'whole' and (isinstance(x.a['at'][1], tuple) or '.' in x.a['at'][1]):
+                    todo.append(x)
+                else:
+                    out.append(x)
+        return out
 
     def vague(self, x, depth=0):
         """True for what is left in a register from something else: compilers write the low part and forget the rest."""
@@ -1153,6 +1226,8 @@ class Lifter:
             c, p, q = ways
             p, q = self.load(p, n), self.load(q, n)
             return self.choose_value(c, p, q)
+        if real(addr).op == 'wrapper' and n == 8:
+            return real(addr).a[0]
         got = self.chosen(addr, n)
         if got:
             return self.load(binary('add', got[0], const(got[1])), n)
@@ -1333,6 +1408,8 @@ class Lifter:
         return (x.op, x.a) if x.op == 'param' else id(x)
 
     def store(self, addr, value, n):
+        if real(addr).op == 'thrown' and real(value).op == 'caught':
+            return None
         ways = self.fork(addr)
         if ways:                                                       # one of two fields is written to
             c, p, q = ways
@@ -1576,6 +1653,8 @@ class Lifter:
         if home:
             return self.home_store(home, off, v, n)
         d = self.b.defs
+        if self.trys:
+            self.stores.append((self.b, off, n))
         if n == 8 and off % 4 == 0:
             d[('s', off)], d[('s', off + 4)] = low(v), high(v)
         elif n == 4 and off % 4 == 0:
@@ -1764,7 +1843,12 @@ class Lifter:
         name = lambda k: self.m.string(self.m.methods[k].name)
         own = [k for k in self.methods_of(o.t) if self.m.methods[k].parameterCount == 0 and name(k) == '.ctor'] if o.t.kind in ('def', 'inst') or o.t == prim('object') else []
         if o.op == 'new':
-            return (own[0], o.t.args, ()) if own else None
+            if not own:
+                return None
+            code, filled = self.p.code_of.get(own[0]), any(q.op == 'store' and q.a[0] == 'obj' and real(q.a[1]) is o for b in self.blocks for q in b.stmts if b.done)
+            if own[0] in {q for q, _ in rows} or not filled and (code is None or self.r.empty(code)):
+                return own[0], o.t.args, ()
+            return next(k for k in self.methods_of(prim('object')) if name(k) == '.ctor'), (), ()     # its own is part of this method and ends with that of System.Object
         if o.op == 'param' and o.a == 0 and name(self.k) == '.ctor' and not self.static and not self.based:
             up = self.s.parent(self.me)
             if up is not None:
@@ -1882,6 +1966,8 @@ class Lifter:
         if target.op == 'const':
             role = self.r.what(target.a)
             rows = self.candidates(target.a)
+            if self.trys and not rows and self.unwinder(target.a, role):
+                return None
             if role and not rows:
                 return self.runtime(role, target.a)
             if not rows and self.r.name(target.a) in MATH:
@@ -1915,6 +2001,8 @@ class Lifter:
             slot, odd = divmod(target.a[1] - self.at['virtual'], 2 * self.p.w)
             if odd or t is None:
                 raise Unknown('a virtual call without a type')
+            if any(target.a[2:]):
+                return self.either(t, slot, target.a[2])
             return self.invoke(*self.virtual(t, slot), True)
         if target.op == 'load' and target.a[3] and self.m.string(self.m.fields[target.a[3][-1][0]].name) == 'invoke_impl':
             o = real(target.a[1])
@@ -1927,6 +2015,34 @@ class Lifter:
             if self.interface(target):
                 return None
         raise Unknown(f'a call to a computed address ({target.op})')
+
+    def either(self, t, slot, terms):
+        """A call of one of two virtual methods: a condition was turned into a distance between their places in the table."""
+        x, k = terms[0]
+        x, size = real(x), 2 * self.p.w
+        y, scale = x, k
+        while y.op == 'zx' or y.op == 'shl' and isc(real(y.a[1])) and real(y.a[1]).a < 16 and mc.known_bits(y.a[0]) <= 8:
+            scale, y = scale << real(y.a[1]).a if y.op == 'shl' else scale, real(y.a[0])
+        if len(terms) == 1 and x.op == 'select' and all(isc(real(v)) for v in x.a[1:]):
+            c, steps = x.a[0], [real(v).a * k for v in x.a[1:]]
+        elif len(terms) == 1 and (y.w == 1 or y.t is not None and self.s.simple(y.t) == 'bool'):
+            c, steps = y if y.w == 1 else compare('ne', y, const(0, y.w)), [scale, 0]
+        else:
+            raise Unknown('a virtual call whose method depends on a number')
+        if any(n % size for n in steps):
+            raise Unknown('a virtual call without a type')
+        first, second = (self.virtual(t, slot + n // size) for n in steps)
+        shape = [(ts[1:], back) for _, ts, back in (self.signature(*first), self.signature(*second))]
+        if shape[0] != shape[1] or any(self.m.methods[q[0]].flags & 0x10 for q in (first, second)):
+            raise Unknown('a call of one of two methods that take different things')
+        before = len(self.b.stmts)
+        got = self.invoke(*first, True)
+        e = next(q for q in self.b.stmts[before:] if q.op == 'call' and q.a[0] == first[0])
+        rows = [E('call', e.a, e.w, e.f, e.t), E('call', (second[0], self.signature(*second)[0], tuple(second[2]), *e.a[3:]), e.w, e.f, e.t)]
+        for q in rows:
+            q.block, q.seq = e.block, e.seq
+        e.op, e.a = 'either', (c, *rows)
+        return got
 
     def mathematics(self, name):
         """A function of the C library."""
@@ -2277,6 +2393,10 @@ class Lifter:
                 v = self.typed(self.load(arg[1], w // 8), t)
             e = self.emit(E('box', (v,), 64, False, t))
             e = self.emit(E('boxed', (e,), 64, False, prim('object')))
+        elif role == 'assignable' and arg[0].op == 'klass' and arg[1].op == 'objklass':
+            e = zx(E('is', (real(arg[1].a[0]),), 1, False, arg[0].t), 64)
+        elif role == 'isinst' and arg[1].op == 'klass' and arg[0].op == 'cast' and arg[0].t == arg[1].t:
+            e = arg[0]
         elif role == 'isinst' and arg[1].op == 'klass':
             e = self.emit(E('as', (arg[0],), 64, False, arg[1].t if not arg[1].t.value else prim('object')))
             if arg[1].t.value:
@@ -2292,10 +2412,13 @@ class Lifter:
             return self.exchange(arg, a)
         elif role == 'raise':
             e = arg[0]
-            if e.t is None:
+            if e.t is None or not self.s.derives(e.t, Type('def', 'System.Exception', self.p.find['System.Exception'])):
                 raise Unknown(f'raising something unknown ({e.op})')
             self.b.term = ('throw', e)
             self.emit(E('throw', (e,), 0))
+            return None
+        elif self.r.ends_here(a) and self.r.error(a) in self.p.find:
+            self.b.term = ('fail', self.r.error(a))
             return None
         else:
             return self.helper(a)
@@ -2319,6 +2442,99 @@ class Lifter:
         self.clobber()
         self.b.defs[self.conv.result[0]] = e
         return e
+
+    # ---- try blocks --------------------------------------------------------------------------------
+    def special(self, b):
+        """The block before a try block, and the one where its exceptions arrive."""
+        kind, t = b.kind
+        if kind == 'try':
+            b.term = ('try', t.first, t.hand)
+            return
+        e = self.emit(E('caught', (t,), 64, False, Type('def', 'System.Exception', self.p.find['System.Exception'])))
+        b.defs['flags'] = E('undef', 'flags')
+        for r in self.volatile:
+            for v in [f'{r}.{n}' for n in range(4)] if r.startswith('xmm') else [r]:
+                b.defs[v] = E('undef', r, self.width(v))
+        sp = real(self.get('rsp', t.begin))
+        if sp.op != 'sp':
+            raise Unknown('a stack of unknown depth')
+        if self.guard.parts:                                              # the handler is a function of its own that is told where the method's stack is
+            t.frame = sp.a
+            b.defs['rdx'] = sp
+            b.defs['rsp'] = E('sp', -(1 << 24) * (self.trys.index(t) + 1) - 8)
+            if t.spot is not None:
+                w = E('wrapper', (e,), 64)
+                b.defs[('s', sp.a + t.spot)], b.defs[('s', sp.a + t.spot + 4)] = low(w), high(w)
+        else:
+            b.defs['rsp'] = sp
+            b.defs['rax'], b.defs['rdx'] = E('flying', (e,), 64), const(1)
+        b.term = ('landing', list(b.next)) if len(b.next) > 1 else ('jump', b.next[0])
+
+    def thrown(self, t, v):
+        """What a variable holds when an exception arrives: the same as before the try block, unless something in it was written since."""
+        if isinstance(v, tuple):
+            if (id(t), v) in self.moved:
+                return E('lost', v, 32)
+            self.kept.append((t, v))
+        elif any(v.split('.')[0] in q.writes for q in t.body if not q.part and not (q.kind and q.kind[0] == 'hand')):
+            return E('lost', v, self.width(v))
+        return self.get(v, t.begin)
+
+    def go_on(self):
+        """The end of a handler that is a function of its own: it says where the method goes on."""
+        t, v = self.b.part, real(self.get('rax'))
+        if t.back:
+            v = tr(v, 32)
+            if isc(v):
+                if v.a >= len(t.back):
+                    raise Unknown('a handler that goes on nowhere')
+                self.b.term = ('jump', next(n for n in self.b.next if n.at == t.back[v.a]))
+            elif len(t.back) == 2:
+                self.b.term = ('if', compare('eq', v, const(0, 32)), *self.b.next)
+        if self.b.term is None:
+            raise Unknown('a handler that goes on nowhere')
+        for r in ('rbx', 'rbp', 'rsi', 'rdi', 'r12', 'r13', 'r14', 'r15', *(f'xmm{n}' for n in range(6, 16))):
+            for x in [f'{r}.{n}' for n in range(4)] if r.startswith('xmm') else [r]:
+                self.b.defs[x] = self.get(x, t.hand)
+        self.b.defs['rsp'] = E('sp', t.frame)
+        self.clobber()
+
+    def unwinder(self, a, role):
+        """The C++ library's part in try blocks."""
+        if self.guard.parts:
+            if role:
+                return False
+            x, y = (real(self.get(r)) for r in self.conv.ints[:2])
+            if x.op == 'sp' and self.follow(a):                          # the pile of exceptions being handled
+                self.kept_aside()
+                return True
+            if not self.b.part or x.op != 'sp' or y.op != 'const' or not y.a or real(self.stack_load(x.a, 8)).op != 'caught':
+                return False
+            self.b.term = ('rethrow',)
+            return True
+        name, x = self.r.name(a), real(self.get(self.conv.ints[0]))
+        if name == guards.CATCH and x.op == 'flying':
+            self.clobber()
+            self.b.defs['rax'] = E('wrapper', x.a, 64)
+        elif name in guards.DONE:
+            self.clobber()
+        elif name == '__cxa_allocate_exception':
+            self.clobber()
+            self.b.defs['rax'] = self.fresh = E('thrown', (), 64)
+        elif role is None and self.r.ends_here(a) and self.r.error(a) is None and x.t is not None and self.s.reference(x.t):
+            self.runtime('raise', a)
+        elif name == '__cxa_rethrow' or name == '__cxa_throw' and x.op == 'thrown':
+            self.b.term = ('rethrow',)
+        else:
+            return False
+        return True
+
+    def kept_aside(self):
+        """After a small function was done in place: what it returned stays, the rest of the changeable registers is gone."""
+        got = self.b.defs.get(self.conv.result[0])
+        self.clobber()
+        if got is not None:
+            self.b.defs[self.conv.result[0]] = got
 
     # ---- start and end of the method ---------------------------------------------------------------
     def enter(self, b):
@@ -2409,8 +2625,18 @@ class Lifter:
         last = max(used, key=lambda q: order[id(q)], default=e)
         home = {id(q): c for c, q in rows}
         n = E('newobj', (k, t, tuple(args)), 64, False, t)
-        n.block, n.seq = home[id(last)], last.seq
-        n.block.stmts[n.block.stmts.index(last)] = n
+        early = next((q for _, q in rows[:order[id(last)]] if q is not e and q is not begin and not any(q is u for u in used) and self.mentions(q, e)), None)
+        if early is not None:                                       # fields that were filled before the constructor was done
+            if any(self.mentions(E('make', tuple(args)), q) for _, q in rows[order[id(early)]:]) or any(
+                    q.op == 'store' and not any(q is u for u in used) and any(u.op == 'store' and u.a[3] == q.a[3] and order[id(u)] > i for u in used)
+                    for i, (_, q) in enumerate(rows[:order[id(last)]]) if self.mentions(q, e)):
+                raise Unknown('a constructor folded into its caller')
+            n.block, n.seq = home[id(early)], early.seq
+            n.block.stmts.insert(n.block.stmts.index(early), n)
+            home[id(last)].stmts.remove(last)
+        else:
+            n.block, n.seq = home[id(last)], last.seq
+            n.block.stmts[n.block.stmts.index(last)] = n
         for q in [*used, e, begin]:
             if q is not None and q is not last and q in home[id(q)].stmts:
                 home[id(q)].stmts.remove(q)

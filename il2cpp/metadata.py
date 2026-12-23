@@ -268,6 +268,8 @@ class Library:
                     self.writes.append((va, ms))
             elif kind == 2:
                 dynamic = (off, fs)
+            elif kind == 0x6474e550:                                        # an index of all functions, for exceptions to find their way
+                self.frames_at = va
         self.unwind = []
         if not dynamic:
             return
@@ -424,6 +426,16 @@ class Library:
 
     def writable(self, address):
         return any(a <= address < a + n for a, n in self.writes)
+
+    @functools.cached_property
+    def frames(self):
+        """Where functions start and end and what they do about exceptions, in ELF libraries."""
+        from guards import Frames
+        at = getattr(self, 'frames_at', None)
+        try:
+            return Frames(self, at) if at else None
+        except (KeyError, struct.error):
+            return None
 
     def inside(self, address, executable=None):
         return any(va <= address < va + n and (executable is None or x == executable) for va, n, _, x in self.segments)

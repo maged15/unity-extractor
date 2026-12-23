@@ -249,6 +249,8 @@ class Program:
             if k >= 0 and self.runs[k][0] <= a < self.runs[k][1]:
                 return self.runs[k][1]
             after = self.runs[k + 1][0] if k + 1 < len(self.runs) else a + 0x4000
+        elif self.l.frames and (row := self.l.frames.around(a)):
+            return row[1]
         else:
             after = 1 << 62 if self.at_code.get(a) else a + 0x4000             # methods end where the next one starts; others say nothing
         k = bisect.bisect_right(self.starts, a)

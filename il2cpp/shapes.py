@@ -5,6 +5,7 @@ from assembly import FULL
 from program import Type, prim
 
 BYTES = {'bool': 1, 'char': 2, 'sbyte': 1, 'byte': 1, 'short': 2, 'ushort': 2, 'int': 4, 'uint': 4, 'long': 8, 'ulong': 8, 'float': 4, 'double': 8}
+NULL, RANGE, CAST = 'System.NullReferenceException', 'System.IndexOutOfRangeException', 'System.InvalidCastException'
 SIGNED = {'sbyte', 'short', 'int', 'long'}
 REGULAR = {'System.Boolean': 'bool', 'System.Char': 'char', 'System.SByte': 'sbyte', 'System.Byte': 'byte', 'System.Int16': 'short', 'System.UInt16': 'ushort', 'System.Int32': 'int', 'System.UInt32': 'uint',
            'System.Int64': 'long', 'System.UInt64': 'ulong', 'System.Single': 'float', 'System.Double': 'double', 'System.String': 'string', 'System.Object': 'object', 'System.IntPtr': 'System.IntPtr', 'System.UIntPtr': 'System.UIntPtr'}

@@ -1,0 +1,416 @@
+"""Try blocks: what a library notes down about exceptions, and which pieces of a method's code they guard."""
+import bisect, struct
+
+from shapes import Unknown
+
+CATCH = '__cxa_begin_catch'
+DONE = {'__cxa_end_catch', '__cxa_free_exception'}
+AGAIN = {'__cxa_throw', '__cxa_rethrow'}
+
+
+class Try:
+    """One try block and the one C++ handler it has: Il2Cpp catches everything and looks at the type itself."""
+    def __init__(self, entries, low=0, high=0, back=(), spot=None):
+        self.entries, self.low, self.high, self.back, self.spot = entries, low, high, back, spot
+        self.up = None                                                  # the try block around it, where the tables tell
+        self.begin = self.hand = self.first = None                      # blocks: before it, where exceptions arrive, its first
+        self.body = set()
+
+
+class Data:
+    """Reads one value after another."""
+    def __init__(self, l, a):
+        self.l, self.a = l, a
+
+    def take(self, code):
+        n = struct.calcsize(code)
+        v = struct.unpack(code, bytes(self.l.bytes(self.a, n)))[0]
+        self.a += n
+        return v
+
+    def small(self):
+        """Microsoft's packed numbers: the low bits of the first byte say how many follow."""
+        b = self.take('<B')
+        for n, (mark, bits) in enumerate(((0, 1), (1, 2), (3, 3), (7, 4))):
+            if b & (1 << bits) - 1 == mark:
+                for k in range(n):
+                    b |= self.take('<B') << 8 * (k + 1)
+                return b >> bits
+        return self.take('<I')
+
+    def leb(self, signed=False):
+        v = n = 0
+        while True:
+            b = self.take('<B')
+            v |= (b & 0x7f) << n
+            n += 7
+            if not b & 0x80:
+                return v - (1 << n) if signed and b & 0x40 else v
+
+    def pointer(self, form, base=0):
+        """A pointer in the form the DWARF tables name."""
+        if form == 0xff:
+            return None
+        at = self.a
+        v = {0: lambda: self.take('<Q' if self.l.wide else '<I'), 1: self.leb, 2: lambda: self.take('<H'), 3: lambda: self.take('<I'), 4: lambda: self.take('<Q'),
+             9: lambda: self.leb(True), 10: lambda: self.take('<h'), 11: lambda: self.take('<i'), 12: lambda: self.take('<q')}[form & 15]()
+        if not v:
+            return 0
+        return v + {0: 0, 0x10: at, 0x30: base}[form & 0x70]
+
+
+class Frames:
+    """Where the functions of an ELF library start and end, and their exception tables, from .eh_frame."""
+    def __init__(self, l, a):
+        self.l, self.starts, self.rows, self.kinds = l, [], [], {}
+        d = Data(l, a)
+        version, first, count, table = (d.take('<B') for _ in range(4))
+        if version != 1 or table != 0x3b or count == 0xff:
+            return
+        d.pointer(first, a)
+        n = d.pointer(count, a)
+        raw = bytes(l.bytes(d.a, 8 * n))
+        for start, row in struct.iter_unpack('<ii', raw):
+            self.starts.append(a + start)
+            self.rows.append(a + row)
+
+    def kind(self, a):
+        """(form of addresses, form of the table's address) that the records of one kind use."""
+        if a not in self.kinds:
+            d = Data(self.l, a + 8)
+            d.take('<B')
+            text = ''
+            while (c := d.take('<B')):
+                text += chr(c)
+            d.leb(), d.leb(True), d.leb()
+            place, table = 0, 0xff
+            if text[:1] == 'z':
+                d.leb()
+                for c in text[1:]:
+                    if c == 'P':
+                        d.pointer(d.take('<B') & 0x7f)
+                    elif c == 'L':
+                        table = d.take('<B')
+                    elif c == 'R':
+                        place = d.take('<B')
+            self.kinds[a] = place, table
+        return self.kinds[a]
+
+    def around(self, a):
+        """(start, end, exception table) of the function an address lies in."""
+        k = bisect.bisect_right(self.starts, a) - 1
+        if k < 0:
+            return None
+        d = Data(self.l, self.rows[k])
+        d.take('<I')
+        at = d.a
+        place, table = self.kind(at - d.take('<I'))
+        start = d.pointer(place)
+        size = d.pointer(place & 15)
+        d.leb()
+        notes = d.pointer(table & 0x7f) if table != 0xff else None
+        return (start, start + size, notes or None) if start <= a < start + size else None
+
+
+class Guard:
+    """The try blocks of one function."""
+    code, decided, refused, parts = (), {}, (), {}
+
+    def chain(self, pc):
+        """The try blocks around a call, innermost first; None for a call that cannot raise anything."""
+        t, out = self.inner(pc), []
+        if t is None:
+            return None
+        while t and t not in out:
+            out.append(t)
+            t = t.up
+        return tuple(out)
+
+
+class Microsoft(Guard):
+    def __init__(self, l, runner, a):
+        self.l, self.tries, self.at, self.states, self.parts = l, [], [], [], {}
+        table = l.handlers[a][1]
+        try:
+            old = Data(l, table).take('<I') & 0x1fffffff in (0x19930520, 0x19930521, 0x19930522)
+            rows = self.older(table) if old else self.newer(table, a)
+        except (KeyError, struct.error, IndexError):
+            raise Unknown('exception handlers of another kind') from None
+        if self.at != sorted(self.at) or not all(-1 <= s < 1 << 16 for s in self.states):
+            raise Unknown('exception handlers of another kind')
+        for low, high, handlers in rows:
+            if len(handlers) != 1 or not handlers[0][0]:
+                raise Unknown('several C++ handlers for one try block')
+            _, spot, part, back = handlers[0]
+            t = Try([part], low, high, back, spot)
+            self.tries.append(t)
+        for t in self.tries:
+            around = [u for u in self.tries if u is not t and u.low <= t.low and t.high <= u.high and (u.low, u.high) != (t.low, t.high)]
+            t.up = min(around, key=lambda u: u.high - u.low, default=None)
+            body = runner.code(t.entries[0])
+            self.code = [*self.code, *body]
+            self.parts.update((c[0], t) for c in body)
+
+    def newer(self, table, a):
+        d = Data(self.l, table)
+        head = d.take('<B')
+        if head & 3:
+            raise Unknown('a function whose exception tables are in parts')
+        if head & 4:
+            d.small()
+        if head & 8:
+            d.take('<i')
+        tries = self.l.base + d.take('<i') if head & 16 else 0
+        d, start = Data(self.l, self.l.base + d.take('<i')), a
+        for _ in range(d.small()):
+            a += d.small()
+            self.at.append(a)
+            self.states.append(d.small() - 1)
+        rows = []
+        if tries:
+            d = Data(self.l, tries)
+            for _ in range(d.small()):
+                low, high, _ = d.small(), d.small(), d.small()
+                h, handlers = Data(self.l, self.l.base + d.take('<i')), []
+                for _ in range(h.small()):
+                    b = h.take('<B')
+                    if b & 1:
+                        h.small()
+                    kind = h.take('<i') if b & 2 else 0
+                    spot = h.small() if b & 4 else None
+                    part = self.l.base + h.take('<i')
+                    handlers.append((kind, spot, part, [self.l.base + h.take('<i') if b & 8 else start + h.small() for _ in range(b >> 4 & 3)]))
+                rows.append((low, high, handlers))
+        return rows
+
+    def older(self, table):
+        _, _, _, count, tries, n, places = struct.unpack('<7I', bytes(self.l.bytes(table, 28)))
+        for k in range(n):
+            at, state = struct.unpack('<Ii', bytes(self.l.bytes(self.l.base + places + 8 * k, 8)))
+            self.at.append(self.l.base + at)
+            self.states.append(state)
+        rows = []
+        for k in range(count):
+            low, high, _, n, where = struct.unpack('<iiiiI', bytes(self.l.bytes(self.l.base + tries + 20 * k, 20)))
+            handlers = [struct.unpack('<IIiII', bytes(self.l.bytes(self.l.base + where + 20 * j, 20))) for j in range(n)]
+            rows.append((low, high, [(kind, spot or None, self.l.base + part, None) for _, kind, spot, part, _ in handlers]))
+        return rows
+
+    def inner(self, pc):
+        if pc in self.parts:                                            # an exception in a handler belongs to what is around its try block
+            return self.parts[pc].up or False
+        k = bisect.bisect_right(self.at, pc) - 1
+        s = self.states[k] if k >= 0 else -1
+        return min((t for t in self.tries if t.low <= s <= t.high), key=lambda t: t.high - t.low, default=False)
+
+    def begins(self, code, first, i):
+        """Where the code that a call's try block guards begins."""
+        c = self.chain(code[i][0])
+        return next(j for j in range(first, i + 1) if self.chain(code[j][0]) == c)
+
+
+class Itanium(Guard):
+    """Every call that may raise something is listed with the place where its exceptions arrive."""
+    def __init__(self, l, runner, a, table):
+        self.tries, self.at, self.rows, self.decided, self.refused, self.name = [], [], [], {}, [], runner.name
+        d = Data(l, table)
+        base = d.pointer(d.take('<B')) or a
+        kinds = d.take('<B')
+        types = d.leb() if kinds != 0xff else 0
+        types += d.a
+        wide = {2: 2, 3: 4, 10: 2, 11: 4}.get(kinds & 15, 8 if l.wide else 4)
+        form = d.take('<B')
+        end = d.leb()
+        end += d.a
+        while d.a < end:
+            start, size, place, action = d.pointer(form) or 0, d.pointer(form) or 0, d.pointer(form) or 0, d.leb()
+            catches = False
+            if action:
+                q = Data(l, end + action - 1)
+                for _ in range(64):
+                    kind = q.leb(True)
+                    at = q.a
+                    step = q.leb(True)
+                    catches = catches or kind > 0 and any(l.bytes(types - kind * wide, wide))       # no type: whatever comes ends the program
+                    if not step:
+                        break
+                    q.a = at + step
+            self.at.append(a + start)
+            self.rows.append((a + start + size, base + place if place else None, catches))
+        self.landing = {}
+
+    def arrive(self, code, at):
+        """Follow every landing place to where C++ takes the exception; those that meet belong to one try block."""
+        homes = {}
+        for place in dict.fromkeys(p for _, p, catches in self.rows if p and catches):
+            pc, held, seen = place, {'edx', 'rdx'}, set()
+            while True:
+                if pc not in at or pc in seen:
+                    raise Unknown('a landing place of another shape')
+                seen.add(pc)
+                i = at[pc]
+                _, size, op, args = code[i]
+                a = args.split(', ') if args else []
+                if op == 'mov' and a[1] in held:
+                    held.add(a[0])
+                elif op == 'jmp' and args.startswith('0x'):
+                    pc = int(args, 16)
+                    continue
+                elif op == 'cmp' and a[0].replace('dword ptr ', '') in {h.replace('dword ptr ', '') for h in held}:
+                    j = i + 1
+                    while code[j][2] in ('mov', 'lea', 'nop'):
+                        j += 1
+                    if code[j][2] not in ('je', 'jne'):
+                        raise Unknown('a landing place of another shape')
+                    after, to = code[j][0] + code[j][1], int(code[j][3], 16)
+                    yes, no = (to, after) if code[j][2] == 'je' else (after, to)
+                    self.decided[code[j][0]] = yes
+                    self.refused.append(no)
+                    for k in range(i + 1, j):
+                        seen.add(code[k][0])
+                    pc = yes
+                    continue
+                elif op == 'call':
+                    name = self.name(int(args, 16)) if args.startswith('0x') else None
+                    if name == CATCH:
+                        break
+                    if name not in DONE:
+                        raise Unknown('a landing place of another shape')
+                elif op in ('ret', 'ud2') or op[0] == 'j':
+                    raise Unknown('a landing place of another shape')
+                pc += size
+            if pc not in homes:
+                homes[pc] = Try([])
+                self.tries.append(homes[pc])
+            homes[pc].entries.append(place)
+            homes[pc].low = pc
+            self.landing[place] = homes[pc]
+
+    def inner(self, pc):
+        k = bisect.bisect_right(self.at, pc) - 1
+        if k < 0 or pc >= self.rows[k][0]:
+            return None
+        return self.landing.get(self.rows[k][1]) or False
+
+    def begins(self, code, first, i):
+        return i
+
+
+def of(l, runner, a):
+    """What is known about the exceptions of the function at an address; None without a try block."""
+    if l.windows:
+        if a not in l.handlers:
+            return None
+        g = Microsoft(l, runner, a)
+        return g if g.tries else None
+    if l.frames is None:
+        return None
+    row = l.frames.around(a)
+    if not row or not row[2]:
+        return None
+    g = Itanium(l, runner, row[0], row[2])
+    return g if any(p and catches for _, p, catches in g.rows) else None
+
+
+# ---- which blocks a try block consists of -----------------------------------------------------------
+def dominators(first, blocks, follow=lambda b: b.next):
+    """{block: the last one that every way to it goes through}."""
+    order, seen, stack = [], {first}, [(first, iter(follow(first)))]
+    while stack:
+        b, it = stack[-1]
+        n = next(it, None)
+        if n is None:
+            order.append(b)
+            stack.pop()
+        elif n not in seen:
+            seen.add(n)
+            stack.append((n, iter(follow(n))))
+    order.reverse()
+    at = {b: i for i, b in enumerate(order)}
+    preds = {b: [] for b in order}
+    for b in order:
+        for n in follow(b):
+            preds[n].append(b)
+    up = {first: first}
+
+    def meet(x, y):
+        while x is not y:
+            while at[x] > at[y]:
+                x = up[x]
+            while at[y] > at[x]:
+                y = up[y]
+        return x
+    again = True
+    while again:
+        again = False
+        for b in order[1:]:
+            u = None
+            for q in preds[b]:
+                if q in up:
+                    u = q if u is None else meet(u, q)
+            if up.get(b) is not u:
+                up[b], again = u, True
+    return up, preds, meet, at
+
+
+def turns(t, d, body, preds, up, chains, done):
+    """What leads back to the first block: a loop inside the try block, unless its handler goes on in the loop as well."""
+    loop, todo = {d}, []
+    for q in preds[d]:
+        b = q
+        while b is not d and up[b] is not b:
+            b = up[b]
+        if b is d:
+            todo.append(q)
+    while todo:
+        b = todo.pop()
+        if b not in loop:
+            loop.add(b)
+            todo += preds[b]
+    more = loop - body
+    if not more and loop == {d} or any(chains.get(b) is not None and t not in chains[b] for b in more):
+        return set()
+    seen, todo = set(), list(t.entries_at)
+    while todo:                                                       # only the handler's own code
+        b = todo.pop()
+        if b in loop:
+            return set()
+        if b not in seen and b not in up:
+            seen.add(b)
+            todo += b.next
+    return more
+
+
+def region(t, wanted, first, blocks, chains, done):
+    """The blocks from the first one a try block needs to all the others, with whole try blocks inside it."""
+    up, preds, meet, at = dominators(first, blocks)
+    wanted = {b for b in wanted if b in up}
+    if not wanted:
+        return None
+    for _ in range(50):
+        d = None
+        for b in wanted:
+            d = b if d is None else meet(d, b)
+        for u in done:
+            if d in u.body or d is u.hand:
+                d = u.begin
+        body, todo = {d}, [b for b in wanted]
+        while todo:
+            b = todo.pop()
+            if b not in body:
+                body.add(b)
+                todo += preds[b]
+        more = set()
+        for u in done:
+            if u.begin in body or u.body & body:
+                more |= ({u.begin, u.hand} | u.body) - body
+        if not more and d in body:
+            more = turns(t, d, body, preds, up, chains, done)
+            if not more:
+                break
+        wanted |= more | {d}
+    else:
+        raise Unknown('try blocks that cross each other')
+    if any(chains.get(b) == () for b in body):
+        raise Unknown('a try block mixed with other code')
+    return d, body

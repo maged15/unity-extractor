@@ -545,14 +545,16 @@ def select(c, x, y):
 
 # ---- control flow --------------------------------------------------------------------------------
 class Block:
-    __slots__ = ('at', 'code', 'next', 'preds', 'end', 'defs', 'waiting', 'done', 'stmts', 'live', 'loop', 'writes', 'index', 'term', 'depth', 'dead', 'up', 'sure')
+    __slots__ = ('at', 'code', 'next', 'preds', 'end', 'defs', 'waiting', 'done', 'stmts', 'live', 'loop', 'writes', 'index', 'term', 'depth', 'dead', 'up', 'sure', 'kind', 'part', 'check')
 
     def __init__(self, at):
         self.at, self.code, self.next, self.preds, self.end = at, [], [], [], None
+        self.kind = self.part = None                                        # ('try' or 'hand', try block); the try block whose handler this code is
         self.reset()
 
     def reset(self):
         self.defs, self.waiting, self.done, self.stmts, self.live, self.term, self.dead, self.sure = {}, {}, False, [], set(), None, set(), []
+        self.check = None                                                   # (condition, error): the check at its end
 
     def __repr__(self):
         return f'<{self.at:x}>'
