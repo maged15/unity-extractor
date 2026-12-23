@@ -1,12 +1,15 @@
-"""Arrays of several dimensions taken out of an assembly's signatures, for the layout generator only.
+"""What Unity does not save, hidden from the layout generator in an assembly's bytes (nothing on disk is changed).
 
 Unity saves T[] and List<T>, never float[,]; the generator lays such a field out as one float and misreads all that follows.
 It does know that arrays of arrays are not saved, so each float[,] in a field's (or generic base class's) signature is
-rewritten, in the same number of bytes, as float[][]...[]. Nothing on disk is changed.
+rewritten, in the same number of bytes, as float[][]...[]. Nor does Unity save IntPtr and UIntPtr, which the
+generator takes for numbers of their own: such a field is marked [NonSerialized].
 """
 import struct
 
 ARRAY, SZARRAY = 0x14, 0x1D
+POINTER_SIZED = (0x18, 0x19)                                    # IntPtr, UIntPtr
+NOT_SERIALIZED = 0x80                                           # a bit of a field's flags
 # the columns of the metadata tables up to TypeSpec: 2/4 are fixed, 'S' 'G' 'B' heaps, int a table, str a coded index
 TABLES = {0: '2SGGG', 1: ('R', 'S', 'S'), 2: ('4', 'S', 'S', 'D', 4, 6), 3: (4,), 4: '2SB', 5: (6,), 6: ('4', '2', '2', 'S', 'B', 8), 7: (8,), 8: '22S', 9: (2, 'D'), 10: ('M', 'S', 'B'),
           11: ('2', 'C', 'B'), 12: ('A', 'T', 'B'), 13: ('F', 'B'), 14: ('2', 'P', 'B'), 15: ('2', '4', 2), 16: ('4', 4), 17: ('B',), 18: (2, 20), 19: (20,),
@@ -56,8 +59,23 @@ def flatten(sig, at):
     return end
 
 
+def pointer_sized(sig):
+    """True for a field signature of IntPtr or UIntPtr, or of an array or List of them."""
+    at = 1
+    while at < len(sig) and sig[at] in (0x1F, 0x20):
+        at = number(sig, at + 1)[1]
+    if sig[at] == SZARRAY:
+        at += 1
+    elif sig[at] == 0x15:                                       # Name<one argument>
+        at = number(sig, at + 2)[1]
+        count, at = number(sig, at)
+        if count != 1:
+            return False
+    return sig[at] in POINTER_SIZED
+
+
 def blobs(data):
-    """Where in the file the signatures of fields and type specifications are: [(start, length, is a field)]."""
+    """Where in the file the signatures of fields and type specifications are: [(start, length, where a field's flags are)]."""
     u2, u4 = lambda o: struct.unpack_from('<H', data, o)[0], lambda o: struct.unpack_from('<I', data, o)[0]
     pe = u4(0x3C)
     optional = pe + 24
@@ -108,18 +126,20 @@ def blobs(data):
         if t in (4, 27):
             offset, size = sum(widths[:-1]), widths[-1]
             for i in range(rows[t]):
-                b = heap + int.from_bytes(data[at + i * sum(widths) + offset:][:size], 'little')
-                length, start = number(data, b)
-                out.append((start, length, t == 4))
+                row = at + i * sum(widths)
+                length, start = number(data, heap + int.from_bytes(data[row + offset:row + offset + size], 'little'))
+                out.append((start, length, row if t == 4 else None))
         at += rows[t] * sum(widths)
     return out
 
 
-def without_multi_arrays(dll):
-    """The assembly's bytes with every array of several dimensions turned into one that no layout holds either."""
+def saved_only(dll):
+    """The assembly's bytes with what Unity does not save made into what the generator leaves out."""
     out = bytearray(dll)
-    for start, length, field in blobs(dll):
+    for start, length, flags in blobs(dll):
         sig = bytearray(dll[start:start + length])
-        flatten(sig, 1 if field else 0)
+        flatten(sig, 0 if flags is None else 1)
         out[start:start + length] = sig
+        if flags is not None and pointer_sized(sig):
+            out[flags] |= NOT_SERIALIZED
     return bytes(out)

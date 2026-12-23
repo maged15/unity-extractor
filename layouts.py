@@ -3,7 +3,7 @@
 TypeTreeGeneratorAPI builds a class's layout from the game's assemblies, with four mistakes that make
 UnityPy misread real objects, or nothing at all:
   - its wrapper sends and reads names as ASCII, so a class or field in another script fails;
-  - a float[,] field is laid out as a float, though Unity does not save arrays of several dimensions
+  - a float[,] field is laid out as a float and an IntPtr as a type of its own, though Unity saves neither
     (signatures.py takes them out of the assemblies before the library reads them);
   - a string[] / List<string> field is typed "string" instead of a vector, so the reader takes the
     array for one string and loses everything after it (WeaponAudio, Rewired joystick maps, ...);
@@ -24,7 +24,7 @@ ALIGN = 0x4000
 class ShippedLayouts(TypeTreeGenerator):
     def load_dll(self, dll):
         try:
-            dll = signatures.without_multi_arrays(dll)
+            dll = signatures.saved_only(dll)
         except (ValueError, KeyError, IndexError, struct.error):     # not an assembly as expected: the library gets it as it is
             pass
         super().load_dll(dll)

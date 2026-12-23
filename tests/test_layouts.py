@@ -46,10 +46,16 @@ class ArraysOfSeveralDimensions(unittest.TestCase):
                   bytes([FIELD, 0x15, 0x12, 5, 1]) + MULTI]                 # List<float[,]>
         specs = [bytes([0x15, 0x12, 9, 2, 0x08]) + MULTI]                   # a base class Name<int, float[,]>
         old = assembly(fields, specs)
-        new = signatures.without_multi_arrays(old)
+        new = signatures.saved_only(old)
         self.assertEqual(len(new), len(old))
         self.assertEqual(new, assembly([bytes([FIELD]) + JAGGED, fields[1], fields[2], bytes([FIELD, 0x15, 0x12, 5, 1]) + JAGGED],
                                        [bytes([0x15, 0x12, 9, 2, 0x08]) + JAGGED]))
+
+    def test_pointer_sized_fields_are_marked_as_not_saved(self):
+        old = assembly([bytes([FIELD, 0x18]), bytes([FIELD, 0x1D, 0x19]), bytes([FIELD, 0x15, 0x12, 5, 1, 0x18]), bytes([FIELD, R4])], [])
+        new = signatures.saved_only(old)
+        self.assertEqual([new[row] & 0x80 for _, _, row in signatures.blobs(old)], [0x80, 0x80, 0x80, 0])
+        self.assertEqual(sum(a != b for a, b in zip(old, new)), 3)
 
     def test_an_element_that_is_an_array_itself(self):
         sig = bytearray([FIELD, 0x14, 0x14, R4, 2, 0, 0, 2, 0, 0])
