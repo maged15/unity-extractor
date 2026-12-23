@@ -435,7 +435,7 @@ class Scripts:
             if d:
                 version, licence = found.about(d)
                 self.fate[a], self.why[a] = 'original', '; '.join(notes)
-                self.libraries[a] = {'release': d.release, 'version': version, 'licence file': licence}
+                self.libraries[a] = {'release': d.release, 'version': version, 'licence file': licence, **found.details.get(a, {})}
                 self.log(f'scripts: {a} from {d.release}' + (f', version {version}' if version else '') + ('' if licence else ', no licence file found'))
             else:
                 refused[a] = problem

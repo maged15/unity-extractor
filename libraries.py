@@ -2,9 +2,11 @@
 
 A release (.unitypackage, .zip or folder) is read, every assembly definition in it that names one of the game's third-party
 assemblies is compiled against the game's assemblies, and the result is compared with the shipped assembly: types, fields,
-signatures, constants and, where the shipped method has a body, what that body does. Only what passes is replaced.
+signatures, constants and, where the shipped method has a body, what that body does. Only what passes is replaced, and what
+could not be decided is named in the report: a match is evidence, not proof.
 """
 import collections, json, os, re, shutil, subprocess, tarfile, zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
 import project_files as pf
@@ -17,6 +19,8 @@ MADE = re.compile(r'(^|[./+])\'?<|^<|__JobReflectionRegistrationOutput|^UnitySou
                   r'^System\.Runtime\.CompilerServices\.\w+Attribute$')
 UNREAD = 'Not recovered from Il2Cpp'
 IMPLICIT = {'ToString', 'Equals', 'GetHashCode', 'Dispose'}       # virtual methods of the framework, which code calls without naming them
+INLINABLE = 32        # instructions up to which a compiler to machine code is taken to put a method into any caller
+CONDITIONAL = {'System.Diagnostics.ConditionalAttribute'}
 TOKEN = re.compile(r"'(?:\\.|[^'])*'|[^\s']+")
 
 
@@ -37,10 +41,12 @@ def plain(text):
 
 
 class Method:
-    __slots__ = ('name', 'sig', 'flags', 'atoms', 'calls', 'unread', 'body', 'returns')
+    __slots__ = ('name', 'sig', 'flags', 'atoms', 'calls', 'unread', 'body', 'returns', 'size', 'attributes', 'number', 'sinks')
 
     def __init__(self, name, sig, flags):
-        self.name, self.sig, self.flags, self.atoms, self.calls, self.unread, self.body, self.returns = name, sig, flags, set(), set(), False, False, False
+        self.name, self.sig, self.flags, self.atoms, self.calls, self.unread, self.body, self.returns, self.size = name, sig, flags, set(), set(), False, False, False, 0
+        self.attributes = set()
+        self.number, self.sinks = None, set()                  # the number just loaded; (where a number went to, the number)
 
 
 class Type:
@@ -155,8 +161,12 @@ def _method(rows):
 def _instruction(method, s):
     m = re.match(r'IL_[0-9a-f]+: (\S+)\s*(.*)$', s)
     if not m:
+        if s.startswith('.custom '):
+            method.attributes.add(plain(s.split('::')[0]).rsplit(' ', 1)[-1])
         return
     method.body = True
+    method.size += 1
+    number, method.number = method.number, None
     method.returns |= m[1] == 'ret'
     op, arg = m[1], m[2]
     if op == 'ldstr':
@@ -167,6 +177,8 @@ def _instruction(method, s):
         t, _, name = plain(arg.rsplit(' ', 1)[-1] if '::' not in arg else arg).rpartition('::')
         method.atoms.add(('field', f'{t.rsplit(" ", 1)[-1]}::{name}'))
         if op.startswith('st'):
+            if number is not None:
+                method.sinks.add((f'{t.rsplit(" ", 1)[-1]}::{name}', number))
             method.atoms.add(('stored', f'{t.rsplit(" ", 1)[-1]}::{name}'))
     elif op in ('call', 'callvirt', 'newobj', 'ldftn', 'ldvirtftn'):
         t = plain(arg)
@@ -176,10 +188,13 @@ def _instruction(method, s):
             name, _, rest = t[at + 2:].partition('(')
             count = 0 if rest.startswith(')') else rest.count(',') + 1
             method.calls.add((owner, name, count))
+            if number is not None and count and not op.startswith('ld'):
+                method.sinks.add((f'{owner}::{name}', number))
     elif op.startswith('ldc.'):
         v = op.split('.', 2)[2] if op.count('.') == 2 and op != 'ldc.i4.s' else arg
         v = '-1' if v in ('m1', 'M1') else v
         method.atoms.add(('number', v))
+        method.number = v
 
 
 # ---- comparison --------------------------------------------------------------------------------
@@ -191,18 +206,29 @@ def real(types):
 class Bodies:
     """What the methods of some assemblies do, with the lambdas and state machines of a method counted as part of it."""
 
-    def __init__(self, assemblies):
-        self.types, self.named, self.mine, self.made = {}, collections.defaultdict(list), {}, {}
+    def __init__(self, assemblies, outside=None):
+        """outside: finds the types of the engine and framework by name, for what a compiler put into the libraries from there."""
+        self.types, self.named, self.mine, self.outside, self.asked = {}, collections.defaultdict(list), {}, outside, set()
+        self.subs = collections.defaultdict(list)
         for types in assemblies:
             for t in types.values():
-                self.types[t.name] = t
-                for m in t.methods:
-                    self.named[(t.name, m.name, len(m.sig[0]))].append(m)
-        subs = collections.defaultdict(list)
-        for t in self.types.values():
-            for above in (t.base, *t.faces):
-                subs[above].append(t.name)
-        self.subs, self.seen = subs, {}
+                self.add(t)
+                for above in (t.base, *t.faces):
+                    self.subs[above].append(t.name)
+        self.library = frozenset(self.types)
+        self.uses = collections.Counter(c for t in self.types.values() for m in t.methods for c in m.calls)
+
+    def add(self, t):
+        self.types[t.name] = t
+        for m in t.methods:
+            self.named[(t.name, m.name, len(m.sig[0]))].append(m)
+
+    def look(self, name):
+        if self.outside and name not in self.types and name not in self.asked:
+            self.asked.add(name)
+            for t in self.outside(name):
+                if t.name not in self.types:
+                    self.add(t)
 
     def own(self, type_name, method, types=None):
         """(strings, numbers and fields of the method itself, [calls]); `types`: where to find its lambdas."""
@@ -231,9 +257,11 @@ class Bodies:
         """The methods a call can end up in: itself, one it inherits, or an override."""
         owner, name, n = call
         t = owner
+        self.look(t)
         while t in self.types and (t, name, n) not in self.named:
             t = self.types[t].base
-        out, todo = list((t, m) for m in self.named.get((t, name, n), ())), list(self.subs.get(owner, ()))
+            self.look(t)
+        out, todo = list((t, m) for m in self.named.get((t, name, n), ())), list(self.subs.get(owner, ())) if owner in self.library else []
         while todo:
             s = todo.pop()
             out += [(s, m) for m in self.named.get((s, name, n), ()) if 'virtual' in m.flags or self.types.get(owner) and self.types[owner].kind == 'interface']
@@ -251,7 +279,7 @@ class Bodies:
 
     def never(self, call):
         """True when a call can only answer false, or never returns: the compiler then drops what depends on it."""
-        found = self.targets(call)
+        found = self.targets(call) if call[0] in self.library else []
         return bool(found) and all(m.body and not m.returns or m.sig[1] == 'bool' and m.atoms == {('number', '0')} and not m.calls for _, m in found)
 
     def built_in_place(self, field):
@@ -268,11 +296,46 @@ class Bodies:
             if call in more:
                 continue
             more.add(call)
-            for t, m in self.targets(call):
+            for t, m in self.targets(call) if call[0] in self.library else ():
                 a, c = self.own(t, m)
                 atoms |= a
                 todo += c
         return atoms, more
+
+    def near(self, calls):
+        """The calls that are likely to show in place of these: what small methods, and those called only once, do, at any depth."""
+        out, todo = set(), list(calls)
+        while todo:
+            call = todo.pop()
+            if call in out:
+                continue
+            out.add(call)
+            for t, m in self.targets(call):
+                if m.size <= INLINABLE or t in self.library and self.uses[(t, m.name, len(m.sig[0]))] == 1:
+                    todo += self.own(t, m)[1]
+        return out
+
+    def vanishes(self, call, have, seen=frozenset()):
+        """None when inlining explains that a call is not in the machine code: everything it calls in turn is among `have`.
+        Otherwise why not: 'outside' for a function of the engine or a plugin, which cannot be put in place, else why it is open."""
+        found = self.targets(call)
+        if not found:
+            return 'not found'
+        for t, m in found:
+            if call in seen:
+                continue
+            if 'virtual' in m.flags or 'abstract' in m.flags:
+                return 'virtual'
+            if not m.body:
+                return 'part of the runtime' if t.startswith('System.') else 'outside'
+            if m.unread:
+                return 'body not recovered'
+            for x in self.own(t, m)[1]:
+                if (x[1], x[2]) not in have:
+                    why = self.vanishes(x, have, seen | {call})
+                    if why:
+                        return why
+        return None
 
 
 def literal(atom):
@@ -287,7 +350,7 @@ def differences(game, built, bodies, exact, woven=None):
     fields and methods of the libraries themselves, are decidable, each looked for through the calls in between."""
     wrong, open_, count = [], collections.defaultdict(list), collections.Counter()
     all_game, all_built, game, built = game, built, real(game), real(built)
-    library = set(bodies.types)
+    library = bodies.library
     for name, t in sorted(game.items()):
         o = built.get(name)
         if o is None:
@@ -373,8 +436,12 @@ def differences(game, built, bodies, exact, woven=None):
                     wrong.append(f'{at}: only the release has {"string" if kind == "string" else "a write to field"} {value}')
                 elif kind == 'string' or kind == 'field' and ours(value):              # a read whose value nothing needs is not compiled
                     open_[kind + 's'].append(f'{at}: {value} only in the release')
-            there = {id(y) for c in oc | o_calls for _, y in bodies.targets(c)}
-            for c in sorted(gc - oc - o_calls):
+                elif kind == 'number':
+                    open_['numbers'].append(f'{at}: {value} only in the release')
+            swapped(at, m, x, oc, bodies, wrong)
+            outside_calls(at, gc, oc, oa, dead, bodies, woven, wrong, open_)
+            there = {id(y) for c in oc | o_calls if c[0] in library for _, y in bodies.targets(c)}
+            for c in sorted(c for c in gc - oc - o_calls if c[0] in library):
                 found = bodies.targets(c)
                 if woven and woven.explains('call', f'{c[0]}::{c[1]}'):
                     count['woven uses'] += 1
@@ -385,6 +452,81 @@ def differences(game, built, bodies, exact, woven=None):
                 elif c[1] not in {y[1] for y in o_calls | oc}:
                     open_['calls'].append(f'{at}: {c[0]}::{c[1]} only in the game')
     return wrong, dict(open_), count
+
+
+def swapped(at, m, x, oc, bodies, wrong):
+    """A number handed straight to one method or field on both sides is not the work of constant folding: refused when the two
+    sides hand it different ones, and nothing the release calls there hands on the game's."""
+    game, release = collections.defaultdict(set), collections.defaultdict(set)
+    for out, sinks in ((game, m.sinks), (release, x.sinks)):
+        for to, value in sinks:
+            out[to].add(value)
+    for to in sorted(game.keys() & release.keys()):
+        if not game[to] & release[to]:
+            inner = {value for c in bodies.near(oc) for _, y in bodies.targets(c) for t, value in y.sinks if t == to}
+            if not game[to] & inner:
+                wrong.append(f'{at}: {to} is given {", ".join(sorted(game[to]))} in the game, {", ".join(sorted(release[to]))} in the release')
+
+
+def outside_calls(at, gc, oc, oa, dead, bodies, woven, wrong, open_):
+    """Calls into the engine and framework that only one side makes: refused unless inlining explains them, else named."""
+    have_release = bodies.near(oc)
+    if woven:
+        have_release |= bodies.near(woven.inlined(have_release, oa)[1])
+    have_game = bodies.near(gc)
+    for side, calls, mine, other in (('game', gc, have_release, have_game), ('release', oc, have_game, have_release)):
+        names = {(c[1], c[2]) for c in mine}                          # by name: machine code goes straight to the override
+        for c in sorted(calls):
+            if c[0] in bodies.library or (c[1], c[2]) in names or c[1] in IMPLICIT:
+                continue
+            if side == 'game' and (woven and woven.explains('call', f'{c[0]}::{c[1]}') or bodies.same_as_inline(bodies.targets(c), oa)):
+                continue
+            why = 'a test that is always false' if side == 'release' and dead else bodies.vanishes(c, names)
+            if why == 'outside':
+                wrong.append(f'{at}: only the {side} calls {c[0]}::{c[1]}')
+            elif why:
+                open_['calls'].append(f'{at}: {c[0]}::{c[1]} only in the {side} ({why})')
+
+
+def shape(m):
+    return 'static' in m.flags, len(m.sig[0]), m.sig[0][:1], m.sig[1] == 'void'
+
+
+def stripped(game, built, bodies, woven, registered):
+    """(members of the release that must be in a build of it and are not, the others the game lacks).
+
+    A build may drop what nothing uses. It cannot drop what the release's own code in the game uses, nor what the code generator
+    refers to: where it has taken every method of one form that a class of the game has, it would have taken the others too."""
+    needed, rest = {}, []
+    game, all_built, built = real(game), built, real(built)
+    for name, t in game.items():
+        o = built.get(name)
+        if o is None:
+            continue
+        have = {(m.name, len(m.sig[0])) for m in t.methods}
+        fields = {f[0] for f in t.fields}
+        forms = collections.defaultdict(list)
+        for m in t.methods:
+            if not m.sig[2]:                                        # a generator does not take generic methods
+                forms[shape(m)].append((name, m.name, len(m.sig[0])) in registered)
+        everywhere = {f for f, taken in forms.items() if f[0] and f[1] and len(taken) >= 3 and all(taken)}
+        gone = {(m.name, len(m.sig[0])) for m in o.methods if not m.name.startswith('<')} - have
+        for m in o.methods:
+            if (m.name, len(m.sig[0])) not in gone:
+                continue
+            if woven and not m.sig[2] and shape(m) in everywhere and not any(a in woven.literals for a in m.attributes):
+                needed[f'{name}::{m.name}'] = 'the code generator takes every method of this form'
+        for x in o.methods:
+            if (x.name, len(x.sig[0])) in gone or x.name.startswith('<'):
+                continue
+            atoms, calls = bodies.own(name, x, all_built)
+            for owner, callee, n in calls:
+                there, source = game.get(owner), built.get(owner)
+                if there and source and not any((m.name, len(m.sig[0])) == (callee, n) for m in there.methods):
+                    if any((m.name, len(m.sig[0])) == (callee, n) and 'virtual' not in m.flags and not m.attributes & CONDITIONAL for m in source.methods):
+                        needed[f'{owner}::{callee}'] = f'{name}::{x.name} calls it'
+        rest += [f'{name}::{m}' for m, _ in gone] + [f'{name}::{f[0]}' for f in o.fields if f[0] not in fields]
+    return needed, sorted(set(rest) - needed.keys())
 
 
 class Woven:
@@ -461,6 +603,31 @@ class Woven:
         name = value.split('::')[-1]
         prop = re.match(r'<(\w+)>k__BackingField$', name)
         return name in self.literals or self.member(name) or bool(prop) and f'get_{prop[1]}' in self.literals
+
+
+# ---- engine and framework ----------------------------------------------------------------------
+
+class Outside:
+    """The types of the engine and framework assemblies, disassembled when first asked for and parsed one by one."""
+
+    def __init__(self, paths, disassemble):
+        self.paths, self.disassemble, self.wanted, self.blocks, self.parsed = paths, disassemble, set(), {}, {}
+
+    def load(self):
+        todo = sorted(a for a in self.wanted if a in self.paths)
+        with ThreadPoolExecutor(4) as ex:
+            for a, text in zip(todo, ex.map(lambda a: self.disassemble(self.paths.pop(a)), todo)):
+                for m in re.finditer(r'^\.class (?!extern).*?^\} // end of class[^\n]*', text, re.M | re.S):
+                    head = re.split(r'\s(?:extends|implements)\s|\n\{', m[0])[0]
+                    self.blocks.setdefault(plain(TOKEN.findall(_no_generics(' '.join(head.split())))[-1]), m[0])
+
+    def __call__(self, name):
+        if self.wanted & self.paths.keys():
+            self.load()
+        top = name.split('/')[0]
+        if top in self.blocks:
+            self.parsed[top] = parse(self.blocks.pop(top)).values()
+        return self.parsed.get(top, ())
 
 
 # ---- releases ----------------------------------------------------------------------------------
@@ -599,8 +766,9 @@ class Originals:
 
     def __init__(self, code, sources):
         """code: the scripts.Scripts of the game."""
-        self.code, self.result, self.built, self.shipped = code, {}, {}, {}
+        self.code, self.result, self.built, self.shipped, self.details = code, {}, {}, {}, {}
         self.releases = {Path(s).name: read(s) for s in sources}
+        self.texts, self.outside = {}, None
         self.editor = code.editor or installed_editor()
         self.definitions = [d for name, files in self.releases.items() for d in definitions(name, files)]
         self.il2cpp = any(UNREAD.encode('utf-16-le') in p.read_bytes() for p in code.managed.glob('*.dll'))
@@ -666,22 +834,77 @@ class Originals:
         return out
 
     def disassemble(self, path):
+        return parse(self.il(path))
+
+    def il(self, path):
         tool = shutil.which('ilspycmd') or str(Path.home() / '.dotnet/tools/ilspycmd')
         r = subprocess.run([tool, '--disable-updatecheck', '-il', str(path)], capture_output=True, text=True, encoding='utf-8', errors='replace',
                            env={**os.environ, 'DOTNET_ROLL_FORWARD': 'Major', 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'})
         if r.returncode or '.class' not in r.stdout:
             raise RuntimeError(f'{path.name} could not be disassembled: {r.stderr.strip()[-120:]}')
-        return parse(r.stdout)
+        return r.stdout
+
+    def outsiders(self):
+        """Where the bodies of engine and framework methods come from. An Il2Cpp build recovered by this tool only declares
+        them, so an editor's are read; without one there are none, and what would need them stays undecided."""
+        if self.outside is None:
+            paths = {p.stem: p for p in self.code.managed.glob('*.dll') if self.code.fate.get(p.stem) != 'own'}
+            if self.il2cpp:
+                e = self.editor
+                full = {p.stem: p for d in ('MonoBleedingEdge/lib/mono/unityjit-win32', 'Managed/UnityEngine') for p in (sorted((e / d).glob('*.dll')) if e else ())}
+                paths = {a: full.get(a, p) for a, p in paths.items() if a in full or not (a == 'mscorlib' or a.startswith(('System', 'UnityEngine')) and self.code.fate.get(a) == 'engine')}
+            self.outside = Outside(paths, self.il)
+        return self.outside
 
     def choose(self, candidates):
-        """{assembly: (definition or None, problem or None, notes)} for every candidate that a release defines."""
+        """{assembly: (definition or None, problem or None, notes)} for every candidate that a release defines.
+
+        Where several releases define the same assemblies, each is tried by itself, and the one that passes for most of
+        them with the fewest open points is taken."""
+        names = collections.defaultdict(set)                     # release -> the candidates it defines
+        for d in self.definitions:
+            if d.name in candidates:
+                names[d.release].add(d.name)
+        groups = []                                              # releases that are alternatives to each other
+        for r in sorted(names):
+            same = [g for g in groups if any(names[r] & names[x] for x in g)]
+            groups = [g for g in groups if g not in same] + [sorted([r, *(x for g in same for x in g)])]
+        everything, chosen, tried = self.definitions, {g[0]: g[0] for g in groups}, {}
+        for g in groups:
+            if len(g) == 1:
+                continue
+            for r in g:
+                chosen[g[0]] = r
+                self.definitions = [d for d in everything if d.release in chosen.values()]
+                result = self.evaluate(candidates)
+                mine = [a for a in result if a in names[r]]
+                passed = [a for a in mine if result[a][0]]
+                tried[r] = len(passed), -sum(self.open_points(a) for a in passed)
+            chosen[g[0]] = max(g, key=lambda r: (tried[r], r))
+        self.definitions = [d for d in everything if d.release in chosen.values()]
+        self.evaluate(candidates)
+        for g in groups:
+            if len(g) > 1:
+                best, others = chosen[g[0]], ', '.join(f'{r}: {tried[r][0]} pass, {-tried[r][1]} open points' for r in g if r != chosen[g[0]])
+                for a in names[best]:
+                    d, problem, notes = self.result.get(a, (None, None, []))
+                    if d:
+                        notes.append(f'taken from {best}: {tried[best][0]} pass, {-tried[best][1]} open points ({others})')
+        return self.result
+
+    def open_points(self, a):
+        return sum(map(len, self.details.get(a, {}).values()))
+
+    def evaluate(self, candidates):
+        """choose() for self.definitions, of which no two have one name."""
+        self.result, self.built, self.details = {}, {}, {}
         found = {}
         for a in candidates:
             here = [d for d in self.definitions if d.name == a]
             if here:
                 found[a] = here[0]
                 if len(here) > 1:
-                    self.result[a] = None, f'{len(here)} releases define it: name only one of them', []
+                    self.result[a] = None, f'{len(here)} definitions of this name in the releases', []
         order_, seen = [], set()
 
         def visit(a):
@@ -693,18 +916,23 @@ class Originals:
                 order_.append(a)
         for a in sorted(found):
             visit(a)
-        originals = {}
+        originals, refs = {}, set()
         for a in order_:
             if a in self.result:
                 continue
             try:
                 out = self.compile(found[a])
-                originals[a] = self.disassemble(out)
-                self.shipped[a] = self.disassemble(self.code.managed / f'{a}.dll')
+                text = self.il(out)
+                originals[a] = parse(text)
+                refs |= set(re.findall(r'\[([A-Za-z_][\w.\-]*)\]', text))
+                if a not in self.shipped:
+                    self.shipped[a] = self.disassemble(self.code.managed / f'{a}.dll')
                 self.built[a] = out                                  # later ones compile against it, as they will in the project
             except Exception as e:  # noqa: BLE001 -- whatever goes wrong, the shipped assembly stays and the report says why
                 self.result[a] = None, str(e) if isinstance(e, RuntimeError) else f'{type(e).__name__}: {str(e)[:200]}', []
-        bodies = Bodies(originals.values())
+        outside = self.outsiders()
+        outside.wanted |= refs
+        bodies = Bodies(originals.values(), outside)
         generators = {}
         for a in originals:
             w = self.weaver(found[a])
@@ -712,25 +940,35 @@ class Originals:
                 if w not in generators:
                     generators[w] = Woven(decode(w.files[p]) for p in w.scripts if p.endswith('.cs'))
                 generators[w].learn(self.shipped[a], bodies)
+        registered = {c for a in originals for w in [generators.get(self.weaver(found[a]))] if w
+                      for t in self.shipped[a].values() if w.type(t.name) for m in t.methods for c in m.calls}
         for a in order_:
             if a not in originals or a in self.result:
                 continue
             d = found[a]
             w = self.weaver(d)
             woven = generators.get(w)
-            wrong, open_, count = differences(self.shipped[a], originals[a], bodies, not self.il2cpp, woven)
+            try:
+                wrong, open_, count = differences(self.shipped[a], originals[a], bodies, not self.il2cpp, woven)
+                needed, absent = stripped(self.shipped[a], originals[a], bodies, woven, registered)
+            except Exception as e:  # noqa: BLE001
+                self.result[a] = None, f'could not be compared: {type(e).__name__}: {str(e)[:200]}', []
+                self.built.pop(a, None)
+                continue
+            wrong += [f'{k} is not in the game, though {why}' for k, why in sorted(needed.items())]
             notes = [f'{count["bodies compared"]} method bodies compared']
             if self.editor and self.editor != self.code.editor:
                 notes.append(f'the editor of this Unity version is not installed: compiled against the assemblies of {self.editor.parent.parent.name}')
             if count['bodies not recovered']:
                 notes.append(f'{count["bodies not recovered"]} could not be, as the game\'s were not recovered')
-            if count['missing methods']:
-                notes.append(f'{count["missing methods"]} methods and {count["missing fields"]} fields of the release are not in the game')
+            if absent:
+                notes.append(f'{len(absent)} members of the release are not in the game: named in the report')
             if open_:
-                notes.append('not decidable from machine code: ' + ', '.join(f'{len(v)} {k}' for k, v in sorted(open_.items())))
+                notes.append('not decided, named in the report: ' + ', '.join(f'{len(v)} {k}' for k, v in sorted(open_.items())))
             added = count['woven types'] + count['woven methods'] + count['woven fields']
             if added:
                 notes.append(f'{added} members and types of the game are added by the code generator {w.name} after compiling')
+            self.details[a] = {**{f'undecided {k}': v for k, v in sorted(open_.items())}, **({'members of the release not in the game': absent} if absent else {})}
             self.result[a] = (None, f'{len(wrong)} differences: ' + '; '.join(wrong[:12]) + (f'; and {len(wrong) - 12} more' if len(wrong) > 12 else ''), wrong) if wrong else (d, None, notes)
             if wrong:
                 self.built.pop(a, None)

@@ -63,7 +63,7 @@ class Comparison(unittest.TestCase):
     def test_numbers_from_machine_code_decide_nothing(self):
         wrong, open_, _ = compare(cls('Toy.C', method('Run', 'ldc.i4.7')), cls('Toy.C', method('Run', 'ldc.i4.8')))
         self.assertEqual(wrong, [])
-        self.assertEqual(len(open_['numbers']), 1)
+        self.assertEqual(len(open_['numbers']), 2)
         self.assertTrue(compare(cls('Toy.C', method('Run', 'ldc.i4.7')), cls('Toy.C', method('Run', 'ldc.i4.8')), True)[0])
 
     def test_a_body_that_was_not_recovered_is_not_compared(self):
@@ -85,6 +85,85 @@ class Comparison(unittest.TestCase):
         self.assertEqual((wrong, count['woven methods']), ([], 2))
         self.assertTrue(compare(game, built)[0])
         self.assertTrue(compare(cls('Toy.C', method('Fire', *SAY), method('Other')), built, woven=woven)[0])
+
+
+def against(game, built, *outside):
+    """compare() with an engine whose types are found by name, as for a game compiled to machine code."""
+    game, built = L.parse(game), L.parse(built)
+    engine = L.parse(''.join(outside))
+    bodies = L.Bodies([built], lambda name: [engine[name]] if name in engine else ())
+    return L.differences(game, built, bodies, False, None)
+
+
+def engine(name, *members):
+    return cls(name, *members)
+
+
+def icall(name, flags='public'):
+    return f'.method {flags} hidebysig \n instance void {name} () cil managed internalcall \n{{\n}} // end of method E::{name}\n'
+
+
+def run(*calls, name='Run'):
+    return cls('Toy.C', method(name, *(f'call instance void Toy.E::{c}()' for c in calls)))
+
+
+class Outside(unittest.TestCase):
+    def test_another_call_into_the_engine_is_a_difference(self):
+        e = engine('Toy.E', icall('Get'), icall('TryGet'))
+        wrong = '; '.join(against(run('Get'), run('TryGet'), e)[0])
+        self.assertIn('only the game calls Toy.E::Get', wrong)
+        self.assertIn('only the release calls Toy.E::TryGet', wrong)
+
+    def test_an_engine_method_put_into_the_library_is_followed(self):
+        e = engine('Toy.E', method('Helper', 'ldarg.0', 'call instance void Toy.E::Native()'), icall('Native'))
+        self.assertEqual(against(run('Native'), run('Helper'), e)[:2], ([], {}))
+
+    def test_what_cannot_be_decided_is_named(self):
+        e = engine('Toy.E', icall('Draw', 'public virtual'))
+        wrong, open_, _ = against(run(), run('Draw'), e)
+        self.assertEqual(wrong, [])
+        self.assertIn('Toy.E::Draw only in the release (virtual)', open_['calls'][0])
+
+    def test_another_number_for_the_same_field_is_a_difference(self):
+        def store(n):
+            return cls('Toy.C', FIELD, method('Run', 'ldarg.0', f'ldc.i4.s {n}', 'stfld int32 Toy.C::count'))
+        self.assertIn('is given 40 in the game, 30 in the release', compare(store(40), store(30))[0][0])
+
+    def test_members_that_cannot_have_been_dropped(self):
+        def write(name):
+            return (f'.method public hidebysig static \n void {name} (\n class Toy.W w,\n int32 v\n ) cil managed \n'
+                    f'{{\nIL_0000: ret\n}} // end of method E::{name}\n')
+        game = cls('Toy.E', write('A'), write('B'), write('C'))
+        built = cls('Toy.E', write('A'), write('B'), write('C'), write('D'))
+        registered = {('Toy.E', n, 2) for n in 'ABC'}
+        woven = L.Woven([])
+        bodies = L.Bodies([L.parse(built)])
+        needed, rest = L.stripped(L.parse(game), L.parse(built), bodies, woven, registered)
+        self.assertEqual((list(needed), rest), (['Toy.E::D'], []))
+        needed, rest = L.stripped(L.parse(game), L.parse(built), bodies, woven, set())
+        self.assertEqual((needed, rest), ({}, ['Toy.E::D']))
+
+    def test_what_the_releases_own_code_calls_is_there(self):
+        game = cls('Toy.C', method('Run'))
+        built = cls('Toy.C', method('Run', 'call void Toy.C::New()'), method('New', *SAY))
+        needed, _ = L.stripped(L.parse(game), L.parse(built), L.Bodies([L.parse(built)]), None, set())
+        self.assertIn('Toy.C::Run calls it', needed['Toy.C::New'])
+
+    def test_of_several_releases_the_one_with_fewest_open_points_is_taken(self):
+        class Choice(L.Originals):
+            def __init__(self):
+                self.definitions = [L.Definition.__new__(L.Definition) for _ in 'ab']
+                for d, r in zip(self.definitions, ('a.zip', 'b.zip')):
+                    d.name, d.release = 'Toy', r
+
+            def evaluate(self, candidates):
+                d, = self.definitions
+                self.result = {'Toy': (d, None, [])}
+                self.details = {'Toy': {'undecided calls': ['x'] * (3 if d.release == 'a.zip' else 1)}}
+                return self.result
+        d, _, notes = Choice().choose(['Toy'])['Toy']
+        self.assertEqual(d.release, 'b.zip')
+        self.assertIn('b.zip: 1 pass, 1 open points (a.zip: 1 pass, 3 open points)', notes[0])
 
 
 class Releases(unittest.TestCase):
