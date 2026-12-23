@@ -26,8 +26,13 @@ GLSL = {1: 'round', 2: 'round', 3: 'trunc', 4: 'abs', 5: 'abs', 6: 'sign', 7: 's
         28: 'log', 29: 'exp2', 30: 'log2', 31: 'sqrt', 32: 'rsqrt', 37: 'min', 38: 'min', 39: 'min', 40: 'max', 41: 'max', 42: 'max', 43: 'clamp', 44: 'clamp', 45: 'clamp', 46: 'lerp', 48: 'step', 49: 'smoothstep', 50: 'mad', 66: 'length', 67: 'distance', 68: 'cross', 69: 'normalize', 71: 'reflect',
         73: 'firstbitlow', 74: 'firstbithigh', 75: 'firstbithigh', 79: 'min', 80: 'max', 81: 'clamp'}
 ATOMICS = {229: 'Exchange', 230: 'CompareExchange', 234: 'Add', 235: 'Add', 236: 'Min', 237: 'Min', 238: 'Max', 239: 'Max', 240: 'And', 241: 'Or', 242: 'Xor', 232: 'Add', 233: 'Add'}
-BUILT = {0: 'gl_Position', 1: 'gl_PointSize', 3: 'gl_ClipDistance', 7: 'gl_PrimitiveID', 9: 'gl_Layer', 15: 'gl_FragCoord', 17: 'gl_FrontFacing', 18: 'gl_SampleID', 22: 'gl_FragDepth', 26: 'gl_WorkGroupID', 27: 'gl_LocalInvocationID', 28: 'gl_GlobalInvocationID', 29: 'gl_LocalInvocationIndex', 42: 'gl_VertexIndex', 43: 'gl_InstanceIndex'}
-STAGE = {0: 'vertex', 4: 'fragment', 5: 'compute'}
+BUILT = {0: 'gl_Position', 1: 'gl_PointSize', 3: 'gl_ClipDistance', 7: 'gl_PrimitiveID', 8: 'gl_InvocationID', 11: 'gl_TessLevelOuter', 12: 'gl_TessLevelInner', 13: 'gl_TessCoord', 9: 'gl_Layer', 15: 'gl_FragCoord', 17: 'gl_FrontFacing', 18: 'gl_SampleID', 22: 'gl_FragDepth', 26: 'gl_WorkGroupID', 27: 'gl_LocalInvocationID', 28: 'gl_GlobalInvocationID', 29: 'gl_LocalInvocationIndex', 42: 'gl_VertexIndex', 43: 'gl_InstanceIndex'}
+STAGE = {0: 'vertex', 1: 'hull', 2: 'domain', 3: 'geometry', 4: 'fragment', 5: 'compute'}
+SHAPES_IN = {19: 'points', 20: 'lines', 21: 'lines_adjacency', 22: 'triangles', 23: 'triangles_adjacency'}       # execution modes
+# Vulkan's picture is upside down, so its winding is the reverse of what the same OpenGL program says, which `tess` speaks.
+TESSELLATION = {1: ('spacing', 'equal_spacing'), 2: ('spacing', 'fractional_even_spacing'), 3: ('spacing', 'fractional_odd_spacing'), 4: ('winding', 'ccw'),
+                5: ('winding', 'cw'), 10: ('point_mode', True), 22: ('shape', 'triangles'), 24: ('shape', 'quads'), 25: ('shape', 'isolines')}
+SHAPES_OUT = {27: 'points', 28: 'line_strip', 29: 'triangle_strip'}
 IMAGE_ITEM = {1: 'float4', 2: 'float4', 3: 'float', 4: 'float4', 6: 'float2', 7: 'float2', 9: 'float', 13: 'float2', 15: 'float', 24: 'int', 25: 'int2', 33: 'uint', 35: 'uint2'}
 
 
@@ -56,8 +61,9 @@ class Names:
 
 
 class Vulkan(Writer):
-    def __init__(self, words, names):
+    def __init__(self, words, names, flips=True):
         super().__init__('', '')
+        self.flips = flips                  # whether this vertex or geometry program turns its positions upside down
         self.private, self.shown = {}, set()
         self.names = names
         self.code = []
@@ -92,8 +98,19 @@ class Vulkan(Writer):
             elif op == 15:
                 self.stage = STAGE.get(a[0])
                 if self.stage is None:
-                    raise Unsupported('geometry and tessellation programs')
+                    raise Unsupported('programs of an unknown stage')
                 entry = a[1]
+            elif op == 16 and self.stage == 'geometry':
+                self.input_shape = SHAPES_IN.get(a[1], self.input_shape)
+                self.output_shape = SHAPES_OUT.get(a[1], self.output_shape)
+                if a[1] == 0:
+                    self.instances = a[2]
+                elif a[1] == 26:
+                    self.max_vertices = a[2]
+            elif op == 16 and self.stage == 'hull' and a[1] == 26:
+                self.points = a[2]
+            elif op == 16 and self.stage in ('hull', 'domain') and a[1] in TESSELLATION:
+                self.tess.update([TESSELLATION[a[1]]])
             elif op == 16 and a[1] == 17:
                 self.group = tuple(a[2:5])
             elif op == 5:
@@ -240,6 +257,9 @@ class Vulkan(Writer):
         z = {'float': '0.0', 'bool': 'false', 'uint': '0u'}.get(t.base, '0')
         return E(z if t.n == 1 else f'({t.text}){z}', t, t.n == 1)
 
+    def constants_of(self, i):
+        return re.sub('[uU]$', '', self.val[i].text)
+
     # ---- variables outside functions
     def struct_fields(self, i, params, base=0):
         """Members of a constant buffer's struct, named by their offsets. `params`: (its values, the structs in it)."""
@@ -367,6 +387,9 @@ class Vulkan(Writer):
 
     def boundary(self, i, t, d, out):
         """An input or output of the stage."""
+        if t.kind == 'struct' and t.dims:                            # gl_in
+            self.corners('gl_in_Position', 'SV_Position', num('float', 4), '')
+            return E('gl_in_Position', T('gl_PerVertex', 1, t.dims, 'struct', {'id': t.info['id'], 'vertex': True, 'corner': True}))
         if t.kind == 'struct':                                       # gl_PerVertex
             self.system('gl_Position')
             return E('', T('gl_PerVertex', 1, (), 'struct', {'id': t.info['id'], 'vertex': True}))
@@ -374,6 +397,11 @@ class Vulkan(Writer):
             name = BUILT.get(d[11][0])
             if name is None or name in ('gl_PointSize', 'gl_ClipDistance'):
                 raise Unsupported(f'built-in {d[11][0]}')
+            if name.startswith('gl_TessLevel') or name == 'gl_TessCoord':
+                self.system(name)
+                return E(name, self.private[name])
+            if name == 'gl_PrimitiveID' and self.stage == 'geometry' and not out:
+                name = 'gl_PrimitiveIDIn'
             self.system(name)
             return E(name, T(self.private[name].base, self.private[name].n))
         if d.get(31, [0])[0]:
@@ -390,6 +418,14 @@ class Vulkan(Writer):
             m = re.fullmatch(r'[a-z]+_([A-Z]+\d+)', self.named.get(i, ''))
             sem = m[1] if m else f'TEXCOORD{at + 10}'
         name = f'{"out" if out else "in"}_{sem}'
+        if self.stage in ('hull', 'domain'):
+            if not out and t.dims and 15 not in d:
+                self.reach = max([self.reach, *(int(self.constants_of(a[3])) for op, a in self.code if op in (65, 66) and a[2] == i and a[3] in self.constant)])
+            self.control(name, t, '', out, at, 15 in d, sem)
+            return E(name, self.private.get(name, t))
+        if self.stage == 'geometry' and not out:
+            self.corners(name, sem, t, 'nointerpolation' if 14 in d else '', at)
+            return E(name, self.private[name])
         self.port(name, sem, t, 'nointerpolation' if 14 in d else 'noperspective' if 13 in d else 'centroid' if 16 in d else '', out, at)
         return E(name, t)
 
@@ -435,7 +471,9 @@ class Vulkan(Writer):
         self.flow(first, [])
         self.depth = 0
         lines = self.lines[head:]
-        if main and self.stage == 'vertex':
+        if main and self.stage == 'geometry':
+            lines = self.unflipped(lines)
+        if main and self.stage in ('vertex', 'domain') and self.flips:
             if lines[-1].strip() == 'return;':
                 lines.pop()
             if lines[-1].strip() != 'gl_Position.y = -gl_Position.y;':
@@ -447,6 +485,21 @@ class Vulkan(Writer):
             lines.pop()
         declared = [f'\t{t.text} {n}{"".join(f"[{d}]" for d in t.dims)};' for n, t in self.local]
         self.lines[head:] = [f'{ret.text} {name}({", ".join(args)})', '{', *declared, *lines, '}']
+
+    def unflipped(self, lines):
+        """A geometry program turns every vertex over before it appends it and back afterwards, which Direct3D does not need."""
+        flip, out, turned = 'gl_Position.y = -gl_Position.y;', [], False
+        for line in lines:
+            if turned and line.strip() == flip:
+                turned = False
+                continue
+            turned = line.strip() == 'gs_stream.Append(gl_vertex());'
+            if turned:
+                if not out or out[-1].strip() != flip:
+                    raise Unsupported('geometry program without the Vulkan flip')
+                out.pop()
+            out.append(line)
+        return out
 
     def flow(self, at, around):
         """Statements from block `at` on. `around`: what the blocks outside mean, innermost last."""
@@ -649,7 +702,7 @@ class Vulkan(Writer):
                     what = self.fields[e.t.info['id']][n][11][0]
                     if what != 0:
                         raise Unsupported(f'built-in {BUILT.get(what, what)}')
-                    e = E('gl_Position', num('float', 4))
+                    e = E(e.text if e.t.info.get('corner') else 'gl_Position', num('float', 4))
                     continue
                 e = self.member(e, self.order[e.t.info['id']][n])
                 continue
@@ -672,6 +725,10 @@ class Vulkan(Writer):
         self.seen = set()
         if op in (8, 317, 0):
             return
+        if op == 224 and self.stage == 'hull':
+            return self.out('barrier();')
+        if op in (218, 219):
+            return self.out('gs_stream.Append(gl_vertex());' if op == 218 else 'gs_stream.RestartStrip();')
         if op == 59:
             t = self.relaxed(self.typed(a[0]), a[1])
             st = self.stores.get(a[1], [])
@@ -1006,9 +1063,12 @@ def vulkan(code, params, channels):
     names = Names(params, {target - 13: SEMANTICS[source] for source, target in channels if source < len(SEMANTICS)})
     out = {}
     modules = smolv.programs(code)
-    if any(w[k + 1] not in STAGE for w in modules for k in entries(w)):
-        raise Unsupported('geometry and tessellation programs')
+    stages = {w[k + 1] for w in modules for k in entries(w)}
+    if stages - set(STAGE):
+        raise Unsupported('programs of an unknown stage')
+    stage_of = lambda w: STAGE[w[next(entries(w)) + 1]]
     for words in modules:
-        p = Vulkan(words, names)
+        last = 'geometry' if 3 in stages else 'domain' if 2 in stages else 'vertex'        # the one that turns positions over
+        p = Vulkan(words, names, stage_of(words) == last)
         out[p.stage] = p
     return out

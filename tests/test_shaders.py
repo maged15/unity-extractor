@@ -79,10 +79,167 @@ class Direct3D12(unittest.TestCase):
             rebuild.decompile(us._program_dxbc(b'head' + container(b'ISG1', b'DXIL')), 'unused')
 
 
+GEOMETRY = '''#ifdef VERTEX
+#version 410
+in vec4 in_POSITION0;
+layout(location = 0) out vec4 vs_COLOR0;
+void main()
+{
+    gl_Position = in_POSITION0;
+    vs_COLOR0 = in_POSITION0;
+    return;
+}
+#endif
+#ifdef FRAGMENT
+#version 410
+layout(location = 0) in vec4 gs_COLOR0;
+layout(location = 0) out vec4 SV_Target0;
+void main()
+{
+    SV_Target0 = gs_COLOR0;
+    return;
+}
+#endif
+#ifdef GEOMETRY
+#version 410
+layout(location = 0) in vec4 vs_COLOR0 [1];
+layout(invocations = 2) in;
+layout(lines) in;
+layout(line_strip) out;
+layout(location = 0) out vec4 gs_COLOR0;
+layout(max_vertices = 3) out;
+void main()
+{
+    gl_Position = gl_in[1].gl_Position;
+    gs_COLOR0 = vs_COLOR0[0];
+    gl_PrimitiveID = gl_PrimitiveIDIn + gl_InvocationID;
+    EmitVertex();
+    EndPrimitive();
+    return;
+}
+#endif
+'''
+
+
+class Geometry(unittest.TestCase):
+    def test_glsl_becomes_a_stream_function_between_the_stages(self):
+        stages = cross.opengl(GEOMETRY)
+        shared = cross.links({k: [v] for k, v in stages.items()})
+        v, g, f = (stages[s].finish(shared) for s in ('vertex', 'geometry', 'fragment'))
+        for line in ('[instance(2)]', '[maxvertexcount(3)]', 'line StageIn i[2]', 'inout LineStream<StageOut> gs_stream', 'uint gl_PrimitiveIDIn_in : SV_PrimitiveID',
+                     'uint gl_InvocationID_in : SV_GSInstanceID', 'gs_stream.Append(gl_vertex());', 'gs_stream.RestartStrip();', 'vs_COLOR0[k] = i[k].m0;', 'gl_in_Position[k] = i[k].m1;'):
+            self.assertIn(line, g)
+        # both sides of each join declare the same list, positions included for the program that reads them
+        member = 'float4 m1 : SV_Position;'
+        self.assertIn(member, v)
+        self.assertIn(member, g)
+        self.assertIn('float4 m0 : COLOR0;', f)
+
+
+def assembled(*instructions):
+    """A SPIR-V module of (opcode, operands...) words."""
+    words = [0x07230203, 0x10000, 0, 100, 0]
+    for op, *operands in instructions:
+        words += [(len(operands) + 1) << 16 | op, *operands]
+    return words
+
+
+def string(text):
+    raw = text.encode() + bytes(4 - len(text) % 4)
+    return struct.unpack(f'<{len(raw) // 4}I', raw)
+
+
+class VulkanGeometry(unittest.TestCase):
+    def test_the_flip_around_each_vertex_goes_and_the_layout_is_kept(self):
+        # one point in, two strips' worth of calls; gl_Position.y is turned before EmitVertex and back after it
+        module = assembled(
+            (15, 3, 1, *string('main'), 10, 11), (16, 1, 19), (16, 1, 29), (16, 1, 26, 3), (16, 1, 0, 2),
+            (72, 20, 0, 11, 0), (71, 20, 2),
+            (19, 2), (33, 3, 2), (22, 4, 32), (23, 5, 4, 4), (21, 6, 32, 1), (43, 6, 7, 1), (43, 6, 8, 0),
+            (30, 20, 5), (28, 21, 20, 7), (32, 22, 1, 21), (32, 23, 3, 20), (32, 24, 1, 5), (32, 25, 3, 5), (32, 26, 3, 4),
+            (59, 22, 10, 1), (59, 23, 11, 3),
+            (54, 2, 1, 0, 3), (248, 30),
+            (65, 24, 31, 10, 8, 8), (61, 5, 32, 31), (65, 25, 33, 11, 8), (62, 33, 32),
+            (65, 26, 34, 11, 8, 7), (61, 4, 35, 34), (127, 4, 36, 35), (62, 34, 36), (218,),
+            (61, 4, 37, 34), (127, 4, 38, 37), (62, 34, 38), (219,),
+            (253,), (56,))
+        program = spirv.Vulkan(module, types.SimpleNamespace())
+        text = program.finish()
+        for line in ('[instance(2)]', '[maxvertexcount(3)]', 'point StageIn i[1]', 'inout TriangleStream<StageOut> gs_stream', 'gs_stream.Append(gl_vertex());', 'gs_stream.RestartStrip();'):
+            self.assertIn(line, text)
+        self.assertNotIn('gl_Position.y = -', text)
+
+
+TESSELLATION = '''#ifdef VERTEX
+#version 410
+in vec4 in_POSITION0;
+layout(location = 0) out vec4 vs_TEXCOORD0;
+void main()
+{
+    vs_TEXCOORD0 = in_POSITION0;
+    return;
+}
+#endif
+#ifdef HULL
+#version 410
+layout(vertices=3) out;
+layout(location = 0) in vec4 vs_TEXCOORD0[];
+layout(location = 0) out vec4 hs_TEXCOORD0[];
+patch out vec3 hs_patchTEXCOORD3;
+void control_point()
+{
+    hs_TEXCOORD0[gl_InvocationID] = vs_TEXCOORD0[gl_InvocationID];
+}
+void fork_phase1()
+{
+    gl_TessLevelOuter[0] = vs_TEXCOORD0[0].x;
+    hs_patchTEXCOORD3 = vs_TEXCOORD0[1].xyz;
+}
+void main()
+{
+    control_point();
+    barrier();
+    if (gl_InvocationID == 0) {
+        fork_phase1();
+    }
+}
+#endif
+#ifdef DOMAIN
+#version 410
+layout(triangles) in;
+layout(fractional_even_spacing) in;
+layout(cw) in;
+layout(location = 0) in vec4 hs_TEXCOORD0[];
+patch in vec3 hs_patchTEXCOORD3;
+void main()
+{
+    gl_Position = hs_TEXCOORD0[0] * gl_TessCoord.x + vec4(hs_patchTEXCOORD3, 0.0);
+    return;
+}
+#endif
+'''
+
+class Tessellation(unittest.TestCase):
+    def test_hull_is_cut_at_its_barrier_and_takes_the_layout_of_the_domain(self):
+        stages = cross.opengl(TESSELLATION)
+        shared = cross.links({k: [v] for k, v in stages.items()})
+        hull, domain = (stages[s].finish(shared) for s in ('hull', 'domain'))
+        for line in ('[domain("tri")]', '[partitioning("fractional_even")]', '[outputtopology("triangle_ccw")]', '[outputcontrolpoints(3)]',
+                     '[patchconstantfunc("patch_constants")]', 'InputPatch<StageIn, 3> patch', 'uint id : SV_OutputControlPointID', 'void gl_patch()', 'o.c0 = hs_patchTEXCOORD3;'):
+            self.assertIn(line, hull)
+        self.assertNotIn('barrier', hull)
+        for line in ('[domain("tri")]', 'const OutputPatch<StageIn, 3> patch', 'float3 location : SV_DomainLocation', 'hs_patchTEXCOORD3 = f.c0;'):
+            self.assertIn(line, domain)
+
+    def test_a_cut_at_a_barrier_keeps_the_local_variables_on_both_sides(self):
+        body = 'void gl_main()\n{\n\tint i1;\n\ti1 = 0;\n\tbarrier();\n\tif (gl_InvocationID == 0)\n\t{\n\t\ti1 = 1;\n\t}\n}'
+        self.assertEqual(cross.split_at_barrier(body), 'void gl_main()\n{\n\tint i1;\n\ti1 = 0;\n}\nvoid gl_patch()\n{\n\tint i1;\n\t\ti1 = 1;\n}')
+
+
 class ReducedPrecision(unittest.TestCase):
     def test_glsl_qualifiers_become_minimum_precision_types(self):
         stages = cross.opengl(GLSL)
-        shared = cross.link([stages['vertex']], [stages['fragment']])
+        shared = cross.links({k: [v] for k, v in stages.items()})
         v, f = stages['vertex'].finish(shared), stages['fragment'].finish(shared)
         for line in ('min16float4 _Tint;', 'static min16float4 vs_COLOR0;', 'static float4 in_POSITION0;'):
             self.assertIn(line, v)

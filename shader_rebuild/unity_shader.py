@@ -292,9 +292,7 @@ def _merge_blob(base: Parameters, blob: dict) -> Parameters:
 
 def stage_variants(blob: ShaderBlob, pass_tree: dict, stage_name: str, keyword_names: list) -> list[Variant]:
     """Every shipped variant of one pass stage for the blob's graphics API (tiers merged)."""
-    joined = blob.platform in JOINED
-    if joined and stage_name not in ('progVertex', 'progFragment'):
-        return []
+    joined = blob.platform in JOINED                    # its vertex entries hold the programs of all stages
     stage = pass_tree['progVertex' if joined else stage_name]
     names = _names(pass_tree)
     common = _common(stage['m_CommonParameters'], names) if 'm_CommonParameters' in stage else Parameters()

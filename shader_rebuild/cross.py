@@ -240,6 +240,8 @@ class Program:
         self.depth, self.compare, self.sampled = 0, set(), set()
         self.used, self.group = set(), None
         self.builtin = {}
+        self.input_shape, self.output_shape, self.instances, self.max_vertices = None, None, 1, None
+        self.tess, self.points, self.patches, self.builtins, self.incoming, self.reach, self.agreed = {}, 0, [], set(), set(), 0, []
 
     # ---- tokens
     def peek(self, k=0):
@@ -762,7 +764,9 @@ class Program:
         return [HELPERS[h] for h in sorted(x for x in self.helpers if isinstance(x, str))] + [h[2] for h in sorted(x for x in self.helpers if not isinstance(x, str))]
 
 
-ENTRY = {'vertex': 'vert', 'fragment': 'frag', 'compute': 'main'}
+ENTRY = {'vertex': 'vert', 'hull': 'hull', 'domain': 'domain', 'geometry': 'geom', 'fragment': 'frag', 'compute': 'main'}
+CORNERS = {'points': ('point', 1), 'lines': ('line', 2), 'triangles': ('triangle', 3), 'lines_adjacency': ('lineadj', 4), 'triangles_adjacency': ('triangleadj', 6)}
+STREAMS = {'points': 'PointStream', 'line_strip': 'LineStream', 'triangle_strip': 'TriangleStream'}
 SYSTEM = {'gl_Position': 'SV_Position', 'gl_FragDepth': 'SV_Depth', 'gl_VertexID': 'SV_VertexID', 'gl_InstanceID': 'SV_InstanceID', 'gl_VertexIndex': 'SV_VertexID', 'gl_InstanceIndex': 'SV_InstanceID', 'gl_PrimitiveID': 'SV_PrimitiveID',
           'gl_SampleID': 'SV_SampleIndex', 'gl_Layer': 'SV_RenderTargetArrayIndex', 'gl_GlobalInvocationID': 'SV_DispatchThreadID', 'gl_LocalInvocationID': 'SV_GroupThreadID', 'gl_WorkGroupID': 'SV_GroupID', 'gl_LocalInvocationIndex': 'SV_GroupIndex'}
 SYSTEM_TYPE = {'gl_Position': num('float', 4), 'gl_FragDepth': num('float'), 'gl_VertexID': num('int'), 'gl_InstanceID': num('int'), 'gl_VertexIndex': num('int'), 'gl_InstanceIndex': num('int'), 'gl_PrimitiveID': num('int'),
@@ -793,20 +797,53 @@ def fitted(text, t, to):
     return f'({text}).{AXES[:to.n]}' if t.n > to.n else text if t.n == to.n else f'{to.text}({text}, {", ".join(["0"] * (to.n - t.n))})'
 
 
-def link(vertex, fragment):
-    """One list of varyings for every program of a pass: Direct3D matches the two stages by position, so all must declare the same."""
+def link(first, then):
+    """One list of varyings for every program of two adjoining stages: Direct3D matches them by position, so all must declare the same."""
+    wanted = {p.semantic for p in (i for s in then for i in s.inputs) if p.name == 'gl_in_Position'}       # a geometry program reads positions
     out = {}
-    for p in vertex:
+    for p in first:
         for o in p.outputs:
-            if between(o):
+            if between(o) or o.semantic in wanted:
                 have = out.get(o.semantic)
                 out[o.semantic] = Port('', o.semantic, o.t if have is None or o.t.n > have.t.n else have.t, have.how if have else o.how)
-    for p in fragment:
+    for p in then:
         for i in p.inputs:
-            if between(i):
+            if between(i) or i.name == 'gl_in_Position':
                 have = out.get(i.semantic)
                 out[i.semantic] = Port('', i.semantic, i.t if have is None or i.t.n > have.t.n else have.t, i.how or (have.how if have else ''))
-    return list(out.values())
+    return sorted(out.values(), key=lambda o: o.semantic.startswith('SV_Pos'))
+
+
+ORDER = ('vertex', 'hull', 'domain', 'geometry', 'fragment')
+
+
+def links(stages):
+    """{stage: (varyings it takes, varyings it hands on)} of the programs of a pass, `stages`: {stage: programs}."""
+    present = [s for s in ORDER if stages.get(s)]
+    if stages.get('hull') or stages.get('domain'):
+        tessellated(stages)
+    out = {s: [None, None] for s in present}
+    for a, b in zip(present, present[1:]):
+        out[a][1] = out[b][0] = link(stages[a], stages[b])
+    return out
+
+
+def tessellated(stages):
+    """Gives each tessellation program what only the other one says: the domain's layout, the number of control points, and the patch constants."""
+    hulls, domains = stages.get('hull'), stages.get('domain')
+    if not hulls or not domains:
+        raise Unsupported('a hull program without a domain program, or the reverse')
+    patches = {}
+    for p in [*hulls, *domains]:
+        for port in p.patches:
+            have = patches.get(port.semantic)
+            patches[port.semantic] = Port('', port.semantic, port.t if have is None or port.t.n > have.t.n else have.t)
+    for p in [*hulls, *domains]:
+        p.tess, p.points, p.agreed = domains[0].tess, hulls[0].points, [patches[k] for k in sorted(patches)]
+
+
+FACTORS = {'triangles': ('tri', 3, 1), 'quads': ('quad', 4, 2), 'isolines': ('isoline', 2, 0)}       # domain, edge factors, inside factors
+SPACING = {'equal_spacing': 'integer', 'fractional_even_spacing': 'fractional_even', 'fractional_odd_spacing': 'fractional_odd'}
 
 
 SM5 = re.compile(r'\b(StructuredBuffer|ByteAddressBuffer|RW\w+<|firstbit(?:low|high)|countbits|reversebits|f16tof32|f32tof16|mad|ddx_(?:fine|coarse)|ddy_(?:fine|coarse)|Gather\w*|CalculateLevelOfDetail\w*|SV_SampleIndex|SV_Coverage|InterlockedAdd)\b')
@@ -815,8 +852,9 @@ SM5 = re.compile(r'\b(StructuredBuffer|ByteAddressBuffer|RW\w+<|firstbit(?:low|h
 class Writer(Program):
     """The parts both languages end with: resources, the ports, and an entry that fills and returns them."""
 
-    def finish(self, link=None):
-        """The HLSL file. `link`: the varyings between the stages (see `link`), so both declare the same ones."""
+    def finish(self, links=None):
+        """The HLSL file. `links`: the varyings between the stages (see `links`), so both declare the same ones."""
+        before, after = (links or {}).get(self.stage, (None, None))
         entry = ENTRY[self.stage]
         head = []
         for name, t in self.structs.items():
@@ -834,15 +872,22 @@ class Writer(Program):
         for tex in both:
             body = body.replace(f'compare(sampler{tex}', 'compare(sampler_LinearClampCompare')
         body = body.replace('compare(', '(')
+        if self.stage == 'hull' and 'barrier();' in body:       # from Vulkan: still one function for both parts
+            body = split_at_barrier(body)
         head += [f'static {t.text} {n}{"".join(f"[{d}]" for d in t.dims)};' for n, t in self.private.items()]
         ins, outs = list(self.inputs), list(self.outputs)
-        own = {}
-        if link is not None and self.stage in ('vertex', 'fragment'):
-            side = outs if self.stage == 'vertex' else ins
-            own = {p.semantic: p for p in side}
-            side[:] = [Port(own[o.semantic].name if o.semantic in own else '', o.semantic, o.t, o.how) for o in link] + [p for p in side if p.semantic.startswith('SV_') and not between(p)]
-        rank = lambda p: (p.semantic.startswith('SV_') and not (self.stage == 'fragment' and p.semantic[-1].isdigit()), p.semantic.startswith('SV_Is'))
-        ins.sort(key=rank)
+        own, made = {}, {}                  # this program's own ports, by semantic: inputs and outputs
+        for side, agreed, mine_all in ((ins, before, own), (outs, after, made)):
+            if agreed is None:
+                continue
+            mine = {p.semantic: p for p in side}
+            mine_all.update(mine)
+            taken = {o.semantic for o in agreed}
+            side[:] = [Port(mine[o.semantic].name if o.semantic in mine else '', o.semantic, o.t, o.how) for o in agreed] + [p for p in side if p.semantic.startswith('SV_') and not between(p) and p.semantic not in taken]
+        geometry = self.stage == 'geometry'
+        if self.stage not in ('geometry', 'hull', 'domain') or before is None:       # corners and control points stay as agreed
+            rank = lambda p: (p.semantic.startswith('SV_') and not (self.stage == 'fragment' and p.semantic[-1].isdigit()), p.semantic.startswith('SV_Is'))
+            ins.sort(key=rank)
         outs.sort(key=lambda p: p.semantic.startswith('SV_Pos'))
         head += self.helper_lines()
         if self.stage == 'compute':
@@ -850,17 +895,117 @@ class Writer(Program):
             wrap = [f'[numthreads({", ".join(map(str, self.group))})]', f'void {entry}({sig})', '{'] + [f'\t{p.name} = {p.name}_in;' for p in ins] + ['\tgl_main();', '}']
             return '\n'.join(head) + '\n\n' + body + '\n\n' + '\n'.join(wrap) + '\n'
         member = lambda p, i: f'\t{p.how + " " if p.how else ""}{STORED.get(p.name) or p.t.text} m{i}{"".join(f"[{d}]" for d in p.t.dims)} : {p.semantic};'
+        if self.stage in ('hull', 'domain'):
+            return self.tessellation_file(head, body, ins, outs, own, made, member)
+        if geometry:
+            return self.geometry_file(head, body, ins, outs, own, made, member)
         wrap = ['struct StageIn', '{'] + [member(p, i) for i, p in enumerate(ins)] + ['};'] if ins else []
         wrap += ['struct StageOut', '{'] + [member(p, i) for i, p in enumerate(outs)] + ['};'] if outs else []
         wrap += [f'{"StageOut" if outs else "void"} {entry}({"StageIn i" if ins else ""})', '{']
         for i, p in enumerate(ins):
             if p.name:
-                want = own[p.semantic].t if p.semantic in own and self.stage == 'fragment' else p.t
+                want = own[p.semantic].t if p.semantic in own else p.t
                 wrap.append(f'\t{p.name} = float4(i.m{i}.xyz, 1.0 / i.m{i}.w);' if p.name == 'gl_FragCoord' else f'\t{p.name} = {"int(" if p.name in STORED else ""}{fitted(f"i.m{i}", p.t, want)}{")" if p.name in STORED else ""};')
         wrap.append('\tgl_main();')
         if outs:
-            wrap += ['\tStageOut o;'] + [f'\to.m{i} = {fitted(p.name, own[p.semantic].t if p.semantic in own else p.t, p.t)};' if p.name else f'\to.m{i} = ({p.t.text})0;' for i, p in enumerate(outs)] + ['\treturn o;']
+            wrap += ['\tStageOut o;'] + [f'\to.m{i} = {fitted(p.name, made[p.semantic].t if p.semantic in made else p.t, p.t)};' if p.name else f'\to.m{i} = ({p.t.text})0;' for i, p in enumerate(outs)] + ['\treturn o;']
         return '\n'.join(head) + '\n\n' + body + '\n\n' + '\n'.join([*wrap, '}']) + '\n'
+
+    def corners(self, name, sem, t, how, order=0):
+        """An input with one value for each vertex of the primitive."""
+        self.inputs.append(Port(name, sem, replace(t, dims=()), how, order))
+        self.incoming.add(name)
+        t = replace(t, dims=(CORNERS[self.input_shape][1] if self.stage == 'geometry' else 0,))
+        self.private[name] = t
+        self.scope[0][name] = E(name, t)
+
+    def geometry_file(self, head, body, ins, outs, own, made, member):
+        """A geometry program takes all corners of a primitive and appends what it makes to a stream."""
+        counted = {p.name: p for p in ins if p.name in ('gl_PrimitiveIDIn', 'gl_InvocationID')}
+        corner = [p for p in ins if p.name not in counted and p.semantic != 'SV_PrimitiveID']
+        primitive, count = CORNERS[self.input_shape]
+        structs = ['struct StageIn', '{'] + [member(p, i) for i, p in enumerate(corner)] + ['};', 'struct StageOut', '{'] + [member(p, i) for i, p in enumerate(outs)] + ['};']
+        fill = [f'\to.m{i} = {fitted(p.name, made[p.semantic].t if p.semantic in made else p.t, p.t)};' if p.name else f'\to.m{i} = ({p.t.text})0;' for i, p in enumerate(outs)]
+        emit = ['StageOut gl_vertex()', '{', '\tStageOut o;', *fill, '\treturn o;', '}']
+        stream = f'inout {STREAMS[self.output_shape]}<StageOut> gs_stream'
+        body = body.replace('void gl_main()', f'void gl_main({stream})')
+        params = [f'{primitive} StageIn i[{count}]']
+        setup = [f'\t\t{p.name}[k] = {fitted(f"i[k].m{i}", p.t, own.get(p.semantic, p).t)};' for i, p in enumerate(corner) if p.name]
+        setup = [f'\tfor (int k = 0; k < {count}; k++)', '\t{', *setup, '\t}'] if setup else []
+        for name, p in counted.items():
+            params.append(f'uint {name}_in : {p.semantic}')
+            setup.append(f'\t{name} = int({name}_in);')
+        attributes = ([f'[instance({self.instances})]'] if self.instances > 1 else []) + [f'[maxvertexcount({self.max_vertices})]']
+        main = [*attributes, f'void {ENTRY["geometry"]}({", ".join([*params, stream])})', '{', *setup, '\tgl_main(gs_stream);', '}']
+        return '\n'.join([*head, *structs, *emit]) + '\n\n' + body + '\n\n' + '\n'.join(main) + '\n'
+
+    def tessellation_file(self, head, body, ins, outs, own, made, member):
+        """A hull program is HLSL's control point function and its patch constant function; a domain program reads both."""
+        domain, edges, inside = FACTORS[self.tess['shape']]
+        count = self.points
+        record = lambda name, ports: [f'struct {name}', '{'] + [member(p, i) for i, p in enumerate(ports)] + ['};']
+        constants = [f'\tfloat outer[{edges}] : SV_TessFactor;'] + ([f'\tfloat inner[{inside}] : SV_InsideTessFactor;'] if inside else [])
+        constants = ['struct PatchOut', '{', *constants, *(f'\t{p.t.text} c{i} : {p.semantic};' for i, p in enumerate(self.agreed)), '};']
+        names = {p.semantic: p for p in self.patches}
+        corners = [p for p in ins if p.semantic not in ('SV_PrimitiveID', 'SV_DomainLocation')]
+        primitive = 'gl_PrimitiveID' in self.builtins
+        copy = lambda source, size: [f'\tfor (int k = 0; k < {size}; k++)', '\t{', *(f'\t\t{p.name}[k] = {fitted(f"{source}[k].m{i}", p.t, own.get(p.semantic, p).t)};' for i, p in enumerate(corners) if p.name), '\t}']
+        head = [re.sub(r'^(static \S+ (\w+))\[0\];$', lambda m: f'{m[1]}[{self.input_points() if m[2] in self.incoming else count}];', line) for line in head]
+        if self.stage == 'domain':
+            points = [*record('StageIn', corners), *constants, *record('StageOut', outs)]
+            setup = copy('patch', count) + [f'\t{names[p.semantic].name} = {fitted(f"f.c{i}", p.t, names[p.semantic].t)};' for i, p in enumerate(self.agreed) if p.semantic in names]
+            for level, size in (('Outer', edges), ('Inner', inside)):
+                if f'gl_TessLevel{level}' in self.builtins:
+                    setup += [f'\tgl_TessLevel{level}[{k}] = f.{level.lower()}[{k}];' for k in range(size)]
+            if 'gl_TessCoord' in self.builtins:
+                setup.append(f'\tgl_TessCoord = {"location" if edges == 3 else "float3(location, 0.0)"};')
+            params = ['PatchOut f', f'const OutputPatch<StageIn, {count}> patch', f'{"float3" if edges == 3 else "float2"} location : SV_DomainLocation']
+            if primitive:
+                params.append('uint primitive : SV_PrimitiveID')
+                setup.append('\tgl_PrimitiveID = int(primitive);')
+            fill = [f'\to.m{i} = {fitted(p.name, made[p.semantic].t if p.semantic in made else p.t, p.t)};' if p.name else f'\to.m{i} = ({p.t.text})0;' for i, p in enumerate(outs)]
+            main = [f'[domain("{domain}")]', f'StageOut {ENTRY["domain"]}({", ".join(params)})', '{', *setup, '\tgl_main();', '\tStageOut o;', *fill, '\treturn o;', '}']
+            return '\n'.join([*head, *points]) + '\n\n' + body + '\n\n' + '\n'.join(main) + '\n'
+        structs = [*record('StageIn', corners), *record('StageOut', outs), *constants]
+        size = self.input_points()
+        given = f'InputPatch<StageIn, {size}> patch'
+        identity = ['\tgl_PrimitiveID = int(primitive);'] if primitive else []
+        fill = [f'\to.m{i} = {fitted(p.name + "[id]", made[p.semantic].t if p.semantic in made else p.t, p.t)};' if p.name else f'\to.m{i} = ({p.t.text})0;' for i, p in enumerate(outs)]
+        back = [f'\t\t{p.name}[k] = {fitted(f"made[k].m{i}", p.t, made.get(p.semantic, p).t)};' for i, p in enumerate(outs) if p.name]
+        constant = [f'\to.c{i} = {fitted(names[p.semantic].name, names[p.semantic].t, p.t) if p.semantic in names else f"({p.t.text})0"};' for i, p in enumerate(self.agreed)]
+        factors = [f'\to.{level.lower()}[{k}] = gl_TessLevel{level}[{k}];' if f'gl_TessLevel{level}' in self.builtins else f'\to.{level.lower()}[{k}] = 0.0;'
+                   for level, n in (('Outer', edges), ('Inner', inside)) for k in range(n)]
+        topology = 'point' if self.tess.get('point_mode') else 'line' if edges == 2 else 'triangle_ccw' if self.tess.get('winding') == 'cw' else 'triangle_cw'       # OpenGL turns the other way
+        attributes = [f'[domain("{domain}")]', f'[partitioning("{SPACING[self.tess.get("spacing", "equal_spacing")]}")]', f'[outputtopology("{topology}")]',
+                      f'[outputcontrolpoints({count})]', '[patchconstantfunc("patch_constants")]']
+        points = ['PatchOut patch_constants(' + f'{given}, const OutputPatch<StageOut, {count}> made, uint primitive : SV_PrimitiveID)', '{', *copy('patch', size),
+                  *([f'\tfor (int k = 0; k < {count}; k++)', '\t{', *back, '\t}'] if back else []), *identity, '\tgl_patch();', '\tPatchOut o;', *factors, *constant, '\treturn o;', '}']
+        main = [*attributes, f'StageOut {ENTRY["hull"]}({given}, uint id : SV_OutputControlPointID, uint primitive : SV_PrimitiveID)', '{', *copy('patch', size),
+                '\tgl_InvocationID = int(id);', *identity, '\tgl_main();', '\tStageOut o;', *fill, '\treturn o;', '}']
+        return '\n'.join([*head, *structs]) + '\n\n' + body + '\n\n' + '\n'.join([*points, '', *main]) + '\n'
+
+    def input_points(self):
+        """How many control points a patch brings in. The program's text does not say: as many as go out, unless it reads further."""
+        return max(self.points, self.reach + 1)
+
+    def control(self, name, t, how, out, order, patch, sem=None):
+        """An input or output of a tessellation stage: one for the patch, or one for each control point."""
+        sem = sem or semantic(name.replace('_patch', '_', 1) if patch else name)
+        if patch:
+            self.patches.append(Port(name, sem, t, how, order))
+            self.private[name] = t
+            self.scope[0][name] = E(name, t)
+        elif len(t.dims) == 1 and not out:
+            self.corners(name, sem, t, how, order)
+        elif len(t.dims) == 1 and self.stage == 'hull':
+            self.outputs.append(Port(name, sem, replace(t, dims=()), how, order))
+            t = replace(t, dims=(self.points,))
+            self.private[name] = t
+            self.scope[0][name] = E(name, t)
+        elif self.stage == 'domain' and out:
+            self.port(name, sem, t, how, out, order)
+        else:
+            raise Unsupported(f'{self.stage} program: {name}')
 
     def port(self, name, sem, t, how, out, order=0):
         (self.outputs if out else self.inputs).append(Port(name, sem, t, how, order))
@@ -869,7 +1014,19 @@ class Writer(Program):
 
     def system(self, name):
         """A gl_ variable, declared when it is first used."""
-        if name in ('gl_Position', 'gl_FragDepth'):
+        levels = {'gl_TessLevelOuter': num('float'), 'gl_TessLevelInner': num('float')}
+        inner = {'hull': {**levels, 'gl_InvocationID': num('int'), 'gl_PrimitiveID': num('int')},
+                 'domain': {**levels, 'gl_TessCoord': num('float', 3), 'gl_PrimitiveID': num('int')}}.get(self.stage, {})
+        if name in inner:
+            t = replace(inner[name], dims=(4,) if name in levels else ())
+            self.builtins.add(name)
+            self.private[name] = t
+            self.scope[0][name] = E(name, t)
+        elif self.stage == 'geometry' and name in ('gl_PrimitiveIDIn', 'gl_InvocationID'):
+            self.port(name, 'SV_PrimitiveID' if name == 'gl_PrimitiveIDIn' else 'SV_GSInstanceID', num('int'), '', False)
+        elif self.stage == 'geometry' and name in ('gl_PrimitiveID', 'gl_Layer'):
+            self.port(name, SYSTEM[name], num('int'), 'nointerpolation', True)
+        elif name in ('gl_Position', 'gl_FragDepth'):
             self.port(name, SYSTEM[name], SYSTEM_TYPE[name], '', True)
         elif name == 'gl_FragCoord':
             self.port(name, 'SV_Position', num('float', 4), '', False)
@@ -901,11 +1058,27 @@ class OpenGL(Writer):
     inherits = True                     # an operation or constructor has the precision of what goes into it
 
     def __init__(self, text, stage, defines=None):
+        if stage == 'geometry':                                     # `gl_in` is the only block of its kind: an array of its own
+            text = re.sub(r'\bgl_in\[([^\[\]]+)\]\.gl_Position', r'gl_in_Position[\1]', text)
+        if stage == 'hull':
+            text = split_hull(text)
         super().__init__(text, stage, defines)
         self.private, self.shown, self.renamed = {}, set(), {}
+        self.waiting = []
+        if stage == 'hull':
+            self.reach = max([int(k) for k in re.findall(r'\bvs_\w+\[(\d+)\]\.', text)] or [0])
         self.top()
+        if stage == 'geometry' and (self.input_shape not in CORNERS or self.output_shape not in STREAMS or not self.max_vertices):
+            raise Unsupported('geometry program without its primitive layout')
+
+    def call(self, name, a):
+        if self.stage == 'geometry' and name in ('EmitVertex', 'EndPrimitive'):
+            return E('gs_stream.Append(gl_vertex())' if name == 'EmitVertex' else 'gs_stream.RestartStrip()', num('float'))
+        return super().call(name, a)
 
     def look(self, name):
+        if name == 'gl_in_Position' and name not in self.scope[0]:
+            self.corners(name, 'SV_Position', num('float', 4), '')
         if name.startswith('gl_') and name not in self.scope[0]:
             if name == 'gl_FragData':
                 self.port('gl_FragData', 'SV_Target', T('float', 4, (4,)), '', True)
@@ -934,10 +1107,12 @@ class OpenGL(Writer):
                     lay.update(self.layout())
                 elif t in ('flat', 'centroid', 'noperspective', 'sample'):
                     how = {'flat': 'nointerpolation'}.get(self.next(), t)
+                elif t == 'patch':
+                    lay[self.next()] = True
                 elif t in SKIP or t == 'precision':
                     lay[t] = True
                     self.next()
-                elif t in ('uniform', 'in', 'out', 'buffer', 'shared', 'attribute', 'varying', 'patch', 'inout'):
+                elif t in ('uniform', 'in', 'out', 'buffer', 'shared', 'attribute', 'varying', 'inout'):
                     place = self.next()
                 else:
                     break
@@ -946,6 +1121,30 @@ class OpenGL(Writer):
                     pass
                 continue
             if self.take(';'):                                      # layout(local_size_x = 8, ...) in;
+                if self.stage == 'geometry':
+                    for k, v in lay.items():
+                        if k == 'invocations':
+                            self.instances = int(v.rstrip('uU'), 0)
+                        elif k == 'max_vertices':
+                            self.max_vertices = int(v.rstrip('uU'), 0)
+                        elif place == 'in' and k in CORNERS:
+                            self.input_shape = k
+                            for port in self.waiting:           # inputs come before the primitive's layout
+                                self.corners(*port)
+                        elif place == 'out' and k in STREAMS:
+                            self.output_shape = k
+                if self.stage == 'hull' and 'vertices' in lay:
+                    self.points = int(lay['vertices'].rstrip('uU'), 0)
+                if self.stage == 'domain':
+                    for k in lay:
+                        if k in FACTORS:
+                            self.tess['shape'] = k
+                        elif k in SPACING:
+                            self.tess['spacing'] = k
+                        elif k in ('cw', 'ccw'):
+                            self.tess['winding'] = k
+                        elif k == 'point_mode':
+                            self.tess['point_mode'] = True
                 if 'local_size_x' in lay:
                     self.group = [int(str(lay.get(f'local_size_{a}', '1')).rstrip('uU'), 0) for a in 'xyz']
                 continue
@@ -1056,6 +1255,17 @@ class OpenGL(Writer):
         elif place in ('in', 'attribute', 'out', 'varying'):
             out = place == 'out' or place == 'varying' and self.stage == 'vertex'
             order = int(str(lay.get('location', len(self.outputs))))
+            if self.stage in ('hull', 'domain'):
+                return self.control(name, t, how, out, order, 'patch' in lay)
+            if self.stage == 'geometry' and not out:
+                if len(t.dims) != 1:
+                    raise Unsupported(f'geometry input {name}')
+                port = (name, semantic(name), t, how, order)
+                if self.input_shape:
+                    self.corners(*port)
+                else:
+                    self.waiting.append(port)
+                return
             self.port(name, semantic(name), t, how, out, order)
         elif place == 'shared':
             self.scope[0][name] = E(name, t)
@@ -1200,15 +1410,32 @@ class OpenGL(Writer):
         raise Unsupported(name)
 
 
+def split_hull(text):
+    """HLSLcc's one hull function, cut at its barrier: what runs for every control point, and what runs once for the patch."""
+    cut = re.search(r'\bbarrier\(\);\s*if\s*\(gl_InvocationID == 0\)\s*\{', text)
+    end = text.rfind('}')
+    if not cut or end < cut.end():
+        raise Unsupported('hull program without patch constants')
+    first = ''.join(re.findall(r'\bImmCB_\w+\[\d+\] = [^;]+;\s*', text))        # constants set at the start: both parts read them
+    return text[:cut.start()] + '}\nvoid gl_patch()\n{\n' + first + text[cut.end():end]
+
+
+def split_at_barrier(body):
+    """gl_main cut in two at its barrier, both parts with its local variables."""
+    body, n = re.subn(r'void gl_main\(\)\n\{\n((?:\t(?:int|float|bool|uint)[234]? \w+;\n)*)(.*?)\tbarrier\(\);\n\tif \(gl_InvocationID == 0\)\n\t\{\n(.*?)\n\t\}\n(?:\treturn;\n)?\}',
+                      lambda m: f'void gl_main()\n{{\n{m[1]}{m[2]}}}\nvoid gl_patch()\n{{\n{m[1]}{m[3]}\n}}', body, flags=re.S)
+    if n != 1:
+        raise Unsupported('hull program without patch constants')
+    return body
+
+
 def opengl(text):
     """{stage: program} of a whole OpenGL program."""
     out = {}
-    for name, stage in (('VERTEX', 'vertex'), ('FRAGMENT', 'fragment')):
+    for name, stage in (('VERTEX', 'vertex'), ('HULL', 'hull'), ('DOMAIN', 'domain'), ('GEOMETRY', 'geometry'), ('FRAGMENT', 'fragment')):
         part = section(text, name)
         if part:
             out[stage] = OpenGL(part, stage)
-    if any(section(text, n) for n in ('GEOMETRY', 'HULL', 'DOMAIN')):
-        raise Unsupported('geometry and tessellation programs')
     if not out and 'local_size_x' in text:
         return {'compute': OpenGL(text, 'compute')}
     return out
@@ -1223,6 +1450,8 @@ class Metal(Writer):
     def __init__(self, text, stage):
         # a query newer Metal has, with a stand-in after it: `if(...) query; else #else stand-in; #endif`
         text = re.sub(r'#if __METAL_VERSION__ >= \d+\s*if\(has_lod_query\)\s*([^;]*;)\s*else\s*#else.*?#endif', r'\1', text, flags=re.S)
+        if '[[patch(' in text.replace(' ', ''):
+            raise Unsupported('tessellation programs (Metal code holds the vertex and hull programs together in a compute kernel)')
         start = text.index('#include <metal_stdlib>')
         super().__init__(text[start:text.rindex('}') + 1], stage)
         self.private, self.shown = {}, set()

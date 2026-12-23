@@ -222,12 +222,13 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
             if plan is not None:
                 inner += ['', 'HLSLPROGRAM']
                 inner += [f'#pragma {sl.PRAGMA[s]} {sl.ENTRY[s]}' for s in plan.stages]
-                inner += plan.targets + plan.declarations + unused
+                instanced = any(getattr(v.program, 'instances', 1) > 1 for v in plan.stages.get('progGeometry', ()))     # shader model 5
+                inner += (['#pragma target 5.0'] if instanced or plan.stages.get('progHull') else plan.targets) + plan.declarations + unused
                 unused = []
                 first = True
                 shared = None
                 if platform != us.D3D11:
-                    shared = cross.link(*({id(v.program): v.program for v in plan.stages.get(s, ())}.values() for s in ('progVertex', 'progFragment')))
+                    shared = cross.links({us.STAGE_NAMES[s]: list({id(v.program): v.program for v in vs}.values()) for s, vs in plan.stages.items()})
                     written = {}
                 for stage, variants in plan.stages.items():
                     inner.append(f'#{"if" if first else "elif"} defined({sl.STAGE_MACRO[stage]})')
