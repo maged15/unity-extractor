@@ -205,7 +205,14 @@ def shader(r, sf, pid, f):
         path = r.out / f.rel
         r.w.folder(Path(f.rel).parent)
         try:
-            entry = tool.rebuild(tree, path, r.out / 'Assets', r.d3dasm)
+            more = [r.b.side.file(n).objects[p].read_typetree() for n, p in r.variants.get((sf.name, pid), ())]
+            try:
+                entry = tool.rebuild(tree, path, r.out / 'Assets', r.d3dasm, more)
+            except Exception as e:  # noqa: BLE001
+                if not more:
+                    raise
+                r.notes['shader variants of another copy left out'].append(f"{tree['m_ParsedForm']['m_Name']}: {type(e).__name__} {str(e)[:160]}")
+                entry = tool.rebuild(tree, path, r.out / 'Assets', r.d3dasm)
             Path(f'{path}.meta').write_text(pf.shader(f.guid), newline='\n')
             (r.out / '.unity-extractor/shaders').mkdir(parents=True, exist_ok=True)
             (r.out / f'.unity-extractor/shaders/{f.guid}.json').write_text(json.dumps({**entry, 'guid': f.guid}))

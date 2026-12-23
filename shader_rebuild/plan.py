@@ -100,10 +100,16 @@ def groups(combos: set, keywords: set) -> list[list[str]]:
     return result
 
 
-def plan_pass(blob, pass_tree: dict, keyword_names: list, keyword_flags: list) -> PassPlan | None:
+def plan_pass(blob, pass_tree: dict, keyword_names: list, keyword_flags: list, more=()) -> PassPlan | None:
+    """`more`: the same four things of other copies of the shader, built with other variants."""
     stages = {}
     for stage in us.STAGES:
         variants = us.stage_variants(blob, pass_tree, stage, keyword_names)
+        have = {v.keywords for v in variants}
+        for b, p, n, _ in more:
+            new = [v for v in us.stage_variants(b, p, stage, n) if v.keywords not in have]
+            variants += new
+            have |= {v.keywords for v in new}
         if variants:
             stages[stage] = variants
     if not stages:
@@ -115,7 +121,7 @@ def plan_pass(blob, pass_tree: dict, keyword_names: list, keyword_flags: list) -
     relevant = {s: set().union(*v) for s, v in sets.items()}
     plan = PassPlan(stages=stages, relevant=relevant, combos=combos)
 
-    local = {k for k, f in zip(keyword_names, keyword_flags) if f & LOCAL_FLAG}
+    local = {k for n, flags in ((keyword_names, keyword_flags), *(m[2:] for m in more)) for k, f in zip(n, flags) if f & LOCAL_FLAG}
     universe = set().union(*combos)
     special = {'INSTANCING_ON'} & universe
     ordinary = universe - special

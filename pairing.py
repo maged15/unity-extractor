@@ -104,6 +104,15 @@ class Hierarchy:
     def children(self, g):
         return [self.t_go[t] for t in self.kids.get(self.transform.get(g), []) if t in self.t_go]
 
+    def walk(self, g):
+        """All objects of a tree, top down: every game object, then its components, then its children."""
+        out, stack = [], [g]
+        while stack:
+            g = stack.pop()
+            out += [g] + [c for c in self.go[g][1] if c in self.sf.objects]
+            stack += reversed(self.children(g))
+        return out
+
 
 def nth(items):
     seen, out = collections.Counter(), {}

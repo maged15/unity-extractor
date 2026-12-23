@@ -142,25 +142,27 @@ def guid_for(path: str) -> str:
     return hashlib.md5(('unity-extractor/' + path).encode()).hexdigest()
 
 
-def rebuild(tree: dict, shader_path: Path, assets: Path, stamp: str) -> dict:
-    """Write `shader_path` (.shader) and its programs folder. Returns the whitelist entry."""
+def rebuild(tree: dict, shader_path: Path, assets: Path, stamp: str, more=()) -> dict:
+    """Write `shader_path` (.shader) and its programs folder. Returns the whitelist entry.
+    `more`: other copies of the shader in the game, which may hold variants this one lacks."""
     failed = []
     for platform in us.platforms(tree):
         if platform == us.D3D11 and stamp is None:
             failed.append('Direct3D 11 programs need d3dasm')
             continue
         try:
-            return rebuild_from(tree, shader_path, assets, stamp, platform)
+            return rebuild_from(tree, shader_path, assets, stamp, platform, [t for t in more if platform in us.platforms(t)])
         except Exception as e:  # noqa: BLE001
             failed.append(f'{us.PLATFORMS[platform]}: {type(e).__name__} {e}')
     raise RebuildError('; '.join(failed) or f'no programs for a known graphics API ({tree["platforms"]})')
 
 
-def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platform: int) -> dict:
+def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platform: int, more=()) -> dict:
     pf = tree['m_ParsedForm']
     blob = us.ShaderBlob(tree, platform)
     api = us.PLATFORMS[platform]
     names, flags = pf['m_KeywordNames'], pf['m_KeywordFlags']
+    more = [(us.ShaderBlob(t, platform), t['m_ParsedForm']) for t in more]
     stem = shader_path.stem
     folder_name = f'{stem}_programs'
     folder = shader_path.parent / folder_name
@@ -175,9 +177,12 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
     for si, ss in enumerate(pf['m_SubShaders']):
         for pi, p in enumerate(ss['m_Passes']):
             if p['m_Type'] == 0:
-                plans[(si, pi)] = planning.plan_pass(blob, p, names, flags)
+                plans[(si, pi)] = planning.plan_pass(blob, p, names, flags, [(b, q['m_SubShaders'][si]['m_Passes'][pi], q['m_KeywordNames'], q['m_KeywordFlags']) for b, q in more])
     used = set().union(*[set().union(*pl.combos) for pl in plans.values() if pl])
-    unused = planning.unused_keyword_declarations(names, flags, used)
+    every = dict(zip(names, flags))
+    for _, q in more:
+        every = {**dict(zip(q['m_KeywordNames'], q['m_KeywordFlags'])), **every}
+    unused = planning.unused_keyword_declarations([*every], [*every.values()], used)
     for si, ss in enumerate(pf['m_SubShaders']):
         lines += ['\tSubShader', '\t{']
         tag = sl.tags_line(ss['m_Tags'])

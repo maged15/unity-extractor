@@ -250,6 +250,71 @@ class Packages(unittest.TestCase):
             self.assertEqual(s.fate, {'Main': 'package', 'Shared': 'package'})
 
 
+class Joining(unittest.TestCase):
+    def joined(self, assets, prefabs=(), given=(), catalog=()):
+        """assets: {(file, id): (name, content, [what it points at], vertex data)}; returns {copy: asset}."""
+        import collections
+        import joining
+        types = lambda k: types_[k] if k in types_ else 'MonoBehaviour'
+        types_ = {t[0]: 'GameObject' for v in prefabs for t in v}
+        obj = lambda k: type('O', (), {'type': type('T', (), {'name': types(k)})})
+        files = collections.defaultdict(dict)
+        for k in assets:
+            files[k[0]][k[1]] = obj(k)
+        r = type('R', (), {})()
+        r.b = type('B', (), {'side': type('S', (), {'file': staticmethod(lambda n: type('F', (), {'objects': files[n]}))})})
+        r.given, r.catalog_file, r.bare, r.stats, r.variants = dict(given), dict(catalog), set(), collections.Counter(), collections.defaultdict(list)
+        r.notes, r.log, r.stem = collections.defaultdict(list), lambda s: None, lambda k: r.given[k]
+        r.map = lambda f, items: [f(r, i) for i in items]
+        parts = {k for v in prefabs for t in v for k in t}
+        names = collections.defaultdict(list)
+        for k, a in assets.items():
+            if k not in parts:
+                names[a[0]].append(k)
+        old = joining.candidates, joining.facts
+        joining.candidates = lambda r: ({n: v for n, v in names.items() if len(v) > 1}, {n: v for n, v in enumerate(prefabs)})
+        joining.facts = lambda r, k: (joining.digest(assets[k][1].encode()), assets[k][2], assets[k][3] if len(assets[k]) > 3 else None)
+        try:
+            joining.join(r)
+        finally:
+            joining.candidates, joining.facts = old
+        return r
+
+    def test_copies_that_point_at_each_other_in_a_circle(self):
+        a = lambda f, x='m': {(f, 1): ('Ammo', 'a', [(f, 2)]), (f, 2): ('Round', 'root', [(f, 3)]), (f, 3): ('', 'part', [(f, 1), (f, 4)]), (f, 4): ('Mat', x, [])}
+        tree = lambda f: [(f, 2), (f, 3)]
+        r = self.joined({**a('A'), **a('B')}, [[tree('A'), tree('B')]])
+        self.assertEqual(r.same, {('B', n): ('A', n) for n in (1, 2, 3, 4)})
+        r = self.joined({**a('A'), **a('B', 'another colour')}, [[tree('A'), tree('B')]])
+        self.assertEqual(r.same, {})
+
+    def test_the_fullest_mesh_is_kept(self):
+        r = self.joined({('A', 1): ('Hull', 'h', [], {0: 'p'}), ('B', 1): ('Hull', 'h', [], {0: 'p', 2: 't'}), ('C', 1): ('Hull', 'h', [], {0: 'q'})})
+        self.assertEqual(r.same, {('A', 1): ('B', 1)})
+
+    def test_two_recorded_paths_stay_two_files(self):
+        two = {('A', 1): ('Icon', 'i', []), ('B', 1): ('Icon', 'i', [])}
+        self.assertEqual(self.joined(two, given={('A', 1): 'Assets/a', ('B', 1): 'Assets/b'}).same, {})
+        r = self.joined(two, given={('B', 1): 'Assets/b'})
+        self.assertEqual((r.same, r.given[('B', 1)]), ({('A', 1): ('B', 1)}, 'Assets/b'))
+
+    def test_what_points_at_two_assets_stays_two_assets(self):
+        a = {('A', 1): ('Icon', 'i', []), ('B', 1): ('Icon', 'i', []), ('A', 2): ('Menu', 'm', [('A', 1)]), ('B', 2): ('Menu', 'm', [('B', 1)])}
+        self.assertEqual(self.joined(a, given={('A', 1): 'Assets/a', ('B', 1): 'Assets/b'}).same, {})
+        self.assertEqual(len(self.joined(a).same), 2)
+
+
+class Folders(unittest.TestCase):
+    def test_one_spelling_for_a_folder(self):
+        import recover
+        r = recover.Recover.__new__(recover.Recover)
+        r.folders, r.taken = {'assets': 'Assets', 'assets/resources': 'Assets/Resources'}, set()
+        self.assertEqual(r.free('Assets/Resources/Prefabs/Infantry/A.prefab'), 'Assets/Resources/Prefabs/Infantry/A.prefab')
+        self.assertEqual(r.free('assets/resources/prefabs/infantry/a.prefab'), 'Assets/Resources/Prefabs/Infantry/a_1.prefab')
+        r.given, r.bare = {1: 'Assets/Resources/x v1.asset', 2: 'Assets/Resources/x v1.asset'}, {2}
+        self.assertEqual((r.stem(1), r.stem(2)), ('Assets/Resources/x v1', 'Assets/Resources/x v1.asset'))
+
+
 class Buffers(unittest.TestCase):
     def test_buffers_become_plain_variables_on_opengl_only(self):
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'shader_rebuild'))

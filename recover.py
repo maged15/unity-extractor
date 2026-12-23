@@ -15,10 +15,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import catalog, project_files as pf, unity_text as ut, unpack  # noqa: E402
 import editor_forms as ef  # noqa: E402
-import binary_writer, game_settings, mixers, outline, raw_files, words  # noqa: E402
+import binary_writer, game_settings, joining, mixers, outline, raw_files, words  # noqa: E402
 from merge_assets import inline  # noqa: E402
-from pairing import BUILTIN, IGNORED, Build, Hierarchy, settle  # noqa: E402
-import compare_player_data as cpd, hashlib  # noqa: E402
+from pairing import BUILTIN, IGNORED, Build, Hierarchy  # noqa: E402
+import compare_player_data as cpd  # noqa: E402
 
 EXT = {'GameObject': '.prefab', 'Material': '.mat', 'AnimationClip': '.anim', 'AnimatorController': '.controller', 'AnimatorOverrideController': '.overrideController', 'PhysicMaterial': '.physicMaterial',
        'PhysicsMaterial2D': '.physicsMaterial2D', 'RenderTexture': '.renderTexture', 'CustomRenderTexture': '.asset', 'TerrainLayer': '.terrainlayer', 'AvatarMask': '.mask', 'Flare': '.flare',
@@ -34,9 +34,6 @@ ENGINE = {'GameManager', 'GlobalGameManager', 'LevelGameManager', 'TimeManager',
 LOCAL = re.compile(r'\{fileID: (-?\d+)\}')
 DOCUMENT = re.compile(r'^--- !u!\d+ &(-?\d+)', re.M)
 SETTINGS = {'OcclusionCullingSettings', 'RenderSettings', 'LightmapSettings', 'NavMeshSettings'}
-JOIN = ('Texture2D', 'Cubemap', 'Texture2DArray', 'Texture3D', 'Mesh', 'PhysicMaterial', 'AudioClip', 'Font', 'TextAsset', 'Shader', 'ComputeShader', 'Avatar', 'AnimationClip', 'Sprite', 'Material', 'TerrainLayer', 'MonoBehaviour')
-
-
 WORK = None                 # the planned recovery, inherited by the worker processes
 
 
@@ -97,6 +94,7 @@ class Recover:
             self.managed = self.from_il2cpp()
         self.b = Build(self.game, None, True, self.version, self.managed if self.il2cpp else None)
         self.at, self.files, self.taken, self.same = {}, {}, set(), {}
+        self.folders = {f.lower(): f for f in ('Assets', 'Assets/Editor', 'Assets/Plugins', 'Assets/Resources', 'Assets/Scripts', 'Assets/StreamingAssets')}
         self.h, self.script_refs, self.words, self.field_names = {}, {}, {}, {}
         self.missing, self.stats, self.notes = collections.Counter(), collections.Counter(), collections.defaultdict(list)
         self.overrides = {k.lower(): v for k, v in json.loads(Path(a.paths).read_text()).items()} if a.paths else {}
@@ -131,11 +129,14 @@ class Recover:
         by = {o.type.name: o for o in ggm.objects.values()}
         self.scenes = by['BuildSettings'].read_typetree()['scenes']
         self.given = {}                       # (file, path id) -> path the game itself records
+        self.bare = set()                     # those of them that come without an extension
+        self.variants = collections.defaultdict(list)       # shader -> its other copies
         if 'ResourceManager' in by:
             for path, p in by['ResourceManager'].read_typetree()['m_Container']:
                 t = self.b.target(ggm, p)
-                if t and t[1] is not None:
-                    self.given.setdefault((t[1].name, t[2]), f'Assets/Resources/{path}')
+                if t and t[1] is not None and (t[1].name, t[2]) not in self.given:
+                    self.given[(t[1].name, t[2])] = f'Assets/Resources/{path}'
+                    self.bare.add((t[1].name, t[2]))
         self.catalog = []
         for f in sorted((self.data / 'StreamingAssets').rglob('catalog*.json')) if (self.data / 'StreamingAssets').exists() else ():
             try:
@@ -171,12 +172,15 @@ class Recover:
         self.loops = ef.looping_placeholders(self.b, self.shared)
         self.scene_guids = game_settings.scene_guids(self.shared)
         self.scene_files = {}
+        for k, rel in self.given.items():
+            if k not in self.bare:                          # Resources paths are recorded in lower case: the others know the capitals
+                self.spell(rel)
         for i, rel in enumerate(self.scenes):
-            rel = rel if rel.startswith('Assets/') else f'Assets/Scenes/{Path(rel).name}'
+            rel = self.spell(rel if rel.startswith('Assets/') else f'Assets/Scenes/{Path(rel).name}')
             self.taken.add(rel.lower())
             self.scene_files[i] = (rel, self.scene_guids.get(self.scenes[i]) or pf.guid_for(rel))
         if not self.a.no_join:
-            self.join()
+            joining.join(self)
         self.batched, self.unmerged = {}, set()
         separate = None
         if not self.a.no_separate:
@@ -190,55 +194,6 @@ class Recover:
         if separate:
             separate.place(self, File)
         self.log(f'{len(self.files)} asset files planned: {dict(collections.Counter(f.kind for f in self.files.values()))}')
-
-    # ---- copies of one asset --------------------------------------------------------------------
-    def content(self, sf, pid):
-        obj = sf.objects[pid]
-        t = obj.type.name
-        if t in ('Shader', 'ComputeShader'):
-            return hashlib.blake2b(bytes(obj.get_raw_data()), digest_size=16).digest()
-        tree = inline(self.b, sf, t, self.b.tree(sf, pid))
-        if t in ('AudioClip', 'VideoClip'):
-            tree = {**tree, 'm_Resource': None, 'data': hashlib.sha1(raw_files.resource(self.b, sf, tree)).digest()}
-
-        def key(v):
-            x = self.b.target(sf, v)
-            if x is None:
-                return None
-            if x[1] is None:
-                return x[0], x[2]
-            k = (x[1].name, x[2])
-            k = self.same.get(k, k)
-            return ('self', self.b.ident(x[1], x[2])) if k[0] == sf.name and x[1].objects[x[2]].type.name == t else k
-        return hashlib.blake2b(repr(settle(tree, key)).encode('utf-8', 'surrogateescape'), digest_size=16).digest()
-
-    def join(self):
-        """An asset used by several bundles or levels was built into each of them: one file for all copies that are
-        identical in type, name, size and complete content (references compared by what they point at)."""
-        groups = {t: collections.defaultdict(list) for t in JOIN}
-        for sf in self.shared:
-            for p in self.h[sf.name].rest:
-                o = sf.objects[p]
-                if o.type.name in groups:
-                    i = self.b.ident(sf, p)
-                    if i[1]:
-                        groups[o.type.name][(i, o.byte_size)].append((sf, p))
-        for t in JOIN:
-            for _, copies in groups[t].items():
-                if len(copies) < 2:
-                    continue
-                first = {}
-                for sf, p in sorted(copies, key=lambda c: ((c[0].name, c[1]) not in self.catalog_file, (c[0].name, c[1]) not in self.given)):
-                    try:
-                        d = self.content(sf, p)
-                    except Exception:  # noqa: BLE001 -- not readable: keeps a file of its own and is reported when written
-                        continue
-                    k = (sf.name, p)
-                    main = first.setdefault(d, k)
-                    if main != k and not (k in self.given and main in self.given and self.given[k].lower() != self.given[main].lower()):
-                        self.same[k] = main
-                        self.stats[f'copies joined: {t}'] += 1
-        self.log(f'{len(self.same)} identical copies joined')
 
     def map(self, func, items):
         """func(self, item) for every item, spread over the worker processes."""
@@ -258,7 +213,21 @@ class Recover:
         return sorted(got, key=lambda i: -(self.data / f'level{i}').stat().st_size)
 
     # ---- a file, GUID and file ID for every object ----------------------------------------------
+    def stem(self, k):
+        """The recorded path of an asset without its extension."""
+        rel = self.given[k]
+        return rel if k in self.bare or not re.fullmatch(r'\.\w{1,16}', Path(rel).suffix) else rel[:-len(Path(rel).suffix)]
+
+    def spell(self, rel):
+        """Folders whose names differ only in capitals are one folder to Unity: all paths use the spelling seen first."""
+        parts = rel.split('/')
+        for n in range(1, len(parts)):
+            f = '/'.join(parts[:n])
+            parts[:n] = self.folders.setdefault(f.lower(), f).split('/')
+        return '/'.join(parts)
+
     def free(self, rel):
+        rel = self.spell(rel)
         stem, ext = os.path.splitext(rel)
         n = 0
         while rel.lower() in self.taken:
@@ -274,8 +243,7 @@ class Recover:
         if chosen:
             return self.free(chosen)
         if k in self.given:
-            rel = self.given[k]
-            stem = rel[:-len(Path(rel).suffix)] if re.fullmatch(r'\.\w{1,16}', Path(rel).suffix) and 'Resources/' not in rel else rel
+            stem = self.stem(k)
             shown = pf.file_name(self.b.ident(sf, pid)[1].split('/')[-1]) if t != 'MonoScript' else ''
             if shown and shown.lower() == Path(stem).name.lower():                      # Resources paths are recorded in lower case; the object knows its capitals
                 stem = stem[:len(stem) - len(Path(stem).name)] + shown
@@ -305,6 +273,8 @@ class Recover:
         for sf in self.shared:
             h, top = self.h[sf.name], {}
             for g in h.go:
+                if (sf.name, g) in self.same:
+                    continue
                 r = g
                 while True:
                     up = h.father.get(h.transform.get(r), 0)
@@ -328,6 +298,14 @@ class Recover:
                     v = sf.objects[p].read_typetree()['m_AudioMixer']
                     if not v['m_FileID'] and v['m_PathID'] in sf.objects:
                         owner[p] = v['m_PathID']
+            parts = collections.defaultdict(list)                             # a font asset with its texture and material was one file, like every object with others inside
+            for p in h.rest:
+                if (sf.name, p) in self.given and (sf.name, p) not in self.same and sf.objects[p].type.name not in RAW:
+                    parts[self.stem((sf.name, p)).lower()].append(p)
+            for stem, v in parts.items():
+                main = [p for p in v if sf.objects[p].type.name == 'MonoBehaviour' and self.b.ident(sf, p)[1].lower() == stem.split('/')[-1]]
+                if len(main) == 1:
+                    owner.update({p: main[0] for p in v if p != main[0] and p not in owner})
             rest = sorted(h.rest, key=lambda p: (p in owner, sf.objects[p].type.name == 'Sprite'))
             for p in rest:
                 o = sf.objects[p]
