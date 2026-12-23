@@ -12,13 +12,16 @@ UnityPy misread real objects, or nothing at all:
 The nodes are fixed before UnityPy builds its tree: its C reader copies the flags at construction, so
 changing a finished node does nothing.
 """
-import ctypes, struct, sys
+import ctypes, os, struct, sys
 
 import signatures
 from UnityPy.helpers.TypeTreeGenerator import TypeTreeGenerator
 from UnityPy.helpers.TypeTreeNode import TypeTreeNode
 
 ALIGN = 0x4000
+# The library is a .NET one, and workers are forked with it loaded. A child has no background garbage collector thread, and
+# one that then makes a layout can wait for it for ever; read when the library starts, so it is set before that.
+os.environ.setdefault('DOTNET_gcConcurrent', '0')
 
 
 class ShippedLayouts(TypeTreeGenerator):
