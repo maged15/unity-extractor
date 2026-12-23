@@ -326,6 +326,7 @@ def stage_variants(blob: ShaderBlob, pass_tree: dict, stage_name: str, keyword_n
 def translated(blob: ShaderBlob, index: int, entry: bytes, param_index: int, params: Parameters, stage_name: str):
     """({stage: program}, code) of a program that is not Direct3D."""
     import cross
+    import gl_depth
     import spirv
     key = (index, param_index, stage_name if blob.platform == METAL else '')
     store = blob.__dict__.setdefault('programs', {})
@@ -337,5 +338,7 @@ def translated(blob: ShaderBlob, index: int, entry: bytes, param_index: int, par
             stages = {STAGE_NAMES[stage_name]: cross.Metal(code.decode('latin1'), STAGE_NAMES[stage_name])}
         else:
             stages = cross.opengl(code.decode('latin1'))
+            found = gl_depth.unfold(stages)
+            blob.__dict__.setdefault('depth_notes', set()).update(found)
         store[key] = stages, code
     return store[key]

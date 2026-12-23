@@ -5,6 +5,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / 'shader_rebuild')]
 import cross, naming, rebuild, spirv, unity_shader as us  # noqa: E401,E402
+import gl_depth
 
 GLSL = '''#ifdef VERTEX
 #version 310 es
@@ -219,6 +220,49 @@ void main()
 #endif
 '''
 
+BIAS = '''#ifdef VERTEX
+#version 410
+uniform vec4 unity_LightShadowBias;
+uniform vec4 unity_FogParams;
+in vec4 in_POSITION0;
+layout(location = 0) out float vs_TEXCOORD1;
+layout(location = 1) out float vs_TEXCOORD2;
+vec4 u_xlat0;
+float u_xlat1;
+float u_xlat2;
+void main()
+{
+    u_xlat0 = in_POSITION0;
+    u_xlat1 = unity_LightShadowBias.x / u_xlat0.w;
+    u_xlat1 = clamp(u_xlat1, 0.0, 1.0);
+    u_xlat2 = u_xlat0.z + u_xlat1;
+    u_xlat1 = max((-u_xlat0.w), u_xlat2);
+    gl_Position = u_xlat0;
+    vs_TEXCOORD1 = u_xlat0.z;
+    vs_TEXCOORD2 = u_xlat0.z;
+    return;
+}
+#endif
+#ifdef FRAGMENT
+#version 410
+uniform vec4 unity_FogParams;
+uniform sampler2D _CameraDepthTexture;
+layout(location = 0) in float vs_TEXCOORD1;
+layout(location = 1) in float vs_TEXCOORD2;
+layout(location = 0) out vec4 SV_Target0;
+vec4 u_xlat0;
+bool u_xlatb0;
+void main()
+{
+    u_xlat0 = texture(_CameraDepthTexture, vec2(vs_TEXCOORD2, 0.0));
+    u_xlatb0 = u_xlat0.x==1.0;
+    SV_Target0 = vec4(vs_TEXCOORD1 * unity_FogParams.z + unity_FogParams.w);
+    return;
+}
+#endif
+'''
+
+
 class Tessellation(unittest.TestCase):
     def test_hull_is_cut_at_its_barrier_and_takes_the_layout_of_the_domain(self):
         stages = cross.opengl(TESSELLATION)
@@ -234,6 +278,21 @@ class Tessellation(unittest.TestCase):
     def test_a_cut_at_a_barrier_keeps_the_local_variables_on_both_sides(self):
         body = 'void gl_main()\n{\n\tint i1;\n\ti1 = 0;\n\tbarrier();\n\tif (gl_InvocationID == 0)\n\t{\n\t\ti1 = 1;\n\t}\n}'
         self.assertEqual(cross.split_at_barrier(body), 'void gl_main()\n{\n\tint i1;\n\ti1 = 0;\n}\nvoid gl_patch()\n{\n\tint i1;\n\t\ti1 = 1;\n}')
+
+
+class OpenGLDepth(unittest.TestCase):
+    def test_folded_depth_macros_are_written_for_both_directions(self):
+        stages = cross.opengl(BIAS)
+        notes = gl_depth.unfold(stages)
+        vertex, fragment = (stages[s].finish() for s in ('vertex', 'fragment'))
+        self.assertIn('max(-1.0, min(u_xlat1, 0.0));', vertex)
+        self.assertIn('u_xlat1 = min(u_xlat2, u_xlat0.w);', vertex)
+        self.assertIn('vs_TEXCOORD1 = max((1.0 - u_xlat0.z / _ProjectionParams.y) * _ProjectionParams.z, 0.0);', vertex)      # it goes into fog
+        self.assertIn('float4 _ProjectionParams;', vertex)
+        self.assertEqual(vertex.count('vs_TEXCOORD2 = u_xlat0.z;'), 1)                                                        # its use is unknown
+        self.assertIn('(1.0 - u_xlat0.x) == 1.0', fragment)
+        self.assertIn('u_xlatb0 = u_xlat0.x == 1.0;', fragment)                                                               # the OpenGL side is as it was
+        self.assertEqual(notes, ['clip space depth used by the vertex program'])
 
 
 class ReducedPrecision(unittest.TestCase):

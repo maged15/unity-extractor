@@ -267,6 +267,10 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
                                             'lightmode': dict(state['m_Tags']['tags']).get('LIGHTMODE', '')})
             lines += ['\t\tPass', '\t\t{'] + [f'\t\t\t{x}' if x else '' for x in inner] + ['\t\t}']
         lines.append('\t}')
+    depth = sorted(blob.__dict__.get('depth_notes', ()))
+    if depth:
+        lines.insert(2, f'\t// Check on other graphics APIs: the OpenGL code this comes from has a depth use that was not recognised ({"; ".join(depth)}).')
+        whitelist['depth_not_recognised'] = depth
     if pf['m_FallbackName']:
         lines.append(f'\tFallback {sl.quote(pf["m_FallbackName"])}')
     for dep in pf['m_Dependencies']:  # {'from': 'BaseMapShader', 'to': 'Hidden/..._Base...'}
