@@ -38,18 +38,23 @@ def frame(title, sub):
 
 
 def before():
+    """Everything in the game's folder and in its data folder. Files that are not scene or asset files share one row,
+    with their number and size, so the sizes listed add up to the size of the folder."""
     data = next(p for p in game.iterdir() if p.name.endswith('_Data'))
-    rows = [(p.name + ('/' if p.is_dir() else ''), total(p) if p.is_dir() else p.stat().st_size, 0)
-            for p in sorted(game.iterdir(), key=lambda p: (p.name != data.name, p.name))]
-    inside = sorted((p for p in data.iterdir() if p.is_file() and (p.suffix == '.assets' or p.name.startswith(('level', 'globalgame')))), key=lambda p: p.name)
-    inside = [p for p in inside if p.suffix != '.resS']
-    rows[1:1] = [(p.name, p.stat().st_size, 1) for p in inside]
+    entry = lambda p, depth: (p.name + ('/' if p.is_dir() else ''), total(p) if p.is_dir() else p.stat().st_size, depth)
+    inside = sorted(data.iterdir(), key=lambda p: (not p.is_dir(), p.name))
+    shown = [p for p in inside if p.is_dir() or p.suffix == '.assets' or (p.name.startswith(('level', 'globalgame')) and not p.suffix)]
+    others = [p for p in inside if p not in shown]
+    rows = [entry(data, 0)] + [entry(p, 1) for p in shown]
+    if others:
+        rows.append((f'... {len(others)} more files (.resS, .json and others)', sum(p.stat().st_size for p in others), 1))
+    rows += [entry(p, 0) for p in sorted(game.iterdir()) if p != data]
     im, d = frame('Before: a built game', 'The files as they lie on disk')
-    step = min(30, (H - 150) // len(rows))
+    step = min(30, (H - 140) // len(rows))
     for i, (name, n, depth) in enumerate(rows):
-        y = 116 + i * step
-        d.text((44 + 36 * depth, y), name, font=font(17, mono=True), fill=ACCENT if name.endswith('/') else TEXT)
-        d.text((W - 44, y), size(n), font=font(17, mono=True), fill=SOFT, anchor='ra')
+        y = 110 + i * step
+        d.text((44 + 36 * depth, y), name, font=font(16, mono=True), fill=ACCENT if name.endswith('/') else SOFT if name.startswith('...') else TEXT)
+        d.text((W - 44, y), size(n), font=font(16, mono=True), fill=SOFT, anchor='ra')
     return im
 
 
@@ -93,9 +98,10 @@ def rendered():
 
 def gif():
     lines = [x for x in log.read_text(encoding='utf-8').splitlines() if x.startswith('[')]
-    frames = [(before(), 2900), (running(lines, 0), 900)]
-    frames += [(running(lines, n), 350) for n in range(1, len(lines))]
-    frames += [(running(lines, len(lines)), 1600), (folders(), 2900), (rendered(), 3000)]
+    # Short enough that the result, the recovered scene, is on screen within ten seconds.
+    frames = [(before(), 2200), (running(lines, 0), 500)]
+    frames += [(running(lines, n), 200) for n in range(1, len(lines))]
+    frames += [(running(lines, len(lines)), 800), (folders(), 2200), (rendered(), 3800)]
     # One palette for all frames, without dithering: flat colours stay flat and the file stays small.
     sheet = Image.new('RGB', (W, H * 3))
     for i, im in enumerate((frames[-1][0], frames[-2][0], frames[-3][0])):
