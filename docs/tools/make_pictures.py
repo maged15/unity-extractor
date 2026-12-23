@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Put together the before/after GIF and the social preview from real output.
+
+  make_pictures.py <built game> <recovery log> <recovered project> <rendered scene.png> <pictures folder>
+
+Every name, size, count and log line is read from the folders and the log given; the scene is the picture that
+RenderScene.cs made. Nothing is typed in by hand but the headings."""
+import json, sys, textwrap
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont
+
+game, log, project, scene, out = (Path(p) for p in sys.argv[1:6])
+FONTS = Path('/usr/share/fonts/truetype/dejavu')
+BACK, CARD, TEXT, SOFT, ACCENT, GOOD = '#15171c', '#1e2229', '#e9ebf1', '#9ba4b5', '#7ea2ff', '#5ecb95'
+W, H = 800, 500
+
+
+def font(size, bold=False, mono=False):
+    return ImageFont.truetype(str(FONTS / f"DejaVuSans{'Mono' if mono else ''}{'-Bold' if bold else ''}.ttf"), size)
+
+
+def size(n):
+    return f'{n / 1e6:.1f} MB' if n >= 1e6 else f'{n / 1e3:.0f} KB' if n >= 1e3 else f'{n} B'
+
+
+def total(folder):
+    return sum(p.stat().st_size for p in folder.rglob('*') if p.is_file())
+
+
+def frame(title, sub):
+    im = Image.new('RGB', (W, H), BACK)
+    d = ImageDraw.Draw(im)
+    d.text((28, 18), title, font=font(30, True), fill=TEXT)
+    d.text((28, 62), sub, font=font(17), fill=SOFT)
+    d.rounded_rectangle((20, 100, W - 20, H - 20), 10, fill=CARD)
+    return im, d
+
+
+def before():
+    data = next(p for p in game.iterdir() if p.name.endswith('_Data'))
+    rows = [(p.name + ('/' if p.is_dir() else ''), total(p) if p.is_dir() else p.stat().st_size, 0)
+            for p in sorted(game.iterdir(), key=lambda p: (p.name != data.name, p.name))]
+    inside = sorted((p for p in data.iterdir() if p.is_file() and (p.suffix == '.assets' or p.name.startswith(('level', 'globalgame')))), key=lambda p: p.name)
+    inside = [p for p in inside if p.suffix != '.resS']
+    rows[1:1] = [(p.name, p.stat().st_size, 1) for p in inside]
+    im, d = frame('Before: a built game', 'The files as they lie on disk')
+    step = min(30, (H - 150) // len(rows))
+    for i, (name, n, depth) in enumerate(rows):
+        y = 116 + i * step
+        d.text((44 + 36 * depth, y), name, font=font(17, mono=True), fill=ACCENT if name.endswith('/') else TEXT)
+        d.text((W - 44, y), size(n), font=font(17, mono=True), fill=SOFT, anchor='ra')
+    return im
+
+
+def running(lines, shown):
+    im, d = frame('The tool runs', 'One command, or one button in its window')
+    rows = []
+    for text, colour in [('$ python unity_extractor.py recover "Mini" "Mini project" --jobs 2', GOOD)] + [(x, TEXT) for x in lines[:shown]]:
+        rows += [(part, colour) for part in textwrap.wrap(text, 72, subsequent_indent='         ', drop_whitespace=False)]
+    # As in a terminal: when the card is full, the oldest rows move out at the top.
+    for i, (part, colour) in enumerate(rows[-16:]):
+        d.text((38, 114 + i * 22), part, font=font(16, mono=True), fill=colour)
+    return im
+
+
+def folders():
+    report = json.loads((project / 'recovery-report.json').read_text(encoding='utf-8'))
+    im, d = frame('After: a Unity project', f"Open it with Unity {report['unity']}")
+    assets = project / 'Assets'
+    rows = [('Assets/', None, 0)]
+    for p in sorted(p for p in assets.iterdir() if p.is_dir()):
+        n = sum(1 for f in p.rglob('*') if f.is_file() and f.suffix != '.meta' and not any(x.endswith('~') for x in f.parts))
+        rows.append((p.name + '/', n, 1))
+    rows += [(p.name + '/', None, 0) for p in (project / 'Packages', project / 'ProjectSettings') if p.is_dir()]
+    rows.append(('recovery-report.json', None, 0))
+    step = min(27, (H - 150) // len(rows))
+    for i, (name, n, depth) in enumerate(rows):
+        y = 112 + i * step
+        d.text((44 + 36 * depth, y), name, font=font(17, mono=True), fill=ACCENT if name.endswith('/') else TEXT)
+        if n is not None:
+            d.text((470, y), f"{n} file{'s' if n != 1 else ''}", font=font(17, mono=True), fill=SOFT, anchor='ra')
+    return im
+
+
+def rendered():
+    im = Image.new('RGB', (W, H), BACK)
+    d = ImageDraw.Draw(im)
+    d.text((28, 12), 'After: the scene "Main"', font=font(28, True), fill=TEXT)
+    im.paste(Image.open(scene).convert('RGB').resize((800, 450), Image.LANCZOS), (0, H - 450))
+    return im
+
+
+def gif():
+    lines = [x for x in log.read_text(encoding='utf-8').splitlines() if x.startswith('[')]
+    frames = [(before(), 2900), (running(lines, 0), 900)]
+    frames += [(running(lines, n), 350) for n in range(1, len(lines))]
+    frames += [(running(lines, len(lines)), 1600), (folders(), 2900), (rendered(), 3000)]
+    # One palette for all frames, without dithering: flat colours stay flat and the file stays small.
+    sheet = Image.new('RGB', (W, H * 3))
+    for i, im in enumerate((frames[-1][0], frames[-2][0], frames[-3][0])):
+        sheet.paste(im, (0, H * i))
+    palette = sheet.quantize(256, method=Image.MEDIANCUT)
+    images = [im.quantize(palette=palette, dither=Image.Dither.NONE) for im, _ in frames]
+    images[0].save(out / 'before-after.gif', save_all=True, append_images=images[1:], duration=[t for _, t in frames], loop=0, optimize=True)
+    print(f'before-after.gif: {sum(t for _, t in frames) / 1000:.1f} s')
+
+
+def preview():
+    im = Image.new('RGB', (1280, 640), BACK)
+    picture = Image.open(scene).convert('RGB')
+    picture = picture.resize((picture.width * 640 // picture.height, 640), Image.LANCZOS)
+    left = (picture.width - 620) // 2
+    im.paste(picture.crop((left, 0, left + 620, 640)), (660, 0))
+    d = ImageDraw.Draw(im)
+    d.text((56, 92), 'unity-extractor', font=font(62, True), fill=TEXT)
+    for i, line in enumerate(('A built Unity game', 'back into a Unity project', 'you can open and edit')):
+        d.text((56, 214 + i * 52), line, font=font(38), fill=TEXT)
+    d.text((56, 420), 'Scenes, prefabs, assets, shaders, code', font=font(24), fill=ACCENT)
+    d.text((56, 498), 'Free and open source (MIT), written in Python', font=font(22), fill=SOFT)
+    d.text((56, 534), 'Work in progress. Il2Cpp is experimental.', font=font(22), fill=SOFT)
+    im.quantize(256, method=Image.MEDIANCUT).save(out / 'social-preview.png', optimize=True)
+
+
+gif()
+preview()
