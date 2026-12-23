@@ -9,7 +9,10 @@ a .unitypackage; the packages needed are listed instead."""
 import argparse, fnmatch, gzip, io, os, re, sys, tarfile, time
 from pathlib import Path
 
+import project_files
+
 GUID = re.compile(rb'guid: ([0-9a-f]{32})')
+HIDDEN = '_programs~/'                                             # the programs of a rebuilt shader, which Unity does not import
 TEXT = {'.unity', '.prefab', '.asset', '.mat', '.controller', '.overridecontroller', '.anim', '.mixer', '.shader', '.compute', '.spriteatlas', '.lighting', '.terrainlayer', '.playable', '.mask', '.fontsettings', '.guiskin',
         '.flare', '.rendertexture', '.physicmaterial', '.physicsmaterial2d', '.shadervariants', '.asmdef', '.asmref', '.brush', '.signal', '.preset', '.cubemap', '.meta'}
 
@@ -84,11 +87,14 @@ def main():
     if a.out.exists() and not a.list:
         raise SystemExit(f'{a.out} exists already')
     todo = list(choose(by_path, a.assets, a.project))
-    chosen, outside, asmdefs = set(todo), set(), [n for n in by_path if n.endswith('.asmdef')]
+    chosen, outside, programs, asmdefs = set(todo), set(), set(), [n for n in by_path if n.endswith('.asmdef')]
     while todo and not a.alone:
         path = todo.pop()
         for g in references(a.project, path):
             q = g[5:] if g.startswith('path:') else at.get(g)
+            if q and g.startswith('path:') and HIDDEN in q and (a.project / q).is_file():
+                programs.add(q)
+                continue
             if q is None or q not in by_path:
                 outside.add(g)
             elif q not in chosen and not (a.project / q).is_dir():
@@ -103,8 +109,8 @@ def main():
         chosen = {c for c in chosen if not c.endswith(('.cs', '.dll', '.asmdef', '.asmref', '.rsp'))}
     folders = {os.path.dirname(c) for c in chosen}
     folders |= {f.rsplit('/', n)[0] for f in folders for n in range(1, f.count('/') + 1)}
-    size = sum((a.project / c).stat().st_size for c in chosen)
-    print(f'{len(chosen)} assets, {size / 1e6:.1f} MB; {len(outside)} references to Unity itself or to packages')
+    size = sum((a.project / c).stat().st_size for c in chosen | programs)
+    print(f'{len(chosen)} assets{f" and {len(programs)} shader programs" * bool(programs)}, {size / 1e6:.1f} MB; {len(outside)} references to Unity itself or to packages')
     if a.list:
         print('\n'.join(sorted(chosen)))
         return
@@ -117,8 +123,15 @@ def main():
         for c in sorted(chosen | {f for f in folders if f in by_path}):
             g = by_path[c]
             if (a.project / c).is_file():
-                put(f'{g}/asset', (a.project / c).read_bytes())
+                data = (a.project / c).read_bytes()
+                put(f'{g}/asset', data.replace(HIDDEN.encode(), b'_programs/') if c.endswith('.shader') else data)
             put(f'{g}/asset.meta', (a.project / (c + '.meta')).read_bytes())
+            put(f'{g}/pathname', c.encode())
+        for q in sorted(programs):                                # in the other project they are ordinary files, which Unity can bring along
+            c = q.replace(HIDDEN, '_programs/')
+            g = project_files.guid_for(c)
+            put(f'{g}/asset', (a.project / q).read_bytes())
+            put(f'{g}/asset.meta', f'fileFormatVersion: 2\nguid: {g}\nShaderIncludeImporter:\n  externalObjects: {{}}\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n'.encode())
             put(f'{g}/pathname', c.encode())
     print(f'{a.out}: {a.out.stat().st_size / 1e6:.1f} MB')
 

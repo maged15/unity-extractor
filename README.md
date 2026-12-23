@@ -45,6 +45,10 @@ A third mode exports chosen assets with everything they need:
 
 Textures and meshes keep their shipped bytes; nothing is converted to PNG and compressed a second time.
 
+The programs of `Tank.shader` are in `Tank_programs~` beside it. Unity skips folders whose name ends in `~`, so it does not
+import thousands of programs one by one. Edit them with any text editor: a small editor script notices it and has the
+shader compiled again. If you use Git, check that no ignore rule like `*~` leaves these folders out.
+
 Names that a build keeps only as a hash (animator parameters, mixer parameters, animated paths) are looked for in the
 game's code and hierarchies, and are used only when the hash matches.
 

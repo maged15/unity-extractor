@@ -94,6 +94,7 @@ def main():
             r.files[(name, pid)] = SimpleNamespace(rel=rel, guid=guids[rel], kind='raw', objects=[(name, pid, 0)])
     had = set(out.rglob('*.meta'))
     raw_files.prepare(r)
+    r.visible_programs = not (project / 'Assets/Editor/UnityExtractor/ShaderPrograms.cs').exists()      # only that script notices changes in hidden folders
     for (name, pid), f in sorted(r.files.items(), key=lambda x: x[1].rel):
         want, before = f.rel, sum(map(len, r.notes.values()))
         try:
@@ -112,7 +113,7 @@ def main():
         r.stats['changed files' if want in changed else 'new files'] += (out / f.rel).exists()
     gone = []
     for f in r.files.values():                                      # programs the rebuilt shader no longer has
-        now, was = ((root / f.rel).with_name(Path(f.rel).stem + '_programs') for root in (out, project))
+        now, was = ((root / f.rel).with_name(Path(f.rel).stem + ('_programs' if r.visible_programs else '_programs~')) for root in (out, project))
         if f.rel in changed and (out / f.rel).exists() and now.is_dir() and was.is_dir():
             keep = {p.name.removesuffix('.meta') for p in now.iterdir()}
             gone += [(f.rel, str(p.relative_to(project))) for p in sorted(was.iterdir()) if p.name.removesuffix('.meta') not in keep]

@@ -23,6 +23,11 @@ ENGINE = {b'0' * 32, b'0000000000000000e000000000000000', b'0000000000000000f000
 TEXT = {'.cs', '.txt', '.json', '.xml', '.shader', '.hlsl', '.cginc', '.compute', '.asmdef', '.rsp', '.csv', '.md', '.uss', '.uxml', '.meta', '.yaml', '.html'}
 
 
+def programs(shader):
+    """The folder with a rebuilt shader's programs. Unity does not look into it, so nothing in it has a GUID."""
+    return shader.removesuffix('.shader') + '_programs~/'
+
+
 def tree(root):
     """{path: (size, file)} of everything in a project that belongs to it, folders' .meta files included."""
     out = {}
@@ -186,6 +191,9 @@ class ThreeWay:
         for g, r in self.gb.items():
             if g in self.go and self.go[g] != r:
                 self.moved[r], self.moved[r + '.meta'] = self.go[g], self.go[g] + '.meta'
+        for r in [r for r in self.moved if r.endswith('.shader')]:                             # its programs went along
+            old, new = programs(r), programs(self.moved[r])
+            self.moved.update({f: new + f[len(old):] for f in self.b.keys() | self.t.keys() if f.startswith(old)})
 
     # ---- references ------------------------------------------------------------------------------
     def id_map(self, g):
@@ -347,6 +355,9 @@ class ThreeWay:
         """A file you and the developers changed."""
         base, ours, theirs = self.b[rel].read_bytes(), self.o[self.moved.get(rel, rel)].read_bytes(), self.t[rel].read_bytes()
         suffix = Path(rel).suffix.lower()
+        if suffix == '.shader' and rel in self.moved:                     # renamed: its programs' folder has the new name too
+            old, new = (f'"{Path(programs(x)).name}/'.encode() for x in (rel, self.moved[rel]))
+            base, theirs = base.replace(old, new), theirs.replace(old, new)
         yaml = all(x.startswith(b'%YAML') for x in (base, ours, theirs))
         g = next((g for g, r in self.gb.items() if r == rel), None) if yaml else None
         if yaml:
@@ -373,7 +384,7 @@ class ThreeWay:
             o = self.o.get(at)
             if b is None:                                                 # new in the new build
                 if o is None:
-                    self.put(rel, t)
+                    self.put(at, t)
                     count['new files'] += not rel.endswith('.meta')
                 elif not same(o, t):
                     self.conflict(rel, 'you have a file of the same name')
@@ -436,6 +447,8 @@ class ThreeWay:
 
     def keep_used(self, deleted):
         """Files that are gone on one side but still needed by what the other side has now."""
+        used = self.included({programs(r) for r in self.o if r.endswith('.shader')} if any('_programs~/' in r for r in self.removed) else ())
+        self.removed = [r for r in self.removed if r not in used]
         gone = {GUID.search((self.o[r + '.meta']).read_bytes())[1]: r for r in self.removed if not r.endswith('.meta') and r + '.meta' in self.o}
         need = {GUID.search(self.t[r + '.meta'].read_bytes())[1]: r for r in deleted if not r.endswith('.meta') and r + '.meta' in self.t}
         if gone:
@@ -461,6 +474,16 @@ class ThreeWay:
         if not self.notes['deleted by you: left out']:
             del self.notes['deleted by you: left out']
 
+    def included(self, folders):
+        """The programs in these folders that the shaders include as they are after the merge."""
+        out = set()
+        for f in folders:
+            rel = f.removesuffix('_programs~/') + '.shader'
+            p = self.out / rel if (self.out / rel).exists() else self.o.get(rel)
+            if p and rel not in self.removed:
+                out.update(str(Path(rel).parent / x) for x in re.findall(r'#include "([^"]*_programs~/[^"]+)"', p.read_text(encoding='utf-8', errors='replace')))
+        return out
+
     def check(self):
         """Every reference of the staged files leads to a file, and to an object where that file is staged too."""
         gone, bad = set(self.removed), collections.defaultdict(list)
@@ -484,6 +507,9 @@ class ThreeWay:
                     text = f.read(5) == b'%YAML'
                 ids[rel] = {int(m[2]) for m in ANCHOR.finditer(p.read_bytes())} if text else None
             return ids[rel]
+        for r in sorted(self.included({programs(p.relative_to(self.out).as_posix()) for p in self.out.rglob('*.shader')})):
+            if not (self.out / r).exists() and (r not in self.o or r in gone):
+                bad['shader programs missing'].append(r)
         for p in sorted(self.out.rglob('*')):
             if not p.is_file() or p.suffix == '.meta':
                 continue

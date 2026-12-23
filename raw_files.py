@@ -201,18 +201,18 @@ def property_list(tree):
 def shader(r, sf, pid, f):
     tree = sf.objects[pid].read_typetree()
     if not r.a.no_shaders:
-        tool = shader_tools()
+        tool, visible = shader_tools(), getattr(r, 'visible_programs', False)
         path = r.out / f.rel
         r.w.folder(Path(f.rel).parent)
         try:
             more = [r.b.side.file(n).objects[p].read_typetree() for n, p in r.variants.get((sf.name, pid), ())]
             try:
-                entry = tool.rebuild(tree, path, r.out / 'Assets', r.d3dasm, more)
+                entry = tool.rebuild(tree, path, r.out / 'Assets', r.d3dasm, more, visible)
             except Exception as e:  # noqa: BLE001
                 if not more:
                     raise
                 r.notes['shader variants of another copy left out'].append(f"{tree['m_ParsedForm']['m_Name']}: {type(e).__name__} {str(e)[:160]}")
-                entry = tool.rebuild(tree, path, r.out / 'Assets', r.d3dasm)
+                entry = tool.rebuild(tree, path, r.out / 'Assets', r.d3dasm, visible=visible)
             Path(f'{path}.meta').write_text(pf.shader(f.guid), newline='\n')
             (r.out / '.unity-extractor/shaders').mkdir(parents=True, exist_ok=True)
             (r.out / f'.unity-extractor/shaders/{f.guid}.json').write_text(json.dumps({**entry, 'guid': f.guid}))
@@ -247,8 +247,8 @@ def finish(r):
         svc, at = collection(shaders), 'Assets/Resources/ShippedShaderVariants.shadervariants'        # in Resources: a build only compiles what it can reach
         if svc:
             r.w.put(at, svc, pf.native(pf.guid_for(at), 20000000))
-        code = (Path(__file__).resolve().parent / 'editor/ShippedShaderVariants.cs').read_text()
-        r.w.put(f'{home}/ShippedShaderVariants.cs', code, pf.script(pf.guid_for(f'{home}/ShippedShaderVariants.cs')))
+        for name in ('ShippedShaderVariants.cs', 'ShaderPrograms.cs'):
+            r.w.put(f'{home}/{name}', (Path(__file__).resolve().parent / 'editor' / name).read_text(), pf.script(pf.guid_for(f'{home}/{name}')))
 
 
 def compute(r, sf, pid, f):

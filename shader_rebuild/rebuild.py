@@ -5,7 +5,7 @@ For each shipped shader: the ShaderLab structure comes from its parsed form (sha
 pass's keyword plan from its shipped variants (plan.py), and every shipped program is decompiled by
 d3dasm -- whose output is proven semantically equivalent to the original by recompiling it and
 executing both in its reference interpreter -- then given Unity's parameter names (naming.py) so the
-engine binds it. Programs live one per file in `<shader>_programs/`, selected per stage and keyword
+engine binds it. Programs live one per file in `<shader>_programs~/`, selected per stage and keyword
 combination from the .shader, which keeps its GUID so materials bind unchanged.
 
 The shipped keyword combinations of every rebuilt pass go to a whitelist the editor build stripper
@@ -142,29 +142,30 @@ def guid_for(path: str) -> str:
     return hashlib.md5(('unity-extractor/' + path).encode()).hexdigest()
 
 
-def rebuild(tree: dict, shader_path: Path, assets: Path, stamp: str, more=()) -> dict:
+def rebuild(tree: dict, shader_path: Path, assets: Path, stamp: str, more=(), visible=False) -> dict:
     """Write `shader_path` (.shader) and its programs folder. Returns the whitelist entry.
-    `more`: other copies of the shader in the game, which may hold variants this one lacks."""
+    `more`: other copies of the shader in the game, which may hold variants this one lacks.
+    `visible`: the folder is called `_programs`, and Unity imports every program as an asset of its own."""
     failed = []
     for platform in us.platforms(tree):
         if platform == us.D3D11 and stamp is None:
             failed.append('Direct3D 11 programs need d3dasm')
             continue
         try:
-            return rebuild_from(tree, shader_path, assets, stamp, platform, [t for t in more if platform in us.platforms(t)])
+            return rebuild_from(tree, shader_path, assets, stamp, platform, [t for t in more if platform in us.platforms(t)], visible)
         except Exception as e:  # noqa: BLE001
             failed.append(f'{us.PLATFORMS[platform]}: {type(e).__name__} {e}')
     raise RebuildError('; '.join(failed) or f'no programs for a known graphics API ({tree["platforms"]})')
 
 
-def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platform: int, more=()) -> dict:
+def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platform: int, more=(), visible=False) -> dict:
     pf = tree['m_ParsedForm']
     blob = us.ShaderBlob(tree, platform)
     api = us.PLATFORMS[platform]
     names, flags = pf['m_KeywordNames'], pf['m_KeywordFlags']
     more = [(us.ShaderBlob(t, platform), t['m_ParsedForm']) for t in more]
     stem = shader_path.stem
-    folder_name = f'{stem}_programs'
+    folder_name = f'{stem}_programs' + ('' if visible else '~')      # Unity leaves folders ending in ~ alone
     folder = shader_path.parent / folder_name
     files: dict[str, str] = {}
     lines = [f'Shader {sl.quote(pf["m_Name"])}', '{']
@@ -172,6 +173,8 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
               '\t// decompiled by d3dasm (proven equivalent) with Unity\'s parameter names restored.'] if platform == us.D3D11 else \
              [f'\t// Rebuilt from the shipped game: every program is translated from the shipped {api} code.']
     lines += ['\tProperties', '\t{'] + [f'\t\t{sl.prop_line(p)}' for p in pf['m_PropInfo']['m_Props']] + ['\t}']
+    if not visible:                          # Unity's cache of compiled shaders does not see the programs; editor/ShaderPrograms.cs changes this number after an edit
+        lines += ['\tHLSLINCLUDE', '\t#define PROGRAMS_VERSION 0', '\tENDHLSL']
     whitelist = {'name': pf['m_Name'], 'passes': []}
     plans = {}
     for si, ss in enumerate(pf['m_SubShaders']):
@@ -269,14 +272,16 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
 
     folder.mkdir(parents=True, exist_ok=True)
     rel_folder = str(folder.relative_to(assets))
-    (folder.parent / (folder.name + '.meta')).write_text(meta_folder(guid_for(rel_folder)))
+    if visible:
+        (folder.parent / (folder.name + '.meta')).write_text(meta_folder(guid_for(rel_folder)))
     for existing in folder.glob('*.hlsl'):
         if existing.name not in files:
             existing.unlink()
             existing.with_name(existing.name + '.meta').unlink(missing_ok=True)
     for fname, text in files.items():
         (folder / fname).write_text(text)
-        (folder / (fname + '.meta')).write_text(meta_include(guid_for(f'{rel_folder}/{fname}')))
+        if visible:
+            (folder / (fname + '.meta')).write_text(meta_include(guid_for(f'{rel_folder}/{fname}')))
     shader_path.write_text('\n'.join(lines) + '\n')
     whitelist['programs'] = len(files)
     whitelist['api'] = api

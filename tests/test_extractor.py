@@ -169,12 +169,17 @@ class Files(unittest.TestCase):
             w, g = project_files.Writer(Path(t, 'P')), project_files.guid_for
             for rel, needs in (('Assets/A/Tank.prefab', 'Assets/B/Steel.mat'), ('Assets/B/Steel.mat', 'Assets/B/Rust.asset'), ('Assets/B/Rust.asset', None), ('Assets/B/Unused.asset', None)):
                 w.put(rel, f'%YAML 1.1\nx: {{guid: {g(needs)}, type: 2}}\n'.encode() if needs else b'%YAML 1.1\n', project_files.default(g(rel)))
+            w.put('Assets/A/Glow.shader', 'Shader "Glow" {\n#include "Glow_programs~/ps_1.hlsl"\n}\n', project_files.default(g('Assets/A/Glow.shader')))
+            Path(t, 'P/Assets/A/Glow_programs~').mkdir()
+            Path(t, 'P/Assets/A/Glow_programs~/ps_1.hlsl').write_text('void frag() {}\n')
             out = Path(t, 'o.unitypackage')
             r = subprocess.run([sys.executable, str(ROOT / 'package.py'), str(Path(t, 'P')), str(out), 'Assets/A/*'], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
             with tarfile.open(out) as f:
-                names = {f.extractfile(m).read().decode() for m in f.getmembers() if m.name.endswith('/pathname')}
-        self.assertEqual({n for n in names if Path(n).suffix}, {'Assets/A/Tank.prefab', 'Assets/B/Steel.mat', 'Assets/B/Rust.asset'})
+                read = lambda n: f.extractfile(n).read().decode()
+                names = {read(m.name): m.name.split('/')[0] for m in f.getmembers() if m.name.endswith('/pathname')}
+                self.assertEqual({n for n in names if Path(n).suffix}, {'Assets/A/Tank.prefab', 'Assets/B/Steel.mat', 'Assets/B/Rust.asset', 'Assets/A/Glow.shader', 'Assets/A/Glow_programs/ps_1.hlsl'})
+                self.assertIn('#include "Glow_programs/ps_1.hlsl"', read(names['Assets/A/Glow.shader'] + '/asset'))      # hidden folders do not survive in a package
 
 
 HEADER = '%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n'
@@ -417,6 +422,37 @@ class ThreeWay(unittest.TestCase):
         self.assertTrue(ready)
         self.assertEqual((sorted(got), got['Edited.txt']), (['Edited.txt', 'Mine.asset', 'Used.mat'], 'mine\n'))
         self.assertIn('deleted by you: left out', m.notes)
+
+
+    def test_programs_of_a_shader_both_changed(self):
+        text = lambda *names, v=0, at='Glow': f'Shader "Glow"\n{{\n#define PROGRAMS_VERSION {v}\n  one\n  two\n' + ''.join(f'#include "{at}_programs~/{n}.hlsl"\n  next\n' for n in names) + '}\n'
+        folder = lambda at='Glow', **p: {f'{at}_programs~/{n}.hlsl': t for n, t in p.items()}
+        base = {'Glow.shader': text('a', 'b', 'c'), **folder(a='1', b='2', c='3')}
+        theirs = {'Glow.shader': text('a', 'd', 'e'), **folder(a='1', d='4', e='5')}
+        ready, got, m = self.run_merge(base, theirs, {'Glow.shader': text('a', 'b', 'c', v=7), **folder(a='mine')})
+        self.assertEqual((ready, got), (True, {'Glow.shader': text('a', 'd', 'e', v=7), **folder(a='mine', d='4', e='5')}))
+        # you chose another program where they did too: yours stays, and so does the program it needs
+        ready, got, m = self.run_merge(base, theirs, {'Glow.shader': text('a', 'c', 'c')})
+        self.assertEqual((ready, got['Glow_programs~/c.hlsl']), (True, '3'))
+        self.assertTrue(all((Path(n).name in {Path(g).name for g in got}) for n in re.findall(r'include "([^"]+)', got['Glow.shader'])))
+
+    def test_programs_follow_a_renamed_shader(self):
+        text = lambda at, *names: 'Shader "Glow"\n{\n' + ''.join(f'#include "{at}_programs~/{n}.hlsl"\n  next\n' for n in names) + '}\n'
+        base, theirs = ({'Glow.shader': text('Glow', *n), **{f'Glow_programs~/{x}.hlsl': x for x in n}} for n in ('ab', 'ac'))
+        with tempfile.TemporaryDirectory() as d:
+            for where, files in (('base', base), ('theirs', theirs), ('project', {k.replace('Glow', 'Sub/Shine'): v.replace('Glow_', 'Shine_') for k, v in base.items()})):
+                for rel, t in files.items():
+                    p = Path(d, where, 'Assets', rel)
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(t)
+                    if rel.endswith('.shader'):
+                        Path(f'{p}.meta').write_text(f'guid: {"a" * 32}\n')
+            m = three_way.ThreeWay(Path(d, 'base'), Path(d, 'theirs'), Path(d, 'project'), Path(d), lambda s: None)
+            self.assertTrue(m.run())
+            m.apply(Path(d, 'backup'))
+            at = Path(d, 'project', 'Assets')
+            got = {p.relative_to(at).as_posix(): p.read_text() for p in at.rglob('*') if p.is_file() and p.suffix != '.meta'}
+        self.assertEqual(got, {'Sub/Shine.shader': text('Shine', 'a', 'c'), 'Sub/Shine_programs~/a.hlsl': 'a', 'Sub/Shine_programs~/c.hlsl': 'c'})
 
 
 if __name__ == '__main__':
