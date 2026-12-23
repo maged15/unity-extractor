@@ -4,7 +4,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / 'shader_rebuild')]
-import cross, naming, rebuild, spirv, unity_shader as us  # noqa: E401,E402
+import cross, naming, rebuild, rebuild_compute, shaderlab, smolv, spirv, unity_shader as us  # noqa: E401,E402
 import gl_depth
 
 GLSL = '''#ifdef VERTEX
@@ -280,6 +280,18 @@ class Tessellation(unittest.TestCase):
         self.assertEqual(cross.split_at_barrier(body), 'void gl_main()\n{\n\tint i1;\n\ti1 = 0;\n}\nvoid gl_patch()\n{\n\tint i1;\n\t\ti1 = 1;\n}')
 
 
+class OlderState(unittest.TestCase):
+    def test_a_pass_state_without_the_conservative_field_is_read(self):
+        num = lambda v: {'val': v, 'name': '<noninit>'}
+        blend = {k: num(v) for k, v in (('srcBlend', 1), ('destBlend', 0), ('srcBlendAlpha', 1), ('destBlendAlpha', 0), ('blendOp', 0), ('blendOpAlpha', 0), ('colMask', 15))}
+        stencil = {k: num(v) for k, v in (('pass', 0), ('fail', 0), ('zFail', 0), ('comp', 8))}
+        state = {'rtSeparateBlend': False, 'rtBlend0': blend, 'zClip': num(1), 'zTest': num(4), 'zWrite': num(1), 'culling': num(2), 'offsetFactor': num(0), 'offsetUnits': num(0),
+                 'alphaToMask': num(0), 'stencilOp': stencil, 'stencilOpFront': stencil, 'stencilOpBack': stencil, 'stencilRef': num(0), 'stencilReadMask': num(255),
+                 'stencilWriteMask': num(255), 'lighting': False, 'fogMode': -1}
+        self.assertEqual(shaderlab.state_lines(state), [])
+        self.assertEqual(shaderlab.state_lines({**state, 'zTest': num(0)}), ['ZTest Off'])
+
+
 class OpenGLDepth(unittest.TestCase):
     def test_folded_depth_macros_are_written_for_both_directions(self):
         stages = cross.opengl(BIAS)
@@ -293,6 +305,54 @@ class OpenGLDepth(unittest.TestCase):
         self.assertIn('(1.0 - u_xlat0.x) == 1.0', fragment)
         self.assertIn('u_xlatb0 = u_xlat0.x == 1.0;', fragment)                                                               # the OpenGL side is as it was
         self.assertEqual(notes, ['clip space depth used by the vertex program'])
+
+
+class ComputeLayouts(unittest.TestCase):
+    """The three ways Unity has stored a compute kernel, on invented records."""
+    VARIANT = {'constantBuffers': [{'name': 'Globals', 'byteSize': 16, 'params': []}]}
+    PROGRAM = {'code': [1], 'cbs': [{'name': 'Globals', 'bindPoint': 0}]}
+
+    def kernels(self, kernel):
+        return rebuild_compute.kernels({**self.VARIANT, 'kernels': [kernel]})[0]
+
+    def test_2019_has_one_program_and_no_keywords(self):
+        k = self.kernels({'name': 'Run', **self.PROGRAM})
+        self.assertEqual((k['globalKeywords'], k['localKeywords'], k['variantIndices']), ([], [], [('', 0)]))
+        self.assertEqual(k['uniqueVariants'][0]['cbVariantIndices'], [0])
+
+    def test_2020_maps_keywords_to_programs(self):
+        k = self.kernels({'name': 'Run', 'variantMap': [('', self.PROGRAM), ('FAST', {**self.PROGRAM, 'code': [2]})], 'globalKeywords': ['FAST'], 'localKeywords': []})
+        self.assertEqual(k['variantIndices'], [('', 0), ('FAST', 1)])
+        self.assertEqual([u['code'] for u in k['uniqueVariants']], [[1], [2]])
+
+    def test_2022_is_left_as_it_is(self):
+        unique = {**self.PROGRAM, 'cbVariantIndices': [0]}
+        kernel = {'name': 'Run', 'uniqueVariants': [unique], 'variantIndices': [('', 0)], 'globalKeywords': [], 'localKeywords': []}
+        self.assertEqual(self.kernels(kernel), kernel)
+
+
+class PackedSpirv(unittest.TestCase):
+    """Both versions of the SMOL-V packing, on a few invented instructions."""
+    def packed(self, version):
+        def var(v):
+            out = bytearray()
+            while v > 127:
+                out.append(v & 127 | 128)
+                v >>= 7
+            return bytes(out + bytes([v]))
+
+        def head(op, words):
+            swapped, length = smolv.SWAPS.get(op, op), words - 1 - smolv.LONGER.get(op, 0)
+            return var((swapped & 0xfff0) << 4 | swapped & 15 | (length & 15) << 4 | length >> 4 << 20)
+        zig = lambda v: v * 2 if v >= 0 else -v * 2 - 1
+        plain = (lambda v: v) if not version >> 24 else zig                  # the first version writes these unsigned
+        body = head(71, 3) + var(plain(7)) + var(30) + head(248, 2) + var(zig(9)) + head(61, 4) + var(3) + var(zig(1)) + var(plain(3)) + head(249, 2) + var(zig(-2))
+        return struct.pack('<6I', smolv.MAGIC, version, 0, 100, 0, (5 + 3 + 2 + 4 + 2) * 4) + body
+
+    def test_both_versions_give_the_same_words(self):
+        want = [3 << 16 | 71, 7, 30, 2 << 16 | 248, 9, 4 << 16 | 61, 3, 10, 7, 2 << 16 | 249, 12]
+        for version in (0x00010000, 0x01010000):
+            self.assertEqual(smolv.decode(self.packed(version))[5:], want, hex(version))
 
 
 class ReducedPrecision(unittest.TestCase):

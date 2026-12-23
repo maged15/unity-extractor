@@ -90,6 +90,21 @@ def translate(variant: dict, unique: dict, language: str) -> str:
     return '\n'.join(lines)
 
 
+def kernels(variant: dict) -> list[dict]:
+    """The kernels in the layout Unity has since 2022. 2020 and 2021 map each keyword string to a program of its own;
+    before that a kernel is one program and has no keywords. Before 2022 a program's constant buffers are found by name."""
+    named = {c['name']: i for i, c in reversed(list(enumerate(variant.get('constantBuffers', ()))))}
+    out = []
+    for k in variant['kernels']:
+        if 'variantIndices' not in k:
+            programs = list(k['variantMap']) if 'variantMap' in k else [('', k)]
+            k = {'name': k['name'], 'uniqueVariants': [p for _, p in programs], 'variantIndices': [(combo, i) for i, (combo, _) in enumerate(programs)],
+                 'globalKeywords': k.get('globalKeywords', []), 'localKeywords': k.get('localKeywords', [])}
+        k['uniqueVariants'] = [u if 'cbVariantIndices' in u else {**u, 'cbVariantIndices': [named[c['name']] for c in u['cbs']]} for u in k['uniqueVariants']]
+        out.append(k)
+    return out
+
+
 def rebuild_compute(tree: dict, target: Path, assets: Path, stamp: str | None) -> dict:
     """`stamp`: what identifies the d3dasm build, or None without one."""
     shipped = {v['targetRenderer']: v for v in tree['variants']}
@@ -97,6 +112,7 @@ def rebuild_compute(tree: dict, target: Path, assets: Path, stamp: str | None) -
     if not usable:
         raise rebuild.RebuildError(f'no usable compute code (renderers {sorted(shipped)}{"" if stamp else ", no d3dasm"})')
     variant, language = shipped[usable[0]], RENDERERS[usable[0]]
+    variant = {**variant, 'kernels': kernels(variant)}
     name = tree['m_Name']
     folder_name = f'{target.stem}_kernels'
     folder = target.parent / folder_name

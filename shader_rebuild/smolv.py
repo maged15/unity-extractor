@@ -9,6 +9,8 @@ SWAPS = {71: 0, 61: 1, 62: 2, 65: 3, 79: 4, 72: 7, 248: 8, 59: 9, 133: 10, 129: 
 SWAPS.update({b: a for a, b in list(SWAPS.items())})
 LONGER = {79: 4, 13: 4, 71: 2, 61: 3, 65: 3}                       # shortest length of common instructions
 SHUFFLE, COMPACT, DECORATE, MEMBER = 79, 13, 71, 72
+# The first version of the packing (Unity 2019) writes differences unsigned, except those of these operations, which can point ahead.
+SIGNED_AT_FIRST = {224, 225, 246, 247, 249, 250, 329}
 
 
 def _ops():
@@ -51,6 +53,7 @@ def decode(data, at=0):
     if magic != MAGIC:
         raise ValueError('not SMOL-V')
     at += 24
+    first = not version >> 24
     out = [0x07230203, version & 0xffffff, generator, bound, schema]
     want, last, decorated = size // 4, 0, 0
 
@@ -83,10 +86,10 @@ def decode(data, at=0):
             out.append(last)
             done += 1
         if op in (DECORATE, MEMBER):
-            decorated = (decorated + zig(var())) & 0xffffffff
+            decorated = (decorated + (var() if first else zig(var()))) & 0xffffffff
             out.append(decorated)
             done += 1
-        if op == MEMBER:
+        if op == MEMBER and not first:                  # since the second version the members of one struct share a record
             count = data[at]
             at += 1
             index = offset = 0
@@ -104,7 +107,7 @@ def decode(data, at=0):
                     out += [var() for _ in range(extra)]
             continue
         for _ in range(min(near, n - done)):
-            out.append((last - zig(var())) & 0xffffffff)
+            out.append((last - (var() if first and op not in SIGNED_AT_FIRST else zig(var()))) & 0xffffffff)
             done += 1
         if compact and n <= 9:
             s = data[at]
