@@ -217,7 +217,7 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
         for pi, p in enumerate(ss['m_Passes']):
             if p['m_Type'] == 0:
                 plans[(si, pi)] = planning.plan_pass(blob, p, names, flags, [(b, q['m_SubShaders'][si]['m_Passes'][pi], *us.keywords(q)) for b, q in more])
-    used = set().union(*[set().union(*pl.combos) for pl in plans.values() if pl])
+    used = set().union(*[set().union(*pl.combos) | pl.defined for pl in plans.values() if pl])
     every = dict(zip(names, flags))
     for _, q in more:
         every = {**dict(zip(*us.keywords(q))), **every}

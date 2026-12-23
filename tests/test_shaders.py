@@ -4,7 +4,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / 'shader_rebuild')]
-import cross, naming, rebuild, rebuild_compute, shaderlab, smolv, spirv, unity_shader as us  # noqa: E401,E402
+import cross, naming, plan, rebuild, rebuild_compute, shaderlab, smolv, spirv, unity_shader as us  # noqa: E401,E402
 import gl_depth
 
 GLSL = '''#ifdef VERTEX
@@ -406,6 +406,22 @@ class Linking(unittest.TestCase):
         for keywords, _, _, text in texts['progGeometry']:
             self.assertEqual([x for x in ('TEXCOORD4', 'TEXCOORD5') if f': {x};' in text], sorted(keywords))
         self.assertEqual(fallback['progGeometry'], next(t for k, _, _, t in texts['progGeometry'] if not k))
+
+
+class PassMacros(unittest.TestCase):
+    def test_a_pass_macro_listed_as_a_keyword_is_not_declared(self):
+        keys = ['SHADOWS_DEPTH', 'SHADOWS_CUBE', 'UNITY_PASS_SHADOWCASTER']
+        variant = lambda *k: types.SimpleNamespace(keywords=frozenset(k), gpu_type=17)
+        shipped = {stage: [variant(k, keys[2]) for k in keys[:2]] for stage in ('progVertex', 'progFragment')}
+        old, us.stage_variants = us.stage_variants, lambda blob, p, stage, names: p.get(stage, [])
+        try:
+            made = plan.plan_pass(types.SimpleNamespace(platform=us.D3D11), shipped, keys, [0, 0, 0])
+        finally:
+            us.stage_variants = old
+        self.assertEqual(made.declarations, ['#pragma multi_compile SHADOWS_CUBE SHADOWS_DEPTH'])
+        self.assertEqual(made.defined, {keys[2]})
+        self.assertEqual(sorted(map(sorted, made.combos)), [['SHADOWS_CUBE'], ['SHADOWS_DEPTH']])
+        self.assertEqual(sorted(sorted(v.keywords) for v in made.stages['progVertex']), [['SHADOWS_CUBE'], ['SHADOWS_DEPTH']])
 
 
 class Report(unittest.TestCase):
