@@ -1,7 +1,9 @@
 """Correct MonoBehaviour layouts for shipped player data.
 
-TypeTreeGeneratorAPI builds a class's layout from the game's assemblies, with two mistakes that make
+TypeTreeGeneratorAPI builds a class's layout from the game's assemblies, with three mistakes that make
 UnityPy misread real objects:
+  - a float[,] field is laid out as a float, though Unity does not save arrays of several dimensions
+    (signatures.py takes them out of the assemblies before the library reads them);
   - a string[] / List<string> field is typed "string" instead of a vector, so the reader takes the
     array for one string and loses everything after it (WeaponAudio, Rewired joystick maps, ...);
   - m_Enabled is not marked aligned, though the data pads it to 4 bytes, so m_Script reads three
@@ -9,6 +11,9 @@ UnityPy misread real objects:
 The nodes are fixed before UnityPy builds its tree: its C reader copies the flags at construction, so
 changing a finished node does nothing.
 """
+import struct
+
+import signatures
 from UnityPy.helpers.TypeTreeGenerator import TypeTreeGenerator
 from UnityPy.helpers.TypeTreeNode import TypeTreeNode
 
@@ -16,6 +21,13 @@ ALIGN = 0x4000
 
 
 class ShippedLayouts(TypeTreeGenerator):
+    def load_dll(self, dll):
+        try:
+            dll = signatures.without_multi_arrays(dll)
+        except (ValueError, KeyError, IndexError, struct.error):     # not an assembly as expected: the library gets it as it is
+            pass
+        super().load_dll(dll)
+
     def get_nodes_up(self, assembly, fullname):
         key = (assembly, fullname)
         if key not in self.cache:

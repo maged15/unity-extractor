@@ -1,0 +1,61 @@
+"""Layouts from assemblies, on invented metadata."""
+import struct, sys, unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import signatures  # noqa: E402
+
+
+def assembly(fields, specs):
+    """The smallest .NET file that signatures can be read from: a Field and a TypeSpec table."""
+    blob, at = b'\0', []
+    for s in fields + specs:
+        at.append(len(blob))
+        blob += bytes([len(s)]) + s
+    tables = struct.pack('<IBBBBQQ', 0, 2, 0, 0, 1, 1 << 4 | 1 << 27, 0) + struct.pack('<II', len(fields), len(specs))
+    tables += b''.join(struct.pack('<HHH', 6, 0, a) for a in at[:len(fields)]) + b''.join(struct.pack('<H', a) for a in at[len(fields):])
+    tables += bytes(-len(tables) % 4)
+    version = b'v4.0.30319\0\0'
+    head = struct.pack('<IHHII', 0x424A5342, 1, 1, 0, len(version)) + version + struct.pack('<HH', 0, 2)
+    start = len(head) + 12 + 16
+    head += struct.pack('<II', start, len(tables)) + b'#~\0\0'
+    head += struct.pack('<II', start + len(tables), len(blob)) + b'#Blob\0\0\0'
+    metadata = head + tables + blob
+    cli = struct.pack('<IHHII', 72, 2, 5, 0x2000 + 72, len(metadata)) + bytes(56)
+    body = cli + metadata
+    optional = bytearray(224)
+    struct.pack_into('<H', optional, 0, 0x10B)
+    struct.pack_into('<II', optional, 208, 0x2000, 72)
+    dos = bytearray(64)
+    dos[:2], dos[0x3C:] = b'MZ', struct.pack('<I', 64)
+    pe = b'PE\0\0' + struct.pack('<HHIIIHH', 0x14C, 1, 0, 0, 0, len(optional), 0)
+    place = 64 + len(pe) + len(optional) + 40
+    section = b'.text\0\0\0' + struct.pack('<IIII', len(body), 0x2000, len(body), place) + bytes(16)
+    return bytes(dos) + pe + bytes(optional) + section + body
+
+
+R4, FIELD = 0x0C, 0x06
+MULTI = bytes([0x14, R4, 2, 0, 2, 0, 0])                                 # float[,]
+JAGGED = bytes([0x1D] * 6 + [R4])
+
+
+class ArraysOfSeveralDimensions(unittest.TestCase):
+    def test_only_their_signatures_change_and_keep_their_length(self):
+        fields = [bytes([FIELD]) + MULTI, bytes([FIELD, R4]), bytes([FIELD, 0x1D, R4]),
+                  bytes([FIELD, 0x15, 0x12, 5, 1]) + MULTI]                 # List<float[,]>
+        specs = [bytes([0x15, 0x12, 9, 2, 0x08]) + MULTI]                   # a base class Name<int, float[,]>
+        old = assembly(fields, specs)
+        new = signatures.without_multi_arrays(old)
+        self.assertEqual(len(new), len(old))
+        self.assertEqual(new, assembly([bytes([FIELD]) + JAGGED, fields[1], fields[2], bytes([FIELD, 0x15, 0x12, 5, 1]) + JAGGED],
+                                       [bytes([0x15, 0x12, 9, 2, 0x08]) + JAGGED]))
+
+    def test_an_element_that_is_an_array_itself(self):
+        sig = bytearray([FIELD, 0x14, 0x14, R4, 2, 0, 0, 2, 0, 0])
+        self.assertEqual(signatures.flatten(sig, 1), len(sig))
+        self.assertNotIn(0x14, sig[1:])
+        self.assertEqual(sig[-1], R4)
+
+
+if __name__ == '__main__':
+    unittest.main()

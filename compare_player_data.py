@@ -35,7 +35,7 @@ import UnityPy
 import newer_unity  # noqa: F401
 from unpack import data_dir  # noqa: F401
 from UnityPy.helpers import TypeTreeHelper
-from UnityPy.helpers.TypeTreeGenerator import TypeTreeGenerator
+from layouts import ShippedLayouts as TypeTreeGenerator
 
 SKIP_TYPES = {'Shader'}
 BUILTIN_FILES = {'unity default resources', 'unity_builtin_extra'}

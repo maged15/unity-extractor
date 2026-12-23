@@ -10,7 +10,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compare_player_data as cpd, game_settings, layouts, project_text as pt, unity_text as ut  # noqa: E401,E402
 
-layouts.install(cpd)
 PLACE = '{{fileID: 0, guid: @@{}|{}@@, type: 0}}'
 IGNORED = {'PreloadData', 'AssetBundle', 'MonoScript'}
 BUILTIN = {'unity default resources': '0000000000000000e000000000000000', 'unity_builtin_extra': '0000000000000000f000000000000000'}
