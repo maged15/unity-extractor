@@ -18,6 +18,7 @@ PLACES = ('Assets', 'Packages', 'ProjectSettings')
 GUID = re.compile(rb'^guid: ([0-9a-f]{32})', re.M)
 REF = re.compile(rb'\{fileID: (-?\d+)(?:, guid: ([0-9a-f]{32}), type: (\d))?\}')
 ANCHOR = re.compile(rb'^(--- !u!\d+ &)(-?\d+)', re.M)
+LISTS = ('m_Children', 'm_Component', 'm_Roots')
 ENGINE = {b'0' * 32, b'0000000000000000e000000000000000', b'0000000000000000f000000000000000'}
 TEXT = {'.cs', '.txt', '.json', '.xml', '.shader', '.hlsl', '.cginc', '.compute', '.asmdef', '.rsp', '.csv', '.md', '.uss', '.uxml', '.meta', '.yaml', '.html'}
 
@@ -66,6 +67,13 @@ def merge_lines(base, ours, theirs):
         out += base[at:start] + (x if 0 in touched else y)
         at = end
     return out + base[at:], clashes
+
+
+def merge_items(name, base, ours, theirs):
+    """A list of objects each of which can be there only once: theirs, without what you took out, with what you put in."""
+    b, o, t = ([line for line in v.splitlines() if line.lstrip().startswith('- ')] for v in (base, ours, theirs))
+    got = [x for x in t if x not in b or x in o] + [x for x in o if x not in b and x not in t]
+    return f'  {name}:\n' + ''.join(x + '\n' for x in got) if got else f'  {name}: []\n'
 
 
 def value(block):
@@ -307,11 +315,12 @@ class ThreeWay:
                 out.append(z)
             elif eq(z, x) or eq(z, y):
                 out.append(y)
-            else:
-                got, n = (None, 1) if None in (x, y, z) else merge_lines(*(v.splitlines(True) for v in (x, y, z)))
+            elif name in LISTS and None not in (x, y, z):
+                out.append(merge_items(name, x, y, z))
+            else:                                                        # where the two clash yours stays, the rest of the field is merged
+                got, n = ([y or ''], 1) if None in (x, y, z) else merge_lines(*(v.splitlines(True) for v in (x, y, z)))
                 if n:
                     self.conflict(rel, f'{head[1].rstrip(":")} {fid}, {name}')
-                    got = [y] if y is not None else []
                 out.append(''.join(got))
         return ('\n'.join(head) + '\n' + ''.join(x for x in out if x)).encode('utf-8', 'surrogateescape')
 
@@ -409,9 +418,10 @@ class ThreeWay:
         self.count = count
         self.keep_used(deleted)
         problems = self.check()
-        report = {'files': dict(count), 'removed files': self.removed, 'objects': dict(self.stats), 'to look at': dict(self.notes), 'broken links': problems}
+        report = {'files': {k: v for k, v in count.items() if k != 'removed files'}, 'removed files': self.removed, 'objects': dict(self.stats), 'to look at': dict(self.notes), 'broken links': problems}
         (self.work / 'update-report.json').write_text(json.dumps(report, indent=1, ensure_ascii=False))
-        self.log(', '.join(f'{v} {k}' for k, v in count.items() if v) + f', {sum(not r.endswith(".meta") for r in self.removed)} removed files')
+        count['removed files'] = sum(not r.endswith('.meta') for r in self.removed)
+        self.log(', '.join(f'{v} {k}' for k, v in count.items() if v) or 'nothing to change')
         for k, v in self.notes.items():
             self.log(f'{len(v)} x {k}, e.g. {v[0]}')
         for k, v in problems.items():

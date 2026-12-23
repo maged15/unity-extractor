@@ -6,7 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-import animation_names, audio_clips, avatar_masks, binary_writer, catalog, controllers, project_files, raw_files, unity_fileid, words  # noqa: E401,E402
+import animation_names, audio_clips, avatar_masks, binary_writer, catalog, controllers, project_files, raw_files, three_way, unity_fileid, words  # noqa: E401,E402
 import editor_forms as ef, unity_text as ut  # noqa: E401,E402
 
 crc = lambda s: zlib.crc32(s.encode())
@@ -175,6 +175,78 @@ class Files(unittest.TestCase):
             with tarfile.open(out) as f:
                 names = {f.extractfile(m).read().decode() for m in f.getmembers() if m.name.endswith('/pathname')}
         self.assertEqual({n for n in names if Path(n).suffix}, {'Assets/A/Tank.prefab', 'Assets/B/Steel.mat', 'Assets/B/Rust.asset'})
+
+
+HEADER = '%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n'
+
+
+def scene(objects, extra=''):
+    """A scene of plain objects: [(name, id, parent id, x)]; an object's transform has its id plus one."""
+    kids = lambda i: ''.join(f'  - {{fileID: {n + 1}}}\n' for _, n, up, _ in objects if up == i)
+    return HEADER + ''.join(
+        f'--- !u!1 &{i}\nGameObject:\n  m_Component:\n  - component: {{fileID: {i + 1}}}\n  m_Layer: 0\n  m_Name: {name}\n'
+        f'--- !u!4 &{i + 1}\nTransform:\n  m_GameObject: {{fileID: {i}}}\n  m_LocalPosition: {{x: {x}, y: 0, z: 0}}\n  m_Children:{chr(10) + kids(i) if kids(i) else " []" + chr(10)}  m_Father: {{fileID: {up + 1 if up else 0}}}\n'
+        for name, i, up, x in objects) + extra
+
+
+class ThreeWay(unittest.TestCase):
+    def test_lines(self):
+        m = lambda *v: tuple((''.join(got), n) for got, n in [three_way.merge_lines(*(x.splitlines(True) for x in v))])[0]
+        base = 'a\nb\nc\nd\ne\n'
+        self.assertEqual(m(base, 'a\nB\nc\nd\ne\n', 'a\nb\nc\nd\nE\n'), ('a\nB\nc\nd\nE\n', 0))
+        self.assertEqual(m(base, 'a\nB\nc\nd\ne\n', 'a\nX\nc\nd\nE\n'), ('a\nB\nc\nd\nE\n', 1))        # yours stays, the rest is taken over
+        rnd = random.Random(2)
+        for _ in range(300):
+            b, o = ([str(rnd.randint(0, 9)) for _ in range(rnd.randint(0, 12))] for _ in range(2))
+            self.assertEqual((three_way.merge_lines(b, b, o), three_way.merge_lines(b, o, b), three_way.merge_lines(b, o, o)), ((o, 0),) * 3)
+
+    def test_lists_of_objects(self):
+        text = lambda *n: '  m_Children:\n' + ''.join(f'  - {{fileID: {x}}}\n' for x in n) if n else '  m_Children: []\n'
+        self.assertEqual(three_way.merge_items('m_Children', text(1, 2), text(1, 9), text(3, 1, 2)), text(3, 1, 9))
+        self.assertEqual(three_way.merge_items('m_Children', text(), text(9), text(3)), text(3, 9))
+        self.assertEqual(three_way.merge_items('m_Children', text(1), text(), text(1)), text())
+
+    def run_merge(self, base, theirs, ours):
+        with tempfile.TemporaryDirectory() as d:
+            for where, files in (('base', base), ('theirs', theirs), ('project', {**base, **ours})):
+                for rel, text in files.items():
+                    if text is not None:
+                        p = Path(d, where, 'Assets', rel)
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        p.write_text(text)
+                        Path(f'{p}.meta').write_text(f'fileFormatVersion: 2\nguid: {project_files.guid_for(rel)}\n')
+                (Path(d, where, 'Assets')).mkdir(parents=True, exist_ok=True)
+            m = three_way.ThreeWay(Path(d, 'base'), Path(d, 'theirs'), Path(d, 'project'), Path(d), lambda s: None)
+            ready = m.run()
+            m.apply(Path(d, 'backup'))
+            at = Path(d, 'project', 'Assets')
+            return ready, {p.relative_to(at).as_posix(): p.read_text() for p in at.rglob('*') if p.is_file() and p.suffix != '.meta'}, m
+
+    def test_a_scene_both_changed(self):
+        mine = '--- !u!114 &90\nMonoBehaviour:\n  m_GameObject: {fileID: 3}\n  target: {fileID: 6}\n'
+        base = {'S.unity': scene([('Hull', 3, 0, 0), ('Gun', 5, 3, 1), ('Tree', 7, 0, 4)])}
+        theirs = {'S.unity': scene([('Mast', 3, 5, 2), ('Hull', 5, 0, 0), ('Gun', 7, 5, 1), ('Tree', 9, 0, 6)])}        # one object more: every number moved
+        ours = {'S.unity': scene([('Hull', 3, 0, 8), ('Gun', 5, 3, 1), ('Tree', 7, 0, 4)], mine)}
+        ready, got, m = self.run_merge(base, theirs, ours)
+        self.assertTrue(ready)
+        self.assertEqual(got['S.unity'], scene([('Mast', 3, 5, 2), ('Hull', 5, 0, 8), ('Gun', 7, 5, 1), ('Tree', 9, 0, 6)], mine.replace('fileID: 6', 'fileID: 8').replace('fileID: 3', 'fileID: 5')))
+        self.assertEqual(dict(m.notes), {})
+
+    def test_your_own_files_follow_what_they_point_at(self):
+        g = project_files.guid_for('Gun.prefab')
+        own = HEADER + '--- !u!114 &1\nMonoBehaviour:\n  gun: {fileID: NUMBER, guid: ' + g + ', type: 3}\n'
+        ready, got, _ = self.run_merge({'Gun.prefab': scene([('Gun', 3, 0, 0)]), 'Old.txt': 'x'}, {'Gun.prefab': scene([('Base', 3, 0, 0), ('Gun', 5, 0, 0)]), 'New.txt': 'y'}, {'Mine.asset': own.replace('NUMBER', '4')})
+        self.assertTrue(ready)
+        self.assertEqual((got['Mine.asset'], sorted(got)), (own.replace('NUMBER', '6'), ['Gun.prefab', 'Mine.asset', 'New.txt']))
+
+    def test_what_you_changed_or_still_use_is_not_taken_away(self):
+        g = project_files.guid_for('Used.mat')
+        mat = HEADER + '--- !u!21 &2100000\nMaterial:\n  m_Name: Used\n'
+        base = {'Used.mat': mat, 'Unused.mat': mat, 'Edited.txt': 'a\n', 'Gone.txt': 'b\n'}
+        ready, got, m = self.run_merge(base, {'Gone.txt': 'b\n'}, {'Mine.asset': HEADER + '--- !u!114 &1\nMonoBehaviour:\n  m: {fileID: 2100000, guid: %s, type: 2}\n' % g, 'Edited.txt': 'mine\n', 'Gone.txt': None})
+        self.assertTrue(ready)
+        self.assertEqual((sorted(got), got['Edited.txt']), (['Edited.txt', 'Mine.asset', 'Used.mat'], 'mine\n'))
+        self.assertIn('deleted by you: left out', m.notes)
 
 
 if __name__ == '__main__':

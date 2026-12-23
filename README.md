@@ -12,9 +12,16 @@ There is a second mode for a project you already have:
 
     python unity_extractor.py update "<old game>" "<new game>" "<project>" "<work folder>"
 
-It brings a recovered project up to a newer build of the game and edits only what the developers changed, so your own
-repairs stay. Everything is staged and checked first; the project is touched only when you add `--apply <backup folder>`.
-Texts, sounds, fonts, videos and shaders that changed or are new are written too; what has to be replaced by hand is listed.
+It brings a recovered project up to a newer build of the game and keeps what you changed in it. Everything is staged and
+checked first; the project is touched only when you add `--apply <backup folder>`, and every file it replaces or takes out
+is kept there.
+
+- **A project made by this tool** gets a three-way merge: both builds are recovered, and the difference between them is
+  brought into your project. Files only one side changed are taken from that side. Scenes, prefabs and assets both sides
+  changed are merged object by object and value by value, code and texts line by line. Where both changed the same thing
+  yours stays; `update-report.json` lists it and the shipped version is put into `conflicts`.
+- **A project made by another tool** is edited in place: only the values the developers changed, plus new scenes and
+  assets. Code, packages and project settings are left to you there.
 
 A third mode exports chosen assets with everything they need:
 
@@ -45,6 +52,10 @@ game's code and hierarchies, and are used only when the hash matches.
 
 Work in progress. It was developed on **one game**: Unity 2022.3, Mono, Built-in Render Pipeline, Windows x64,
 Addressables. Only there was the recovered project opened, built and compared in Unity itself.
+
+The three-way update was tried on a small game made for it, in two versions and with edits of every kind in between; the
+result was opened and built in Unity and compared with the real newer version. Editing in place was used to bring the
+one large game from one release to the next.
 
 Two more were recovered but not opened in Unity: a Universal Render Pipeline game made with Unity 2023.2 (complete) and
 a build made with Unity 6000.6 (some scenes and all shaders). Values in four of their scenes were compared with the
