@@ -107,7 +107,7 @@ sit beside each other as below. You need Rust to build it:
     git -C napbat/cfglib apply <this repository>/d3dasm/cfglib.patch
     cargo build --release --manifest-path coconutbird/d3dasm/Cargo.toml
 
-Then set `D3DASM` to `coconutbird/d3dasm/target/release/d3dasm`, or put it on your `PATH`. d3dasm is MIT licensed, see `d3dasm/LICENSE`.
+Then set `D3DASM` to `coconutbird/d3dasm/target/release/d3dasm`, or put it on your `PATH`. Both are MIT licensed, see the licence files in `d3dasm/`.
 A shader that cannot be decompiled is written with its properties only, so materials still keep every value.
 
 ## Use
