@@ -51,7 +51,7 @@ def against_zero(c, came):
 class Finally:
     def __init__(self, w, t):
         self.w, self.x, self.t = w, w.x, t
-        self.body, self.tests, self.ends, self.acts, self.dead = set(), {}, {}, False, set()
+        self.body, self.tests, self.ends, self.acts, self.dead, self.passed = set(), {}, {}, False, set(), set()
 
     def caught(self, v):
         return v is not None and v.op == 'caught' and v.a[0] is self.t
@@ -109,6 +109,24 @@ class Finally:
                 values += [v for q, v in e.a['args'] if q in later] if e.op == 'phi' else self.w.parts(e)
         self.dead = {q for q in stores if q.a[1] not in read}
 
+    def one_way(self, hand):
+        """Where exceptions arrive in several places, those must lead to one without doing anything on the way."""
+        ends, passed = [], set()
+        for n in dict.fromkeys(hand.term[1]):
+            came = hand
+            for _ in range(8):
+                if n.term[0] != 'jump' or any(q.op in DONE for q in n.stmts):
+                    break
+                passed.add(n)
+                came, n = n, n.term[1]
+            ends.append((n, came))
+        if len({n for n, _ in ends}) != 1 or any(real(dict(v.a['args']).get(ends[0][1], v)) is not real(dict(v.a['args']).get(c, v)) for _, c in ends
+                                                 for v in self.w.merges.get(ends[0][0], ())):
+            raise No
+        self.body |= passed
+        self.passed |= passed
+        return ends[0]
+
     def handler(self):
         """The blocks of the handler; on its way the exception is there, and every way ends in passing it on."""
         todo = [At(self.t.hand, 0, {self.t.hand: self.t.begin})]
@@ -142,12 +160,13 @@ class Finally:
             elif kind == 'jump':
                 todo.append(at.to(b.term[1]))
             elif kind == 'landing':
-                todo += [at.to(n) for n in b.term[1]]
+                end, came = self.one_way(b)
+                todo.append(At(end, 0, {**at.came, end: came}))
             elif kind == 'fail':
                 self.acts = True
             else:
                 raise No
-        if not self.ends or self.body & self.t.body:
+        if not self.ends or (self.body - self.passed) & self.t.body:
             raise No
 
     # ---- the ways out of the try block ----------------------------------------------------------
@@ -165,6 +184,8 @@ class Finally:
             kind = b.term[0]
             if kind == 'jump':
                 at = at.to(b.term[1])
+            elif kind == 'landing':
+                at = at.to(b.term[1][0])
             elif kind == 'if' and normal and self.constant(b.term[1], at.came) is not None:
                 at = at.to(b.term[2 if self.constant(b.term[1], at.came) else 3])
             elif kind in ('if', 'fail'):
@@ -353,7 +374,7 @@ class Finally:
         if not self.acts and all(q in self.body or q is t.begin for b in self.body for q in self.preds[b]):
             self.ends, self.tests = {}, {}
             return [], set()                                            # it only passes the exception on, and nothing else runs that code
-        inside = {b for b in t.body if b in self.up}
+        inside = {b for b in t.body if b in self.up and b not in self.body}
         ways, stay = [], set()
         todo = [(p, n) for p in inside for n in dict.fromkeys(self.x.targets(p)) if n not in inside]
         done = set()
@@ -413,7 +434,7 @@ class Finals:
                 todo += [v for _, v in e.a['args']]
             else:
                 todo += self.w.parts(e)
-        self.w.merges = merges
+        self.w.merges, self.w.preds = merges, preds
         return up, preds
 
     @staticmethod
@@ -539,6 +560,7 @@ class Finals:
             self.w.merges[v.block].remove(v)
             v.block, v.a['args'] = to, list(dict.fromkeys((c[1].b, x) for (c, _), x in zip(ways, got)))
             self.w.merges.setdefault(to, []).append(v)
+        t.body -= f.passed
         for b in f.body:
             b.stmts = [q for q in b.stmts if q not in f.dead]
         for b, end in f.ends.items():
@@ -548,7 +570,7 @@ class Finals:
             if b not in f.ends:
                 b.term = ('jump', to)
         if t.hand.term[0] == 'landing':
-            raise Unknown('a finally block with several ways in')
+            t.hand.term = ('jump', t.hand.term[1][0])
         if not f.acts:
             t.begin.term = ('jump', t.first)
 
