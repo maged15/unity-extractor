@@ -2147,7 +2147,7 @@ class Recovery:
             except Unknown as e:
                 if first is None or str(first).startswith('a function of the runtime') and opening and 'of the runtime' not in str(e):
                     first = e
-                homes, opaque = bool(x.homes) if not plain else homes, opaque or bool(x.opaque)
+                homes, opaque = bool(self.last.homes) if not plain else homes, opaque or bool(self.last.opaque)
                 insist = insist or hasattr(e, 'ways')
         raise first
 

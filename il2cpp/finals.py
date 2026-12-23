@@ -296,6 +296,11 @@ class Finally:
                     stay.add(cut[1].b)
                 ways.append((cut, end))
         inside |= stay
+        once = {}
+        for c, a in ways:                                                   # two ways that meet where they are cut go on in one place
+            where = (c[1].b, c[1].i) if c[0] == 'stmt' else (c[1].b, c[2])
+            if once.setdefault(where[0] if c[0] == 'stmt' else where, (where[1], a.b, a.i)) != (where[1], a.b, a.i):
+                raise No
         if self.acts and any(b.term[0] == 'return' for b in inside) or any(a.b in self.body or a.b in stay for _, a in ways):
             raise No                                                        # a way that leaves without it, or goes back into it
         if any(q not in inside for b in stay for q in self.preds[b]):
