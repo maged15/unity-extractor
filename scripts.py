@@ -3,6 +3,8 @@
 Each shipped assembly becomes one of:
   package   it belongs to a Unity package: the package goes into Packages/manifest.json and references
             use the GUIDs of the package's own scripts;
+  original  a third-party library of which the user named the release and it proved to be the game's version
+            (libraries.py): the release's source goes into the project and references use its GUIDs;
   source    decompiled C#, kept only after it compiled without errors against the game's assemblies
             and its scripts serialize the same fields as shipped;
   library   the shipped DLL itself, for anything that could not be proven in source form.
@@ -384,10 +386,12 @@ class Scripts:
         self.sort_out()
         own = [a for a, f in self.fate.items() if f == 'own']
         results = {}
-        self.compiler = find_compiler(self.editor) if self.mode != 'libraries' else None
-        if self.mode != 'libraries' and not self.compiler:
+        self.compiler = find_compiler(self.editor) if self.mode != 'libraries' or self.originals else None
+        if (self.mode != 'libraries' or self.originals) and not self.compiler:
             self.log('scripts: no C# compiler found (install the .NET SDK or any Unity 2021.2 or newer), so code stays as DLLs')
-        if self.compiler:
+        refused = self.use_originals(own) if self.originals and self.compiler else {}
+        own = [a for a in own if self.fate[a] == 'own']
+        if self.compiler and self.mode != 'libraries':
             pick = own if self.mode == 'all' else [a for a in own if a.startswith('Assembly-CSharp') or self.is_game_code(a)]
             with ThreadPoolExecutor(3) as ex:
                 for a, r in zip(pick, ex.map(self.attempt, pick)):
@@ -402,6 +406,8 @@ class Scripts:
                 if folder is not None:
                     shutil.copytree(folder, self.w.root / 'DecompiledForReading' / a, dirs_exist_ok=True)
             self.why[a] = problem or '; '.join(notes)
+            if a in refused:
+                self.why[a] = f'original not used: {refused[a]}; {self.why[a]}'
         self.renamed = [a for a in UNITYS_OWN if self.fate.get(a) == 'library']
         for a, f in self.fate.items():
             if f == 'library':
@@ -412,8 +418,30 @@ class Scripts:
         self.manifest()
         shutil.rmtree(self.work, ignore_errors=True)
         c = collections.Counter(self.fate.values())
-        self.log(f"scripts: {c['source']} assemblies as source, {c['library']} as shipped DLLs, {c['package']} from {len(self.packages)} packages")
+        first = f"{c['original']} assemblies from original releases, " if self.originals else ''
+        self.log(f"scripts: {first}{c['source']} assemblies as source, {c['library']} as shipped DLLs, {c['package']} from {len(self.packages)} packages")
         return self
+
+    originals, skip_plugins = (), ()      # releases of third-party libraries the user has, and plugin files to leave out
+    libraries = {}                         # {assembly replaced by its original: release, version, licence}
+
+    def use_originals(self, own):
+        """Puts in the releases that match; {assembly: why its release was not used}."""
+        import libraries
+        found = libraries.Originals(self, self.originals)
+        results = found.choose([a for a in own if not a.startswith('Assembly-CSharp') and not self.is_game_code(a)])
+        refused, self.libraries = {}, {}
+        for a, (d, problem, notes) in sorted(results.items()):
+            if d:
+                version, licence = found.about(d)
+                self.fate[a], self.why[a] = 'original', '; '.join(notes)
+                self.libraries[a] = {'release': d.release, 'version': version, 'licence file': licence}
+                self.log(f'scripts: {a} from {d.release}' + (f', version {version}' if version else '') + ('' if licence else ', no licence file found'))
+            else:
+                refused[a] = problem
+                self.log(f'scripts: {a} stays as it is: {problem[:300]}')
+        found.install(self.skip_plugins)
+        return refused
 
     def attempt(self, a):
         try:
@@ -455,7 +483,7 @@ class Scripts:
             self.refs[(a, ns, c)] = '{fileID: 11500000, guid: %s, type: 3}' % g
         if a not in ('Assembly-CSharp', 'Assembly-CSharp-firstpass'):
             refs = re.findall(r'<Reference Include="([^"]+)"', (folder / f'{a}.csproj').read_text(encoding='utf-8-sig'))
-            d = {'name': a, 'rootNamespace': '', 'references': sorted(r for r in refs if self.fate.get(r) in ('own', 'source', 'package') and not r.startswith('Assembly-CSharp')),
+            d = {'name': a, 'rootNamespace': '', 'references': sorted(r for r in refs if self.fate.get(r) in ('own', 'source', 'package', 'original') and not r.startswith('Assembly-CSharp')),
                  'includePlatforms': [], 'excludePlatforms': [], 'allowUnsafeCode': True, 'overrideReferences': False, 'precompiledReferences': [], 'autoReferenced': True,
                  'defineConstraints': [], 'versionDefines': [], 'noEngineReferences': False}
             self.w.put(f'{root}/{a}.asmdef', json.dumps(d, indent=4), pf.assembly_definition(pf.guid_for(f'{root}/{a}.asmdef')))
