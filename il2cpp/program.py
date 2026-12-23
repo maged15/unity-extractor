@@ -51,6 +51,7 @@ class Program:
         self.m = metadata if isinstance(metadata, md.Metadata) else md.Metadata(Path(metadata).read_bytes())
         self.l = library if isinstance(library, md.Library) else md.Library(library)
         self.w = self.l.word
+        self.assemblies_at, self.seen, self.friendly = {}, {}, {}
         self.register()
         self.name_types()
         self.map_methods()
@@ -390,11 +391,45 @@ class Program:
         n = next(n for n in (64, 68, 60, 72) if size % n == 0 and all(self.assembly_row(n, k) is not None for k in range(size // n)))
         row = off + n * i
         name, at = self.assembly_row(n, i)
+        self.assemblies_at[i] = at
         culture = struct.unpack_from('<i', m.data, at + 4)[0]
         culture = m.string(culture) if 0 <= culture < m.at['string'][1] else ''
         major, minor, build, revision = struct.unpack_from('<4i', m.data, row + n - 24)
         token = bytes(m.data[row + n - 8:row + n])
         return {'name': name, 'version': (major & 0xffff, minor & 0xffff, build & 0xffff, revision & 0xffff), 'culture': '' if culture == 'neutral' else culture, 'token': token if any(token) else b''}
+
+    def referenced(self, i):
+        """The assemblies that assembly i names; one that has no types of its own only passes on to those it names."""
+        if i not in self.assemblies_at:
+            self.assembly(i)
+        start, count = struct.unpack_from('<ii', self.m.data, self.assemblies_at[i] - 8)     # the two numbers before the name
+        if not (0 <= start and 0 <= count and start + count <= len(self.m.references)):
+            return None
+        return set(self.m.references[start:start + count])
+
+    def sees(self, i):
+        """The assemblies whose types a source file of assembly i can name, or None when the metadata does not tell."""
+        if i not in self.seen:
+            types = collections.Counter()
+            for image in self.m.images:
+                types[image.assembly] += image.typeCount
+            out, left = set(), [i]
+            while left:
+                got = self.referenced(left.pop())
+                if got is None:
+                    out = None
+                    break
+                left += [j for j in got - out if types[j] <= 1]
+                out |= got
+            self.seen[i] = out
+        return self.seen[i]
+
+    def friends(self, image):
+        """The names of the assemblies that an assembly lets at its internal names."""
+        if image.i not in self.friendly:
+            rows = self.attributes(image).get(0x20000001, ())
+            self.friendly[image.i] = {str(v[0]).split(',')[0].strip() for k, v, *_ in rows if v and self.full[self.m.methods[k].declaring].endswith('InternalsVisibleToAttribute')}
+        return self.friendly[image.i]
 
     def assembly_row(self, n, k):
         """(name, position of the name) of assembly record k if records are n bytes long, else None."""

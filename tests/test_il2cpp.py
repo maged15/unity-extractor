@@ -661,5 +661,55 @@ class Attributes(unittest.TestCase):
                 self.assertEqual(x.fits(has) == 'attributes are kept another way in this version', way not in has)
 
 
+class Names(unittest.TestCase):
+    """Which of the methods with the same code a call can have meant."""
+    def lifter(self, sees={0, 1}, friends=()):
+        d = lambda declaring, flags, name: SimpleNamespace(declaring=declaring, flags=flags, name=name)
+        images = [SimpleNamespace(i=i, assembly=i, name=f'{i}.dll') for i in range(3)]
+        x = object.__new__(x64.X64)
+        methods = {0: d(0, 6, 'Caller'), 1: d(1, 6, 'Open'), 2: d(1, 3, 'Internal'), 3: d(2, 6, 'InInternalType'), 4: d(3, 6, 'Unreferenced'), 5: d(1, 6, 'I.Through'), 6: d(0, 1, 'Own')}
+        x.m = SimpleNamespace(methods=methods, types=[SimpleNamespace(flags=v) for v in (1, 1, 0, 1)], image_of={0: images[0], 1: images[1], 2: images[1], 3: images[2]}, string=str)
+        x.p = SimpleNamespace(outer={}, sees=lambda i: sees, friends=lambda image: set(friends))
+        x.d, x.me, x.s = methods[0], Type('def', 'Caller', 0), SimpleNamespace(parent=lambda t: None)
+        return x
+
+    def test_only_what_the_source_could_name(self):
+        x = self.lifter()
+        self.assertEqual([x.nameless(k) for k in range(1, 7)], [False, True, True, True, True, False])
+
+    def test_a_friend_sees_internal_names(self):
+        x = self.lifter(friends={'0'})
+        self.assertEqual([x.nameless(k) for k in (2, 3)], [False, False])
+
+    def test_places_that_hold_nothing(self):
+        x = self.lifter()
+        regs = {('r', 'rcx'): const(0), ('r', 'rdx'): E('undef', (), 64)}
+        x.read = regs.__getitem__
+        x.signature = lambda k: (None, [prim_bool] * k, None)
+        x.conv = SimpleNamespace(arguments=lambda ts, back: ([[(0, 8, ('r', r))] for r in ('rcx', 'rdx')[:len(ts)]], None))
+        self.assertEqual((x.unset(0), x.unset(1)), (0, 1))     # nothing passed: the description is there; one argument: it is not
+
+    def test_a_description_for_each_way(self):
+        x = self.lifter()
+        uses = [E('usage', ('method', (k, None)), 64) for k in (1, 2)]
+        self.assertEqual(x.described(E('phi', {'args': [(None, u) for u in uses]}, 64)), {1, 2})
+
+
+class Returned(unittest.TestCase):
+    """A struct that a getter copies out of its object field by field."""
+    def test_it_is_one_value(self):
+        pair = Type('def', 'Pair', 0, value=True)
+        stores = [E('store', ('local', 0, pair, ((n, pair),), E('param', 0, 64)), 0) for n in (1, 2)]
+        out = E('load', ('local', 0, pair, ()), 64, False, pair)
+        b = SimpleNamespace(stmts=stores, term=('return', out))
+        got = il.Recovery.result(SimpleNamespace(blocks=[b]))
+        self.assertEqual((got.op, [p for p, _ in got.a[1]]), ('make', [((1, pair),), ((2, pair),)]))
+        b.stmts = [stores[0], stores[0]]                                                     # written twice: not a plain copy
+        self.assertIsNone(il.Recovery.result(SimpleNamespace(blocks=[b])))
+
+
+prim_bool = program.prim('bool')
+
+
 if __name__ == '__main__':
     unittest.main()

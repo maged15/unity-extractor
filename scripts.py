@@ -67,6 +67,17 @@ MODULES = ('ai androidjni animation assetbundle audio cloth director imageconver
            'terrainphysics tilemap ui uielements umbra unityanalytics unitywebrequest unitywebrequestassetbundle unitywebrequestaudio unitywebrequesttexture '
            'unitywebrequestwww vehicles video vr wind xr').split()
 UNITYS_OWN = 'Assembly-CSharp', 'Assembly-CSharp-firstpass'
+# Simple names that both the full .NET class library and the engine have as public types: {name: (.NET namespace, engine namespace)}.
+# A game's class library is cut down to what it uses, so the decompiler sees no clash where a compiler in Unity finds one.
+CLASHES = {n: (a, b) for n, a, b in (row.split() for row in (
+    'AsyncOperation System.ComponentModel UnityEngine', 'Component System.ComponentModel UnityEngine', 'CompressionLevel System.IO.Compression UnityEngine',
+    'Cookie System.Net UnityEngine.Experimental.GlobalIllumination', 'Debug System.Diagnostics UnityEngine', 'DefaultValueAttribute System.ComponentModel UnityEngine.Internal',
+    'Directory System.IO UnityEngine.Windows', 'EventProvider System.Diagnostics.Eventing UnityEngine', 'File System.IO UnityEngine.Windows',
+    'Label System.Reflection.Emit UnityEngine.UIElements', 'Matrix4x4 System.Numerics UnityEngine', 'NotNullAttribute System.Diagnostics.CodeAnalysis JetBrains.Annotations',
+    'Object System UnityEngine', 'Ping System.Net.NetworkInformation UnityEngine', 'Plane System.Numerics UnityEngine', 'PureAttribute System.Diagnostics.Contracts JetBrains.Annotations',
+    'Quaternion System.Numerics UnityEngine', 'Random System UnityEngine', 'Range System UnityEngine.SocialPlatforms', 'ReadOnlyAttribute System.ComponentModel Unity.Collections',
+    'ThreadPriority System.Threading UnityEngine', 'Vector2 System.Numerics UnityEngine', 'Vector3 System.Numerics UnityEngine', 'Vector4 System.Numerics UnityEngine'))}
+QUOTED = re.compile(r'//[^\n]*|/\*.*?\*/|@"(?:""|[^"])*"|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])+\'', re.S)
 TABLE_FROM = (2022, 3)         # the Unity version whose packages package_scripts.json was made from
 
 
@@ -170,6 +181,12 @@ class Scripts:
             t = info.read_text(encoding='utf-8-sig')
             keep = [l for l in t.split('\n') if not re.search(r'RegisterGenericJobType|AssemblyVersion|StaticTypeReinit|AssemblyFileVersion|AssemblyInformationalVersion|TargetFramework|CompilationRelaxations|RuntimeCompatibility|Debuggable|SecurityPermission|\[module:', l)]
             info.write_text('\n'.join(keep), encoding='utf-8')
+        for f in folder.rglob('*.cs'):
+            t = f.read_text(encoding='utf-8-sig')
+            new, names = self.aliased(t)
+            if names:
+                f.write_text(new, encoding='utf-8')
+                notes.append(f'{f.stem}: said which {", ".join(names)} is meant')
         mine = {(ns, c) for x, ns, c, _ in self.monos if x == a}
         where = {}
         for f in folder.rglob('*.cs'):
@@ -247,6 +264,44 @@ class Scripts:
             blob = b''.join(p.read_bytes() for p in self.managed.glob('UnityEngine.*Module.dll'))
             self.engine_names = set(re.findall(rb'(?<=\0)[A-Z]\w{2,40}(?=\0)', blob))
         return name.encode() in self.engine_names
+
+    def has_type(self, full):
+        """True when one of the game's assemblies contains this type."""
+        if not hasattr(self, 'contents'):
+            self.contents, self.blobs = {}, {p: p.read_bytes() for p in sorted(self.managed.glob('*.dll'))}
+        name = b'\0' + full.rsplit('.', 1)[-1].encode() + b'\0'
+        for p, blob in self.blobs.items():
+            if name in blob:
+                if p not in self.contents:
+                    try:
+                        self.contents[p] = self.types(p)
+                    except RuntimeError:          # one that only passes names on has no types of its own
+                        self.contents[p] = set()
+                if full in self.contents[p]:
+                    return True
+        return False
+
+    def aliased(self, text):
+        """(the source with an alias for every name that would be ambiguous in Unity, those names).
+
+        Only when the game has exactly one of the two types, and no third one that the file could mean."""
+        imports = re.findall(r'^using ([\w.]+);', text, re.M)
+        code = QUOTED.sub(' ', re.sub(r'^using [^\n]*;', '', text, flags=re.M))
+        around = [ns.rsplit('.', i)[0] for ns in SPACE.findall(code) for i in range(ns.count('.') + 1)]
+        out = {}
+        for name, pair in CLASHES.items():
+            short = name.removesuffix('Attribute')
+            if not all(n in imports for n in pair) or re.search(rf'^using {name} =', text, re.M):
+                continue
+            if not re.search(rf'(?<![\w.]){name}\b' + (rf'|\[\s*{short}\b' if short != name else ''), code):
+                continue
+            meant = [n for n in pair if self.has_type(f'{n}.{name}')]
+            if len(meant) == 1 and not self.has_type(name) and not any(self.has_type(f'{n}.{name}') for n in {*imports, *around} - set(pair)):
+                out[name] = meant[0]
+        if out:
+            at = list(re.finditer(r'^using [^\n]*;[^\n]*\n', text, re.M))[-1].end()
+            text = text[:at] + ''.join(f'using {n} = {ns}.{n};\n' for n, ns in out.items()) + text[at:]
+        return text, list(out)
 
     def layouts(self, a, folder):
         """Serialized fields of every script, shipped against compiled. Puts dropped [field: SerializeField] marks back."""

@@ -465,6 +465,30 @@ class Assemblies(unittest.TestCase):
         self.assertEqual(pv.choose({'2020.3': '1.10.0', '2021.1': '3.0.0-pre.1'}, '2022.1.0f1'), '1.10.0')
 
 
+class Clashes(unittest.TestCase):
+    """A game's cut-down class library hides that a name means two types in Unity."""
+    TEXT = 'using System.Diagnostics;\nusing UnityEngine;\n\nnamespace Mine.Deep\n{\n\tpublic class A { void F() { Debug.Log("x"); } }\n}\n'
+
+    def aliased(self, *has, text=TEXT):
+        import scripts
+        x = object.__new__(scripts.Scripts)
+        x.has_type = lambda full: full in has
+        return x.aliased(text)
+
+    def test_the_type_the_game_has_is_named(self):
+        new, names = self.aliased('UnityEngine.Debug')
+        self.assertEqual(names, ['Debug'])
+        self.assertIn('using UnityEngine;\nusing Debug = UnityEngine.Debug;\n\nnamespace', new)
+
+    def test_nothing_when_it_cannot_be_told(self):
+        for has in ((), ('UnityEngine.Debug', 'System.Diagnostics.Debug'), ('UnityEngine.Debug', 'Debug'), ('UnityEngine.Debug', 'Mine.Debug')):
+            self.assertEqual(self.aliased(*has)[1], [], has)
+
+    def test_only_where_the_name_is_used(self):
+        text = self.TEXT.replace('Debug.Log("x")', 'Print("Debug"); // Debug')
+        self.assertEqual(self.aliased('UnityEngine.Debug', text=text)[1], [])
+
+
 class Buffers(unittest.TestCase):
     def test_buffers_become_plain_variables_on_opengl_only(self):
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'shader_rebuild'))

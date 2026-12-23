@@ -1807,8 +1807,15 @@ class Lifter:
                 width, f = self.natural(t)
                 got.append((o, size, self.emit(E('load', (kind, x, y, path), width, f, t))))
         if not got:
-            raise Unknown(f'no field at {off:#x} of {x.t.name if isinstance(x, E) and x.t else kind}')
+            why = f'no field at {off:#x} of {x.t.name if isinstance(x, E) and x.t else kind}'
+            self.other_class(x, why)
+            raise Unknown(why)
         return self.gather(got, off, n)
+
+    def other_class(self, x, reason):
+        """An object that is of one class or another by the way here has its fields where its own class puts them: take each way alone."""
+        if isinstance(x, E) and real(x).op == 'phi' and len({real(v).t for _, v in real(x).a['args']}) > 1:
+            self.by_ways([(x, 1)], reason, True)
 
     def fork(self, addr):
         """(condition, address, address) where one of two places in the same object is used."""
@@ -1980,7 +1987,9 @@ class Lifter:
             return
         cells = [c for c in self.cells(kind, x, y) if c[0] < off + n and off < c[0] + c[1]]
         if not cells:
-            raise Unknown(f'no field at {off:#x} to write')
+            why = f'no field at {off:#x} to write'
+            self.other_class(x, why)
+            raise Unknown(why)
         for o, size, path, t in cells:
             if o < off or o + size > off + n:
                 raise Unknown('a write to part of a field')
@@ -2428,6 +2437,58 @@ class Lifter:
             i = self.p.outer.get(i)
         return 0 if shown else 1 if image is self.m.image_of[self.d.declaring] else 2, old, k
 
+    def nameless(self, k):
+        """True when the source of this method could not have called k by name."""
+        d = self.m.methods[k]
+        name = self.m.string(d.name)
+        if '<' in name or '.' in name and name not in ('.ctor', '.cctor'):     # made by the compiler, or a way to reach it through an interface only
+            return True
+        image, mine = self.m.image_of[d.declaring], self.m.image_of[self.d.declaring]
+        inside = image is mine
+        if not inside:
+            seen = self.p.sees(mine.assembly)
+            if seen is not None and image.assembly not in seen:
+                return True
+            inside = self.m.string(mine.name).removesuffix('.dll') in self.p.friends(image)
+        around, i = [], self.d.declaring
+        while i is not None:
+            around.append(i)
+            i = self.p.outer.get(i)
+        bases, t = set(), self.me
+        while t is not None:
+            bases.add(t.index)
+            t = self.s.parent(t)
+
+        def let(access, i):                                                  # the six kinds of access, of a member of type i
+            derived = i in bases
+            return access == 6 or i in around or access == 3 and inside or access == 4 and derived or access == 5 and (inside or derived) or access == 2 and inside and derived
+        i = d.declaring
+        if not let(d.flags & 7, i):
+            return True
+        while i is not None:
+            up, v = self.p.outer.get(i), self.m.types[i].flags & 7
+            if up is None:
+                if not (v == 1 or inside):
+                    return True
+            elif not let({2: 6, 3: 1, 4: 4, 5: 3, 6: 2, 7: 5}.get(v, 1), up):
+                return True
+            i = up
+        return False
+
+    def unset(self, k):
+        """How many places that a call of k fills hold nothing: its arguments, and the description after them, which is nothing for a plain method."""
+        _, ts, back = self.signature(k)
+        places, _ = self.conv.arguments([*ts, prim('System.IntPtr')], back)
+        out = 0
+        for n, at in enumerate(places):
+            try:
+                v = real(self.read(at[0][2]))
+            except Unknown:
+                out += 1
+                continue
+            out += v.op == 'undef' or n == len(ts) and not (v.op == 'const' and v.a == 0 or v.op == 'usage')
+        return out
+
     def told(self, k):
         """The forms of a generic method that the lookup tables of this one mention."""
         d, out = self.d, {}
@@ -2532,6 +2593,19 @@ class Lifter:
             return False
         return self.s.simple(t) is not None
 
+    def described(self, x):
+        """The methods whose descriptions a value can be, by the way taken."""
+        out, todo, seen = set(), [real(x)], set()
+        while todo:
+            x = todo.pop()
+            if id(x) not in seen:
+                seen.add(id(x))
+                if x.op == 'phi':
+                    todo += [real(v) for _, v in x.a['args']]
+                elif x.op == 'usage' and x.a[0] == 'method':
+                    out.add(x.a[1][0])
+        return out
+
     def choose(self, rows):
         """Which of the methods that share this code is meant: the last argument says so, or the object it is called on."""
         fits, hidden = [], []
@@ -2550,6 +2624,8 @@ class Lifter:
                 mark = self.read(places[-1][0][2])
             except Unknown:
                 mark = None
+            if mark is not None and mark.op == 'phi' and k in self.described(mark):
+                self.by_ways([(mark, 1)], f'code shared by {len(rows)} methods', True)     # one call for two: a description for each way to it
             if mark is not None and mark.op == 'usage' and mark.a[0] == 'method' and mark is not self.about:   # what this method was told, left in its register, says nothing
                 mk, ms = mark.a[1]
                 if mk == k:
@@ -2587,7 +2663,8 @@ class Lifter:
                     better.append((k, cls, own))
             fits = better or maybe or [f for f in fits if self.m.methods[f[0]].flags & 0x10]
             if len(fits) > 1:                                              # the linker keeps one copy of equal code: any of these does the same
-                fits = sorted((f for f in fits if self.looks(f[0])), key=lambda f: (self.slots is not None and self.waits(f[0]), *self.rank(f[0])))
+                order = lambda k: (self.slots is not None and self.waits(k), self.nameless(k), self.unset(k), *self.rank(k))
+                fits = sorted((f for f in fits if self.looks(f[0])), key=lambda f: order(f[0]))
                 kinds = {self.signature(f[0])[2] for f in fits}
                 if len(kinds) > 1:                                         # structs of the same shape: what the argument is taken from tells them apart
                     sure = [f for f in fits if self.given(f[0])]

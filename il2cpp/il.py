@@ -651,11 +651,7 @@ class Writer:
 
     def friend(self, i):
         """True when the other assembly lets this one in."""
-        there = self.m.image_of[i]
-        if id(there) not in self.rec.friends:
-            rows = self.p.attributes(there).get(0x20000001, ())
-            self.rec.friends[id(there)] = {str(v[0]).split(',')[0].strip() for k, v, *_ in rows if v and self.p.full[self.m.methods[k].declaring].endswith('InternalsVisibleToAttribute')}
-        return self.m.string(self.m.image_of[self.x.d.declaring].name).removesuffix('.dll') in self.rec.friends[id(there)]
+        return self.m.string(self.m.image_of[self.x.d.declaring].name).removesuffix('.dll') in self.p.friends(self.m.image_of[i])
 
     def descends(self, i):
         t = self.x.me
@@ -2023,7 +2019,6 @@ class Recovery:
         else:
             Machine = None                                  # declarations only
         self.machine, self.lifted, self.makers, self.fields = Machine, {}, {}, {}
-        self.friends = {}
         self.good, self.bad, self.reasons = 0, {}, collections.Counter()
         self.border, self.unclear = Border(self), {}
 
@@ -2165,18 +2160,20 @@ class Recovery:
         e = self.result(x)
         if e is not None and e.op == 'make':                          # a large struct, copied piece by piece
             rows = [(p, real(v)) for p, v in e.a[1]]
-            return len(rows) == len(self.s.leaves(e.a[0])) and all(v.op == 'load' and v.a[0] in ('obj', 'ref', 'statics') and (v.a[0] == 'statics' or real(v.a[1]).op == 'param') and v.a[3][:1] and v.a[3][0][0] == f and v.a[3][1:] == p for p, v in rows)
+            return all(sum(leaf[2][:len(p)] == p for p, _ in rows) == 1 for leaf in self.s.leaves(e.a[0])) and all(v.op == 'load' and v.a[0] in ('obj', 'ref', 'statics') and (v.a[0] == 'statics' or real(v.a[1]).op == 'param') and v.a[3][:1] and v.a[3][0][0] == f and v.a[3][1:] == p for p, v in rows)
         return e is not None and (e.op == 'load' and (e.a[0] in ('obj', 'ref') and real(e.a[1]).op == 'param' or e.a[0] == 'statics') and [p[0] for p in e.a[3]] == [f]
                                   or e.op == 'part' and real(e.a[0]).op == 'param' and [p[0] for p in e.a[1]] == [f])
 
     @staticmethod
     def result(x):
         """What a method returns that goes straight to its end and changes nothing on the way."""
-        b, kept = x.blocks[0], {}
+        b, kept, parts = x.blocks[0], {}, {}
         for _ in range(8):
             for q in b.stmts:
-                if q.op == 'store' and q.a[0] == 'local' and not q.a[3] and q.a[1] not in kept:      # a large struct is returned in a variable of the caller
+                if q.op == 'store' and q.a[0] == 'local' and not q.a[3] and q.a[1] not in kept and q.a[1] not in parts:      # a large struct is returned in a variable of the caller
                     kept[q.a[1]] = q.a[4]
+                elif q.op == 'store' and q.a[0] == 'local' and q.a[3] and q.a[1] not in kept and all(p != q.a[3] for p, _ in parts.get(q.a[1], ())):
+                    parts.setdefault(q.a[1], []).append((q.a[3], q.a[4]))                            # or field by field
                 elif q.op != 'load':
                     return None
             if b.term[0] != 'jump':
@@ -2184,8 +2181,8 @@ class Recovery:
             b = b.term[1]
         e = real(b.term[1]) if b.term[0] == 'return' and b.term[1] is not None else None
         if e is not None and e.op == 'load' and e.a[0] == 'local' and not e.a[3]:
-            e = real(kept[e.a[1]]) if e.a[1] in kept else None
-        elif kept:
+            e = real(kept[e.a[1]]) if e.a[1] in kept else E('make', (e.a[2], parts[e.a[1]]), 0, False, e.a[2]) if e.a[1] in parts else None
+        elif kept or parts:
             return None
         while e is not None and e.op in ('zx', 'sx', 'tr'):
             e = real(e.a[0])
