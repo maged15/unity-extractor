@@ -282,7 +282,9 @@ def write(r, sf, pid, f):
         r.w.put(f.rel, raw_text(sf.objects[pid].read_typetree()), pf.text_asset(f.guid))
     elif t == 'Font':
         tree = sf.objects[pid].read_typetree()
-        r.w.put(f.rel, bytes(x & 255 for x in tree['m_FontData']), pf.font(f.guid, tree))
+        ref = r.refs(sf, f.guid)
+        fallbacks = [x for x in (ref(p) for p in tree.get('m_FallbackFonts') or ()) if x != '{fileID: 0}']
+        r.w.put(f.rel, bytes(x & 255 for x in tree['m_FontData']), pf.font(f.guid, tree, fallbacks))
     elif t == 'VideoClip':
         r.w.put(f.rel, resource(r.b, sf, sf.objects[pid].read_typetree()), pf.video(f.guid))
 

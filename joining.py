@@ -51,7 +51,7 @@ def facts(r, k):
         if shape is None:
             tree = inline(r.b, sf, t, tree)
         if t == 'Font' and raw_files.font_ext(r.b, sf, k[1]) != '.fontsettings':       # Unity makes the rest anew from the font file
-            tree = {n: tree.get(n) for n in ('m_Name', 'm_FontData', 'm_FontSize', 'm_FontNames', 'm_FontRenderingMode', 'm_ConvertCase')}
+            tree = {n: tree.get(n) for n in ('m_Name', 'm_FontData', 'm_FontSize', 'm_FontNames', 'm_FontRenderingMode', 'm_ConvertCase', 'm_FallbackFonts')}
         if tree.get('m_TOS'):                                                    # names by hash, in no particular order
             tree = {**tree, 'm_TOS': sorted(tree['m_TOS'], key=repr)}
         if t in ('AudioClip', 'VideoClip'):

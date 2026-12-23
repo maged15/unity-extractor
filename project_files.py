@@ -69,11 +69,12 @@ def compute(guid):
     return HEAD.format(guid) + 'ComputeShaderImporter:\n  externalObjects: {}\n  preprocessorOverride: 0\n' + TAIL
 
 
-def font(guid, tree):
+def font(guid, tree, fallbacks=()):
+    """fallbacks: project references to the fonts this one falls back on."""
     names = ''.join(f'  - {n}\n' for n in tree.get('m_FontNames', [])) or ''
     return HEAD.format(guid) + f"TrueTypeFontImporter:\n  externalObjects: {{}}\n  serializedVersion: 4\n  fontSize: {int(tree.get('m_FontSize') or 16)}\n  forceTextureCase: -2\n" \
         f"  characterSpacing: {tree.get('m_CharacterSpacing', 0)}\n  characterPadding: {tree.get('m_CharacterPadding', 1)}\n  includeFontData: 1\n" + \
-        ('  fontNames:\n' + names if names else '  fontNames: []\n') + '  fallbackFontReferences: []\n  customCharacters: \n' \
+        ('  fontNames:\n' + names if names else '  fontNames: []\n') + ('  fallbackFontReferences:\n' + ''.join(f'  - {x}\n' for x in fallbacks) if fallbacks else '  fallbackFontReferences: []\n') + '  customCharacters: \n' \
         f"  fontRenderingMode: {tree.get('m_FontRenderingMode', 0)}\n  ascentCalculationMode: 1\n  useLegacyBoundsCalculation: {int(tree.get('m_UseLegacyBoundsCalculation', 0))}\n" \
         f"  shouldRoundAdvanceValue: {int(tree.get('m_ShouldRoundAdvanceValue', 1))}\n" + TAIL
 
