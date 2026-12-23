@@ -227,12 +227,11 @@ class Recover:
         return '/'.join(parts)
 
     def free(self, rel):
-        rel = self.spell(rel)
-        stem, ext = os.path.splitext(rel)
+        rel = first = self.spell(rel)
         n = 0
         while rel.lower() in self.taken:
             n += 1
-            rel = f'{stem}_{n}{ext}'
+            rel = self.spell(pf.numbered(first, n))
         self.taken.add(rel.lower())
         return rel
 

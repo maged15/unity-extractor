@@ -18,6 +18,32 @@ def file_name(text, limit=120):
     return text
 
 
+def _split(rel):
+    """(folders, name, where a numbered folder goes): before a Resources folder, else right above the file."""
+    *folders, name = rel.split('/')
+    at = next((i for i, f in enumerate(folders) if i and f.lower() == 'resources'), len(folders))
+    return folders, name, at
+
+
+def numbered(rel, n):
+    """The n-th other place for a file whose name is taken. Unity names an asset after its file, so the name has to stay and
+    a folder keeps the two apart. Above a Resources folder, so that the path Resources.Load asks for stays too."""
+    folders, name, at = _split(rel)
+    return '/'.join([*folders[:at], str(n), *folders[at:], name])
+
+
+def older_name(rel):
+    """What this tool called the file at `rel` when it still numbered names (name_1.ext), or None if `rel` is in no numbered folder."""
+    folders, name, at = _split(rel)
+    at -= 1                                                    # the folder before Resources, or the file's own
+    if at < 1 or not re.fullmatch(r'[1-9]\d*', folders[at]):
+        return None
+    stem, dot, ext = name.rpartition('.')
+    if not dot:
+        stem, ext = name, ''
+    return '/'.join([*folders[:at], *folders[at + 1:], f'{stem}_{folders[at]}{dot}{ext}'])
+
+
 def native(guid, main):
     return HEAD.format(guid) + f'NativeFormatImporter:\n  externalObjects: {{}}\n  mainObjectFileID: {main}\n' + TAIL
 
