@@ -19,7 +19,8 @@ def run(old, new, project, index, scene, out, old_index=None):
     in_doc = set(asset.order)
     exported = lambda obj: obj.type.value not in kinds       # scene meshes/materials the project keeps as files
     kinds = set(asset.kind.values()) | {1, 4, 224, 114, 23, 33, 64, 65, 135, 136, 54, 82, 108, 198, 199, 137, 222, 223, 225}
-    fresh, nxt = {}, max(max(in_doc), max(osf.objects)) + 1
+    mine = in_doc - osf.objects.keys()                       # added in the project, or by the tool that made it
+    fresh, nxt = {}, ut.next_id(*in_doc, *osf.objects)
     for pid, obj in nsf.objects.items():
         if pid not in pairs and obj.type.name not in IGNORED and not exported(obj):
             fresh[pid] = nxt
@@ -81,16 +82,28 @@ def run(old, new, project, index, scene, out, old_index=None):
         names = {c.name: c for c in new.node(nsf, pid).children}
         sets = {n: ut.field_text(c, tb[n], ref_text) for n, c in names.items()
                 if n in tb and n != 'm_Script' and (n not in ta or settle(ta[n], old_key) != settle(tb[n], new_key))}
+        for n in ('m_Component', 'm_Children') if mine else ():
+            if n in sets:                                    # what hangs on this object only in the project stays there
+                own = [i for i in (int(r.get('component', r)['fileID']) for r in asset.tree(o).get(n) or ()) if i in mine]
+                rows = ''.join(f"  - {'component: ' if n == 'm_Component' else ''}{{fileID: {i}}}\n" for i in own)
+                sets[n] = sets[n].replace(f'{n}: []', f'{n}:') + rows if rows else sets[n]
         dels = [n for n in ta if n not in tb and n not in ('m_Tag',)]
         if obj.type.name == 'MonoBehaviour' and dels or sets:
             edits[o] = {'set': sets, 'del': dels if obj.type.name == 'MonoBehaviour' else []}
             stats['edited'] += 1
         else:
             stats['same'] += 1
-    removed = [f for f in asset.order if f not in back]
+    removed = [f for f in asset.order if f not in back and f not in mine]
+    for f in asset.order:
+        if asset.kind[f] == 1660057539:                      # SceneRoots, which a build does not contain
+            was = [int(r['fileID']) for r in asset.tree(f).get('m_Roots') or ()]
+            now = [pairs.get(t, fresh.get(t)) for t in (b.transform.get(g) for g in b.roots)]
+            now = [t for t in was if t in now or t in mine] + [t for t in now if t is not None and t not in was]
+            if now != was:
+                edits[f] = {'set': {'m_Roots': '  m_Roots:\n' + ''.join('  - {fileID: %d}\n' % t for t in now)}, 'del': []}
     stats['removed'] = len(removed)
     pickle.dump({'scene': scene, 'was': osf.name, 'edits': edits, 'added': added, 'removed': removed, 'embedded': meshes,
-                 'fresh': fresh, 'pairs': pairs, 'project': {k: dict(v) for k, v in learn.project.items()},
+                 'fresh': fresh, 'next': nxt, 'pairs': pairs, 'project': {k: dict(v) for k, v in learn.project.items()},
                  'partner': {k: dict(v) for k, v in learn.partner.items()}}, open(out / f'level{index}.tmp', 'wb'))
     (out / f'level{index}.tmp').rename(out / f'level{index}.pkl')
     clash = sum(len(v) > 1 for v in learn.project.values()), sum(len(v) > 1 for v in learn.partner.values())

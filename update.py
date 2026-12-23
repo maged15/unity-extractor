@@ -13,7 +13,7 @@ settings are left to you there.
 
 Everything goes to <work folder>/staged first, every link is checked, and the project is touched only with --apply, which
 backs up each file it replaces. What has finished is not run again, so an interrupted update can simply be started again."""
-import argparse, json, shutil, subprocess, sys, time
+import argparse, collections, json, pickle, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -55,6 +55,24 @@ def three_ways(a, work, options):
         raise SystemExit('not installed: some links lead nowhere, see update-report.json')
 
 
+def moved_classes(old, new):
+    """Script classes that only changed their namespace: gone in the new build, and one class of that name is new in it."""
+    def names(game):
+        side, out = cpd.Side(game, version=game_settings.unity_version(cpd.data_dir(game))), set()
+        for o in side.file('globalgamemanagers.assets').objects.values():
+            if o.type.name == 'MonoScript':
+                t = o.read_typetree()
+                out.add((t['m_Namespace'] + '.' if t['m_Namespace'] else '') + t['m_ClassName'])
+        return out
+    a, b = names(old), names(new)
+    short = lambda n: n.rsplit('.', 1)[-1]
+    gone, come = ([n for n in x if n not in y] for x, y in ((a, b), (b, a)))
+    count = collections.Counter(map(short, come))
+    left = collections.Counter(map(short, gone))
+    to = {short(n): n for n in come}
+    return {n: to[short(n)] for n in sorted(gone) if count[short(n)] == 1 == left[short(n)]}
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for a in ('old', 'new', 'project', 'work'):
@@ -78,6 +96,8 @@ def main():
     types = work / 'reference-types.json'
     if not types.exists():
         layouts.dump_reference_types(cpd.data_dir(a.new), types)
+    if not (work / 'moved-classes.json').exists():
+        (work / 'moved-classes.json').write_text(json.dumps(moved_classes(a.old, a.new), indent=1))
 
     def step(name, done, *args, note=None):
         mark = work / f'{done}.done'
@@ -100,6 +120,16 @@ def main():
         list(ex.map(lambda k: step(f'scenes, part {k + 1} of {a.jobs}', f'scenes-{k}of{a.jobs}', HERE / 'patch_scenes.py', a.old, a.new, types, a.project, work / 'patches', *both[k::a.jobs]), range(a.jobs)))
     step('linking assets', 'links', HERE / 'link_assets.py', a.old, types, a.project, work)
     step('changed and new assets', 'assets', HERE / 'merge_assets.py', a.old, a.new, types, a.project, work, work / 'staged', *(['--paths', a.paths] if a.paths else []))
+    with open(work / 'merge.pkl', 'rb') as f:
+        lacking = sorted({k[1] for k in pickle.load(f)['missing'] if isinstance(k, tuple) and k[0] == 'MonoScript'})
+    if lacking:
+        for name in ('links', 'assets', 'raw', 'new-scenes'):                # they have to see the new files
+            (work / f'{name}.done').unlink(missing_ok=True)
+        (work / 'project-index.pkl').unlink(missing_ok=True)
+        shutil.rmtree(work / 'staged', ignore_errors=True)
+        raise SystemExit(f'The project lacks {len(lacking)} scripts of the new build: {", ".join(lacking[:20])}{" ..." if len(lacking) > 20 else ""}.\n'
+                         'Bring its code up to date first, then start this again. To get the new code as source:\n'
+                         f'  python unity_extractor.py recover "{a.new}" "<empty folder>" --no-assets --scenes ""')
     step('changed and new texts, sounds and shaders', 'raw', HERE / 'raw_update.py', a.old, a.new, types, a.project, work, work / 'staged')
     if set(after) - set(before):
         step('new scenes', 'new-scenes', HERE / 'new_scenes.py', a.new, types, a.project, work, work / 'staged')

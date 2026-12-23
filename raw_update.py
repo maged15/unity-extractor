@@ -2,11 +2,11 @@
 """Update mode: texts, sounds, fonts, videos and shaders that are new or changed in the newer build.
 
 merge_assets.py lists them, because Unity imports them from a file format of their own; here they are written
-with the same code as in a recovery from scratch. A changed file keeps its path, GUID and import settings.
+with the same code as in a recovery from scratch. A changed file keeps its path and GUID, and its import settings unless it is a sound.
 What the project has changed itself (a text that differs from the old build, a shader that was not rebuilt by this
 tool) is left alone and listed.
 Usage: raw_update.py <old game> <new game> <reference types> <project> <run dir> <staged dir> [--no-shaders]"""
-import collections, json, pickle, shutil, sys, time
+import collections, json, pickle, re, shutil, sys, time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -50,7 +50,7 @@ def main():
     packed = any(x[2].upper().startswith('CAB-') for x in changes.values()) or any(x[0].upper().startswith('CAB-') for t in RAW for x in merge['todo'].get(t, ()))
     r = Update(Build(game, types, packed), project, out, '--no-shaders' not in sys.argv)
     find = lambda name: r.b.side.env.get_cab(name) if name.upper().startswith('CAB-') else r.b.side.file(name)
-    todo, changed, old = merge['todo'], set(), {}
+    todo, changed, old, heard, sounds = merge['todo'], set(), {}, set(), {}
 
     def edited(rel, name, pid):
         """Whether the project's text is no longer the one of the old build."""
@@ -89,6 +89,8 @@ def main():
             r.notes["changed by the developers and in the project too: the project's own version stays"].append(rel)
         else:
             changed.add(rel)
+            if t == 'AudioClip':
+                heard.add(rel)
             r.files[(name, pid)] = SimpleNamespace(rel=rel, guid=guids[rel], kind='raw', objects=[(name, pid, 0)])
     had = set(out.rglob('*.meta'))
     raw_files.prepare(r)
@@ -100,7 +102,12 @@ def main():
             r.notes['not written'].append(f'{f.rel}: {type(e).__name__} {str(e)[:160]}')
         failed = sum(map(len, r.notes.values())) > before
         if want in changed:
-            for p in (out / f'{f.rel}.meta', *([out / f.rel] if failed else [])):          # the project's own .meta stays; a poorer copy never replaces a file
+            meta = out / f'{f.rel}.meta'
+            if want in heard and meta.exists() and not failed:              # quality and format belong to the new data
+                keep = dict(re.findall(r'(?m)^  (userData|assetBundleName|assetBundleVariant):(.*)$', (project / f'{want}.meta').read_text(encoding='utf-8')))
+                text = re.sub(r'(?m)^guid: .*$', f'guid: {f.guid}', meta.read_text(encoding='utf-8'), count=1)
+                sounds[want] = re.sub(r'(?m)^  (userData|assetBundleName|assetBundleVariant):.*$', lambda m: f'  {m[1]}:{keep.get(m[1], "")}', text)
+            for p in (meta, *([out / f.rel] if failed else [])):                   # else the project's own .meta stays; a poorer copy never replaces a file
                 p.unlink(missing_ok=True)
         r.stats['changed files' if want in changed else 'new files'] += (out / f.rel).exists()
     gone = []
@@ -113,6 +120,8 @@ def main():
     for p in set(out.rglob('*.meta')) - had:                       # what the project has already keeps its GUID
         if (project / p.relative_to(out)).exists():
             p.unlink()
+    for rel, text in sounds.items():
+        (out / f'{rel}.meta').write_text(text, encoding='utf-8', newline='\n')
     entries = [json.loads(p.read_text()) for p in sorted((out / '.unity-extractor/shaders').glob('*.json'))]
     shutil.rmtree(out / '.unity-extractor', ignore_errors=True)
     if entries and (project / VARIANTS).exists():                   # a project of this tool: its list of shipped variants follows

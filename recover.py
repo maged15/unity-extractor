@@ -161,6 +161,7 @@ class Recover:
             self.names.add(self.h[sf.name])
         paths, lost = ef.learn_names(self.names, self.words, self.shared, self.strings, ef.scene_files(side))
         self.log(f'{sum(len(s.objects) for s in self.shared)} shared objects read; {len(paths) - len(lost)} of {len(paths)} animated paths found')
+        self.loops = ef.looping_placeholders(self.b, self.shared)
         self.scene_guids = game_settings.scene_guids(self.shared)
         self.scene_files = {}
         for i, rel in enumerate(self.scenes):
@@ -426,7 +427,7 @@ class Recover:
         if t == 'AnimatorController':
             return ef.controller_docs(tree, guid, ref, self.names, lambda why: self.notes['controller simplified'].append(f"{tree['m_Name']}: {why}"))
         if t == 'AnimationClip':
-            return ef.clip_docs(fid, self.b.node(sf, pid), tree, ref, self.names, lambda why: self.notes['animation incomplete'].append(f"{tree['m_Name']}: {why}"), lambda v: self.fields(sf, v))
+            return ef.clip_docs(fid, self.b.node(sf, pid), ef.with_loop(tree, (sf.name, pid) in self.loops), ref, self.names, lambda why: self.notes['animation incomplete'].append(f"{tree['m_Name']}: {why}"), lambda v: self.fields(sf, v))
         if t == 'AudioMixerController' or t in mixers.PARTS:
             mixer = tree if t == 'AudioMixerController' else sf.objects[tree['m_AudioMixer']['m_PathID']].read_typetree()
             return mixers.docs(t, fid, tree, mixer, guid, ref, self.strings, lambda why: self.notes['mixer simplified'].append(f"{mixer['m_Name']}: {why}"))

@@ -314,7 +314,7 @@ class App:
     def check_python(self):
         """Whether the Python packages the extractor needs are there."""
         need = [re.split(r'[=<>]', l)[0].strip() for l in (HERE / 'requirements.txt').read_text().splitlines() if l.strip()]
-        code = 'import importlib.util as u, os, sys; sys.path += [p for p in [os.environ.get("GHPC_NUMPY")] if p]; print(",".join(n for n in sys.argv[1:] if u.find_spec({"Pillow": "PIL"}.get(n, n)) is None))'
+        code = 'import importlib.util as u, os, sys; sys.path += [p for p in [os.environ.get("UNITY_EXTRACTOR_NUMPY")] if p]; print(",".join(n for n in sys.argv[1:] if u.find_spec({"Pillow": "PIL"}.get(n, n)) is None))'
         try:
             r = subprocess.run([self.python, '-c', code, *need], capture_output=True, text=True, timeout=60)
             self.ready = [x for x in r.stdout.strip().split(',') if x] if r.returncode == 0 else need

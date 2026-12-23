@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Compare a built player's serialized data with vanilla's, object by object.
+"""Compare a rebuilt player's serialized data with the shipped one's, object by object.
 
-The gunner-sight bugs were data AssetRipper exported wrong (empty reticle ScriptableObjects,
-post-process profiles missing effects): shader and code checks cannot see that. This reads every
-object of both players -- engine types through Unity's type trees, MonoBehaviours through trees
+Compiling and starting say nothing about data that came back wrong, such as an empty asset or a
+lost reference. This reads every object of both players -- engine types through Unity's type trees, MonoBehaviours through trees
 generated from each player's own Managed assemblies, [SerializeReference] data likewise -- turns
 object references into names that mean the same in both builds (scene objects by hierarchy path,
 assets by type + name, Unity built-ins by id), and compares the results as multisets: per scene

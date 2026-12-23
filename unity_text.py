@@ -35,6 +35,11 @@ class Node:
         return k[0].children[1] if len(k) == 1 and k[0].name == 'Array' and len(k[0].children) == 2 else None
 
 
+def next_id(*ids):
+    """A number for a new object with room above it. Unity gives SceneRoots the highest one there is, and nothing can follow that."""
+    return max([0, *(i for i in ids if i < 1 << 62)]) + 1
+
+
 def set_version(text):
     """Write for the editor version the game was made with."""
     global VERSION

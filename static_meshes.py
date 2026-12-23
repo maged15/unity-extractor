@@ -17,11 +17,11 @@ from pathlib import Path
 
 try:
     import numpy as np
-except ImportError:          # tools/pyenv has none: GHPC_NUMPY names a site-packages folder of the same Python version
-    sys.path.append(os.environ['GHPC_NUMPY'])
+except ImportError:          # UNITY_EXTRACTOR_NUMPY can name a site-packages folder of the same Python version
+    sys.path.append(os.environ['UNITY_EXTRACTOR_NUMPY'])
     import numpy as np
 
-sys.path[:0] = [str(Path(__file__).resolve().parents[1] / 'scripts'), str(Path(__file__).resolve().parent)]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compare_player_data as cpd  # noqa: E402
 from UnityPy.helpers.ResourceReader import get_resource_data  # noqa: E402
 

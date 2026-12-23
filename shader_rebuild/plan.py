@@ -136,7 +136,7 @@ def plan_pass(blob, pass_tree: dict, keyword_names: list, keyword_flags: list) -
     if special:
         plan.declarations.append('#pragma multi_compile_instancing')
     if 'PROCEDURAL_INSTANCING_ON' in universe:
-        plan.declarations.append('#pragma instancing_options procedural:ghpc_procedural_setup')
+        plan.declarations.append('#pragma instancing_options procedural:shipped_procedural_setup')
     for g in global_groups:
         plan.declarations.append('#pragma multi_compile ' + ('' if always_on(g) else '_ ') + ' '.join(g))
     for g in local_groups:

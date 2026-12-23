@@ -33,4 +33,4 @@ def file_id(namespace: str, name: str) -> int:
 
 
 if __name__ == '__main__':
-    print(file_id('GHPC.UI.Hud.Objectives', 'ObjectiveListItem'))
+    print(file_id('UnityEngine.UI', 'Image'))

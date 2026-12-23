@@ -189,6 +189,33 @@ def scene(objects, extra=''):
         for name, i, up, x in objects) + extra
 
 
+class InPlace(unittest.TestCase):
+    def test_new_numbers_stay_below_scene_roots(self):
+        import unity_text
+        self.assertEqual(unity_text.next_id(5, 2 ** 63 - 1, -8), 6)
+        self.assertEqual(unity_text.next_id(), 1)
+
+    def test_loop_of_a_clip_without_keys(self):
+        import editor_forms
+        clip = {'m_MuscleClip': {'m_LoopTime': False, 'm_StopTime': 1.0}, 'm_ClipBindingConstant': {'genericBindings': [], 'pptrCurveMapping': []}}
+        self.assertTrue(editor_forms.with_loop(clip, True)['m_MuscleClip']['m_LoopTime'])
+        self.assertIs(editor_forms.with_loop(clip, False), clip)
+        clip['m_ClipBindingConstant']['genericBindings'] = [{}]
+        self.assertIs(editor_forms.with_loop(clip, True), clip)
+
+    def test_links_to_textures_made_native(self):
+        import install_staged
+        a, b = 'a' * 32, 'b' * 32
+        text = '%YAML 1.1\n' + ''.join(f'  t: {{fileID: 2800000, guid: {g}, type: 3}}\n' for g in (a, b))
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d, 'project/Assets/M.mat')
+            p.parent.mkdir(parents=True)
+            p.write_text(text)
+            self.assertEqual(install_staged.make_native({a.encode()}, Path(d, 'project'), Path(d, 'backup')), 1)
+            self.assertEqual(p.read_text(), text.replace(f'{a}, type: 3', f'{a}, type: 2'))
+            self.assertEqual(Path(d, 'backup/Assets/M.mat').read_text(), text)
+
+
 class ThreeWay(unittest.TestCase):
     def test_lines(self):
         m = lambda *v: tuple((''.join(got), n) for got, n in [three_way.merge_lines(*(x.splitlines(True) for x in v))])[0]

@@ -296,6 +296,31 @@ def clip_docs(fid, node, tree, ref, names, warn=None, fields=None):
     return out
 
 
+def looping_placeholders(build, files):
+    """{(file name, id)} of the clips a looping state plays. For a clip without keys, such as the ones an override controller
+    fills in, a build writes default settings, and whether it loops is left in the state only."""
+    out = set()
+    for sf in files:
+        for o in sf.objects.values():
+            if o.type.name != 'AnimatorController':
+                continue
+            t = o.read_typetree()
+            for m in t['m_Controller']['m_StateMachineArray']:
+                for st in (x['data'] for x in m['data']['m_StateConstantArray']):
+                    nodes = [n['data']['m_ClipID'] for b in st['m_BlendTreeConstantArray'][:1] for n in b['data']['m_NodeArray']]
+                    if st.get('m_Loop') and len(nodes) == 1 and nodes[0] < len(t['m_AnimationClips']):
+                        x = build.target(sf, t['m_AnimationClips'][nodes[0]])
+                        if x and x[1] is not None:
+                            out.add((x[1].name, x[2]))
+    return out
+
+
+def with_loop(tree, loops):
+    if not loops or tree['m_ClipBindingConstant']['genericBindings'] or tree['m_ClipBindingConstant']['pptrCurveMapping']:
+        return tree
+    return {**tree, 'm_MuscleClip': {**tree['m_MuscleClip'], 'm_LoopTime': True}}
+
+
 def controller_docs(tree, guid, ref, names=None, warn=None):
     """[(file id, text)] of a controller, its state machines, states and transitions."""
     import controllers

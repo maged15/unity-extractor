@@ -8,7 +8,7 @@ Usage: prove.py <game dir> <reftypes.json> <ExportedProject> <level index:scene 
 import collections, json, math, re, sys
 from pathlib import Path
 
-sys.path[:0] = [str(Path(__file__).resolve().parents[1] / 'scripts'), str(Path(__file__).resolve().parent)]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compare_player_data as cpd, layouts, unity_text as ut, project_text as pt  # noqa: E401,E402
 
 layouts.install(cpd)

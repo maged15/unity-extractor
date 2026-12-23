@@ -4,17 +4,13 @@ References are followed in parallel through all three, so "this shipped object i
 is learned from real links. A reference the project does not have yet is written as a placeholder
 naming the new build's object ({fileID: 0, guid: @@file|pid@@, type: 0}) and resolved at the end.
 """
-import collections, hashlib, re, sys
+import collections, hashlib, json, re, sys
 from pathlib import Path
 
-sys.path[:0] = [str(Path(__file__).resolve().parents[1] / 'scripts'), str(Path(__file__).resolve().parent)]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compare_player_data as cpd, game_settings, layouts, project_text as pt, unity_text as ut  # noqa: E401,E402
 
 layouts.install(cpd)
-MOVED = {'GHPC.Weapons.AmmoStoredVisual': 'GHPC.Weaponry.AmmoStoredVisual',
-         'GHPC.Weapons.AmmoVisualPlaceholder': 'GHPC.Weaponry.AmmoVisualPlaceholder',
-         'GHPC.Weapons.LoadoutSnapshot': 'GHPC.Weaponry.LoadoutSnapshot',
-         'ShotTraceVisual': 'GHPC.Effects.ShotTraceVisual'}
 PLACE = '{{fileID: 0, guid: @@{}|{}@@, type: 0}}'
 IGNORED = {'PreloadData', 'AssetBundle', 'MonoScript'}
 BUILTIN = {'unity default resources': '0000000000000000e000000000000000', 'unity_builtin_extra': '0000000000000000f000000000000000'}
@@ -33,12 +29,14 @@ class Build:
         layouts.use_reference_types(reftypes, self.side.generator, self.side.bundle_files)
         self.tags = ut.read_tags(self.side.file('globalgamemanagers').objects.values())
         self.layout, self.idents = {}, {}
+        moved = Path(reftypes).with_name('moved-classes.json') if reftypes else None                   # old name -> new name, see update.py
+        self.moved = json.loads(moved.read_text()) if moved and moved.exists() else {}
 
     def cls(self, sf, obj):
         if obj.type.name != 'MonoBehaviour':
             return obj.type.name
         c = self.side.script_of(sf, obj)
-        return MOVED.get(c, c)
+        return self.moved.get(c, c)
 
     def tree(self, sf, pid):
         obj = sf.objects[pid]

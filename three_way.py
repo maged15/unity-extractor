@@ -11,7 +11,7 @@ the hierarchy) and every reference in a file of yours is moved along."""
 import collections, difflib, filecmp, json, re, shutil
 from pathlib import Path
 
-import project_text as pt
+import project_text as pt, unity_text as ut
 import project_files as pf
 
 PLACES = ('Assets', 'Packages', 'ProjectSettings')
@@ -196,7 +196,7 @@ class ThreeWay:
                 a, b = pt.Asset(self.b[rel]), pt.Asset(self.t[rel])
                 m = pair(Shape(a), Shape(b), lambda s: self.moved_text(s))
                 gone = set(a.order) - m.keys()
-                free = max([0, *a.order, *b.order]) + 1                  # what the developers removed must not turn into something else
+                free = ut.next_id(*a.order, *b.order)                 # what the developers removed must not turn into something else
                 for n, f in enumerate(sorted(gone)):
                     m[f] = free + n
                 self.ids[g] = m
@@ -253,7 +253,7 @@ class ThreeWay:
         order, docs = [], {}
         used = set(b.order) | set(t.order)
         fresh = [f for f in o.order if f not in b.docs]
-        rename, nxt = {}, max([0, *b.order, *o.order, *t.order]) + 1
+        rename, nxt = {}, ut.next_id(*b.order, *o.order, *t.order)
         for f in fresh:
             if f in used:                                                # your new object has the number of one of theirs
                 rename[f] = nxt

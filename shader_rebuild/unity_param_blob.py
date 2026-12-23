@@ -10,13 +10,13 @@ in two places on the shader asset:
     compressed blob array as the DXBC programs, selected by
     `m_ParameterBlobIndices[tier][subprogram]`.
 
-The blob carries whatever the common parameters leave out, which for GHPC is
+The blob carries whatever the common parameters leave out, which is
 usually the Unity engine constant buffers (UnityPerDraw, UnityPerFrame,
 UnityLighting, ...) and their register bindings. Union the two and every
 `cbN[i]` / `tN` / `sN` in a decompiled program resolves to a real name.
 
-Layout (little endian), reverse engineered from GHPC's 2022.3 shaders and
-validated by exact-length consumption over every blob in the recovery set:
+Layout (little endian), worked out from the shaders of a 2022.3 game and
+checked by using up every byte of all their blobs:
 
     u32   magic = 0x0c0a75ba
     u32   constant_buffer_count       (the first record is an empty placeholder)
@@ -101,8 +101,7 @@ def _plausible_name(s):
 
 
 def _parse_tail(data, start):
-    # Unity 2022 record tags: texture=0, cbuffer=1, buffer=2, UAV=3, sampler=4.
-    # Reference: AssetRipper 1.3.5 ShaderBlob/ShaderSubProgram.cs ReadParameters.
+    # Unity 2022 record tags: texture=0, cbuffer=1, buffer=2, UAV=3, sampler=4 (the numbers are documented by AssetRipper's reader).
     r = _Reader(data); r.p = start
     textures, bindings, samplers, buffers, uavs = [], [], [], [], []
     try:

@@ -10,7 +10,7 @@ Nothing is written into the project: results go to <out>, laid out like the proj
 Usage: merge_assets.py <old game> <new game> <reftypes> <ExportedProject> <run dir> <out dir> [--no-scenes] [--paths overrides.json]
 overrides.json picks the project path of new assets: {"Files": {"<file or CAB name>": {"<path id>": "Assets/..."}}}
 """
-import collections, hashlib, json, pickle, re, sys, time
+import collections, hashlib, json, pickle, re, sys, time, zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -57,7 +57,7 @@ class Merge:
         self.index = pickle.load(open(run / 'project-index.pkl', 'rb'))
         self.taken = {v.lower() for v in self.index.values()}
         self.pairs, self.back, self.made = {}, {}, {}
-        self.files = collections.defaultdict(lambda: {'set': {}, 'add': [], 'del': []})
+        self.files = collections.defaultdict(lambda: {'set': {}, 'add': [], 'del': [], 'whole': []})
         self.copies, self.planned, self.native = set(), {}, {}
         self.fresh, self.stats, self.todo, self.missing = {}, collections.Counter(), collections.defaultdict(list), collections.Counter()
         self.scripts, self.paths = {}, {}
@@ -82,7 +82,7 @@ class Merge:
         self.stats['bundles only in old'], self.stats['bundles only in new'] = len(a.keys() - b), len(b.keys() - a)
         self.shared = [y for _, y in work] + [self.new.side.file(p.name) for p in sorted(self.new.side.data.iterdir())
                                              if p.suffix == '.assets' and p.name not in names] + [b[k] for k in sorted(b) if k not in a]
-        self.hnew, hold = {}, {}
+        self.hnew, hold, self.shared_old = {}, {}, []
         for x, y in work:
             hold[x.name], self.hnew[y.name] = Hierarchy(self.old, x), Hierarchy(self.new, y)
             h = self.hnew[y.name]
@@ -236,6 +236,8 @@ class Merge:
                         p = info['asset']
                         if not p['m_FileID'] and '.' in path.rsplit('/', 1)[-1]:
                             containers[(sf.name, p['m_PathID'])] = f"Assets/AssetBundles/{newfolder.get(sf.name, 'new')}/" + re.sub('^assets/', '', path, flags=re.I)
+        self.inner = {(sf.name, p) for sf in self.shared for q, o in sf.objects.items() if o.type.name == 'AnimatorController'
+                      for p in self.behaviours(self.new, sf, self.new.tree(sf, q))}
         for sf in self.shared:
             h, bundle = self.hnew[sf.name], newfolder.get(sf.name) if sf.name.upper().startswith('CAB-') else None
             top = {}
@@ -268,7 +270,7 @@ class Merge:
                     self.made[(sf.name, q)] = (fid, guid, 3)
             for q in h.rest:
                 t = sf.objects[q].type.name
-                if (sf.name, q) in self.pairs or sf.objects[q].type.value < 20 or t in ('ResourceManager', 'AssetBundleManifest'):
+                if (sf.name, q) in self.pairs or (sf.name, q) in self.inner or sf.objects[q].type.value < 20 or t in ('ResourceManager', 'AssetBundleManifest'):
                     continue
                 if t in NEEDS_CONVERSION:
                     name = self.new.ident(sf, q)[1] or (self.new.tree(sf, q).get('m_ParsedForm') or {}).get('m_Name', '')
@@ -311,6 +313,7 @@ class Merge:
         """Names of the paths, properties and parameters the clips of the new build are bound to."""
         if not hasattr(self, 'paths_of'):
             self.paths_of, self.words, self.field_names = ef.PathNames(), {}, {}
+            self.loops = {b: ef.looping_placeholders(b, fs) for b, fs in ((self.new, self.shared), (self.old, self.shared_old))}
             for h in self.hnew.values():
                 self.paths_of.add(h)
             ef.learn_names(self.paths_of, self.words, self.shared, lambda: words.code_strings(sorted((self.new.side.data / 'Managed').glob('*.dll'))),
@@ -319,15 +322,27 @@ class Merge:
 
     def new_docs(self, sf, q, fid, guid):
         """[(file id, text)] of a new object."""
+        return self.docs_of(self.new, sf, q, fid, guid, self.ref_text(sf, guid) if guid else lambda v, n=None: '{fileID: 0}')
+
+    @staticmethod
+    def behaviours(build, sf, tree):
+        """{object: file id} of the scripts on a controller's states and layers, which live inside its file."""
+        return {v['m_PathID']: 11400002 + 2 * i for i, v in enumerate(tree.get('m_StateMachineBehaviours') or ()) if not v['m_FileID'] and v['m_PathID'] in sf.objects}
+
+    def docs_of(self, build, sf, q, fid, guid, ref):
         obj = sf.objects[q]
-        t, ref = obj.type.name, self.ref_text(sf, guid) if guid else lambda v, n=None: '{fileID: 0}'
-        tree = inline(self.new, sf, t, self.new.tree(sf, q))
+        t = obj.type.name
+        tree = inline(build, sf, t, build.tree(sf, q))
         if t == 'AnimatorController':
-            return ef.controller_docs(tree, guid, ref, self.clip_names(), lambda why: self.todo['controller simplified'].append((sf.name, q, why)))
+            own = self.behaviours(build, sf, tree)
+            inner = lambda v, n=None: '{fileID: %d}' % own[v['m_PathID']] if not v['m_FileID'] and v['m_PathID'] in own else ref(v, n)
+            return ef.controller_docs(tree, guid, inner, self.clip_names(), lambda why: self.todo['controller simplified'].append((sf.name, q, why))) + \
+                [d for p, f in own.items() for d in self.docs_of(build, sf, p, f, guid, inner)]
         if t == 'AnimationClip':
-            return ef.clip_docs(fid, self.new.node(sf, q), tree, ref, self.clip_names(), lambda why: self.todo['animation incomplete'].append((sf.name, q, why)),
-                                lambda v: self.words if v is None else ef.script_fields(self.new, sf, v, self.field_names))
-        text = ut.document(obj.type.value, fid, self.new.node(sf, q), tree, ref)
+            names = self.clip_names()
+            return ef.clip_docs(fid, build.node(sf, q), ef.with_loop(tree, (sf.name, q) in self.loops[build]), ref, names, lambda why: self.todo['animation incomplete'].append((sf.name, q, why)),
+                                lambda v: self.words if v is None else ef.script_fields(build, sf, v, self.field_names))
+        text = ut.document(obj.type.value, fid, build.node(sf, q), tree, ref)
         return [(fid, ef.sprite_key(text, tree) if t == 'Sprite' else text)]
 
     # ---- edits ---------------------------------------------------------------------------------
@@ -355,7 +370,8 @@ class Merge:
                 return ('builtin', x[0], x[2])
             p = self.pairs.get((x[1].name, x[2]))
             return ('obj', *p) if p else ('new', x[1].name, x[2])
-        names = {c.name: c for c in self.new.node(sf, q).children}
+        # clips and controllers are stored in a form the editor's layout does not know
+        names = tb if t in ('AnimationClip', 'AnimatorController') else {c.name: c for c in self.new.node(sf, q).children}
         skip = {'m_StreamData'} | ({'m_Script'} if t == 'MonoBehaviour' else set())          # a TextAsset keeps its text in a field of that name
         diff = [n for n in names if n in tb and n not in skip and (n not in ta or settle(ta[n], ka) != settle(tb[n], kb))]
         gone = [n for n in ta if n not in tb] if t == 'MonoBehaviour' else []
@@ -378,6 +394,16 @@ class Merge:
             self.native[link[1]] = (sf.name, q, rel)
         elif Path(rel).suffix not in YAML:
             self.todo['changed, imported file'].append((t, rel, sf.name, q, diff[:6]))
+        elif t in ('AnimationClip', 'AnimatorController'):              # a build holds them in another form: written again as a whole
+            same = lambda key: lambda v, n=None: '{fileID: %d}' % zlib.crc32(repr(key(v)).encode())
+            try:
+                if self.docs_of(self.old, osf, o[1], *link[:2], same(ka)) == self.docs_of(self.new, sf, q, *link[:2], same(kb)):
+                    self.stats['unchanged'] += 1
+                    return
+                self.files[link[1]]['whole'].append((t, link[0], self.new_docs(sf, q, *link[:2])))
+                self.stats['animations written again'] += 1
+            except ValueError as e:
+                self.todo[f'{t}: {e}'].append((sf.name, q, self.new.ident(sf, q)[1]))
         else:
             tb = inline(self.new, sf, t, tb)
             ref = self.ref_text(sf, link[1])
@@ -394,7 +420,7 @@ class Merge:
                 continue
             level, was = f.stem, d.get('was', f.stem)                 # a scene can have another number in the new build
             osf, nsf = self.old.side.file(was), self.new.side.file(level)
-            nxt = max([0, *d['fresh'].values(), *osf.objects, *nsf.objects]) + 1
+            nxt = max(d.get('next', 1), ut.next_id(*d['fresh'].values(), *osf.objects, *nsf.objects))
             for n, o in d['pairs'].items():
                 if (was, o) in d['project']:
                     self.pairs[(level, n)] = (was, o)
@@ -425,7 +451,7 @@ class Merge:
             t0, before = time.time(), collections.Counter(self.stats)
             for q, obj in sf.objects.items():
                 t = obj.type.name
-                if t in IGNORED:
+                if t in IGNORED or (sf.name, q) in self.inner:
                     continue
                 o = self.pairs.get((sf.name, q))
                 if o is None:
@@ -474,6 +500,11 @@ class Merge:
                 else:
                     self.missing[('file id not in project file', rel, fid)] += 1
             gone = set(ops['del'])
+            for t, fid, docs in ops['whole']:
+                parts = {91, 114, 206, 1101, 1102, 1107, 1109}
+                old = [f for f in asset.order if f == fid or t == 'AnimatorController' and asset.kind[f] in parts]
+                asset.docs[old[0]] = ''.join(d for _, d in docs).encode('utf-8', 'surrogateescape')
+                gone.update(old[1:])
             asset.order = [f for f in asset.order if f not in gone]
             tail = b''
             if asset.order and not asset.docs[asset.order[-1]].endswith(b'\n'):
@@ -484,7 +515,7 @@ class Merge:
     def textures(self):
         """Changed textures the project holds as re-encoded images: native files with the shipped bytes, same GUID.
 
-        References to them must become type 2 (tools/scripts/fix_reference_types.py) once installed."""
+        install_staged.py turns the references to them into type 2."""
         replaced = []
         for guid, (name, q, rel) in self.native.items():
             sf = self.new.side.env.get_cab(name) or self.new.side.file(name)
