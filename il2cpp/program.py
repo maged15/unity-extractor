@@ -248,8 +248,11 @@ class Program:
             k = bisect.bisect_right(self.runs, (a, 1 << 62)) - 1
             if k >= 0 and self.runs[k][0] <= a < self.runs[k][1]:
                 return self.runs[k][1]
+            after = self.runs[k + 1][0] if k + 1 < len(self.runs) else a + 0x4000
+        else:
+            after = 1 << 62 if self.at_code.get(a) else a + 0x4000             # methods end where the next one starts; others say nothing
         k = bisect.bisect_right(self.starts, a)
-        end = self.starts[k] if k < len(self.starts) else a + 0x4000
+        end = min(after, self.starts[k]) if k < len(self.starts) else min(after, a + 0x4000)
         for va, n, _, x in self.l.segments:
             if x and va <= a < va + n:
                 return min(end, va + n)
@@ -424,6 +427,13 @@ class Program:
                 n, at = struct.unpack_from('<i', d, at)[0], at + 4
             return (0x12, bytes(4)) if n < 0 else (14, bytes(d[at:at + n]).decode('utf-8', 'surrogatepass').encode('utf-16-le', 'surrogatepass'))
         return 0, b''
+
+    def attributes_of(self, image):
+        if not hasattr(self, 'attribute_cache'):
+            self.attribute_cache = {}
+        if image.i not in self.attribute_cache:
+            self.attribute_cache[image.i] = self.attributes(image)
+        return self.attribute_cache[image.i]
 
     def attributes(self, image):
         """{token: [(constructor, values, named values)]}; values are None where the build does not keep them."""

@@ -153,7 +153,7 @@ class Library:
         self.path = Path(path)
         with open(path, 'rb') as f:
             self.raw = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-        self.imports = {}
+        self.imports, self.handlers, self.pieces = {}, {}, {}
         self.segments, self.fixed, self.symbols, self.base, self.writes = [], {}, {}, 0, []          # (address, size, file offset, executable)
         head = self.raw[:4]
         if head[:2] == b'MZ':
@@ -192,12 +192,61 @@ class Library:
                 nm = self.offset(self.base + struct.unpack_from('<I', r, self.offset(self.base + tab) + 4 * k)[0])
                 o = struct.unpack_from('<H', r, self.offset(self.base + ords) + 2 * k)[0]
                 self.symbols[r[nm:r.find(b'\0', nm)].decode('latin1')] = self.base + struct.unpack_from('<I', r, self.offset(self.base + funcs) + 4 * o)[0]
+        self.imported(dirs)
         self.unwind = []
         if self.wide:                                         # .pdata lists where every function starts and ends
             va, n = struct.unpack_from('<II', r, dirs + 8 * 3)
             if va and self.arch == 'x64':
                 o = self.offset(self.base + va)
-                self.unwind = [(self.base + a, self.base + b) for a, b, _ in struct.iter_unpack('<3I', r[o:o + n - n % 12]) if a]
+                self.functions([row for row in struct.iter_unpack('<3I', r[o:o + n - n % 12]) if row[0]])
+
+    def imported(self, dirs):
+        """{address of the pointer: name} of functions of other libraries."""
+        r, w = self.raw, 8 if self.wide else 4
+        at = struct.unpack_from('<I', r, dirs + 8)[0]
+        while at:
+            names, _, _, lib, slots = struct.unpack_from('<5I', r, self.offset(self.base + at))
+            if not lib:
+                break
+            for k in range(1 << 16):
+                v = struct.unpack_from('<Q' if self.wide else '<I', r, self.offset(self.base + (names or slots)) + w * k)[0]
+                if not v:
+                    break
+                if not v >> 8 * w - 1:
+                    self.imports[self.base + slots + w * k] = self.text(self.base + v + 2)
+            at += 20
+
+    def functions(self, rows):
+        """Compilers list one function in several pieces when parts of it save more registers; pieces name the one they belong to."""
+        r, root = self.raw, {}
+        for a, b, u in rows:
+            seen = 0
+            while seen < 32:
+                o = self.offset(self.base + (u & ~3))
+                flags, codes = r[o] >> 3, r[o + 2]
+                after = o + 4 + 2 * (codes + codes % 2)
+                if not flags & 4:
+                    break
+                a, _, u = struct.unpack_from('<3I', r, after)
+                seen += 1
+            root.setdefault(self.base + a, []).append((self.base + b, flags, after))
+        rows = [(self.base + a, self.base + b) for a, b, _ in rows]
+        starts = {a: b for a, b in rows}
+        owner = {}
+        for first, ends in root.items():
+            for b, flags, after in ends:
+                owner[b] = first
+                if flags & 3 and first not in self.handlers:                # what runs when an exception passes through: a handler and its table
+                    self.handlers[first] = (self.base + struct.unpack_from('<I', r, after)[0], self.base + struct.unpack_from('<I', r, after + 4)[0])
+        self.pieces, run = {}, None
+        for a, b in sorted(rows):
+            first = owner.get(b, a)
+            mine = self.pieces.setdefault(first, [])
+            if mine and mine[-1][1] == a:
+                mine[-1] = (mine[-1][0], b)
+            else:
+                mine.append((a, b))
+        self.unwind = [piece for mine in self.pieces.values() for piece in mine]
 
     def elf(self):
         r = self.raw
@@ -379,24 +428,35 @@ class Library:
     def inside(self, address, executable=None):
         return any(va <= address < va + n and (executable is None or x == executable) for va, n, _, x in self.segments)
 
+    def empty(self, a):
+        """True where memory starts out as zeros and the file therefore holds nothing."""
+        return self.writable(a) and not self.inside(a)
+
     def stored(self, a):
-        return struct.unpack_from('<Q' if self.wide else '<I', self.raw, self.offset(a))[0]
+        try:
+            return struct.unpack_from('<Q' if self.wide else '<I', self.raw, self.offset(a))[0]
+        except KeyError:
+            if self.empty(a):
+                return 0
+            raise
 
     def ptr(self, a):
         v = self.fixed.get(a)
         return self.stored(a) if v is None else v
 
     def ptrs(self, a, n):
-        if not self.fixed:
+        if not self.fixed and not self.empty(a):
             return list(struct.unpack_from(f'<{n}{self.code[1]}', self.raw, self.offset(a)))
         return [self.ptr(a + self.word * k) for k in range(n)]
 
     def bytes(self, a, n):
+        if self.empty(a):
+            return bytes(n)
         o = self.offset(a)
         return self.raw[o:o + n]
 
     def u32(self, a):
-        return struct.unpack_from('<I', self.raw, self.offset(a))[0]
+        return struct.unpack('<I', self.bytes(a, 4))[0]
 
     def text(self, a):
         o = self.offset(a)

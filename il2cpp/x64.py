@@ -41,10 +41,11 @@ class X64(Lifter):
         code = self.r.code(a)
         at = {c[0]: i for i, c in enumerate(code)}
         self.throws, self.slot_cache, self.quiet, self.tables = {}, {}, set(), {}
-        self.made = {}
+        self.made, self.data = {}, set()                                   # data: tables between the code
         if self.r.guarded(a):
             raise Unknown('exception handlers')
-        heads, todo, reached = {a}, [a], set()
+        heads, todo, reached, behind = {a}, [a], set(), []
+        known = self.looked_up(code)
         ends = {}
         while todo:
             i = at.get(todo.pop())
@@ -69,6 +70,12 @@ class X64(Lifter):
                         heads.add(to)
                         todo.append(to)
                         ends[pc] = ('jump', to)
+                    elif op in ('je', 'jne') and to in at and known and self.tests(code, i) in known:
+                        on, off = (to, pc + size) if op == 'jne' else (pc + size, to)
+                        heads.add(on)
+                        todo.append(on)
+                        behind.append(off)
+                        ends[pc] = ('jump', on)
                     else:
                         if to not in at:                                   # another method in place of the rest
                             at[to] = len(code)
@@ -82,15 +89,28 @@ class X64(Lifter):
                 if op == 'ret' or op in ('ud2', 'int3', 'hlt'):
                     ends[pc] = ('ret',) if op == 'ret' else ('stop',)
                     break
-                if op == 'call' and args.startswith('0x') and (int(args, 16) in self.r.endings or self.r.gone(int(args, 16))):
+                if op == 'call' and args.startswith('0x') and (int(args, 16) in self.r.endings or self.r.gone(int(args, 16)) or self.r.thrower(int(args, 16))):
                     ends[pc] = ('stop',)
+                    if self.r.thrower(int(args, 16)):                      # the compiler did not know, and went on behind it
+                        behind.append(pc + size)
                     break
                 i += 1
             else:
                 if i >= len(code):
                     raise Unknown('code that runs past its end')
+        excused = set()
+        while behind:
+            i = at.get(behind.pop())
+            while i is not None and i < len(code) and code[i][0] not in reached and code[i][0] not in excused:
+                pc, size, op, args = code[i]
+                excused.add(pc)
+                if (op in JUMPS or op == 'jmp') and args.startswith('0x'):
+                    behind.append(int(args, 16))
+                if op in ('jmp', 'ret', 'ud2', 'int3', 'hlt'):
+                    break
+                i += 1
         if any(c[0] not in reached and c[2] not in IDLE for c in code):
-            left = [c for c in code if c[0] not in reached and c[2] not in IDLE]
+            left = [c for c in code if c[0] not in reached and c[0] not in excused and c[2] not in IDLE and c[0] + c[1] <= min(self.data, default=1 << 64)]
             if not all(self.filler(c) for c in left):
                 self.unwinding(left)
         blocks = {}
@@ -111,6 +131,30 @@ class X64(Lifter):
             e = b.end
             b.next = [blocks[x] for x in {'jump': lambda: [e[1]], 'if': lambda: [e[1], e[2]], 'table': lambda: list(dict.fromkeys(e[1]))}.get(e[0], lambda: [])()]
         self.arrange(blocks[a])
+
+    @staticmethod
+    def flag_place(c):
+        """The address an instruction names relative to itself."""
+        m = re.match(r'byte ptr \[rip ([+-]) (0x[0-9a-f]+)\], [01]$', c[3])
+        return c[0] + c[1] + (1 if m[1] == '+' else -1) * int(m[2], 16) if m else None
+
+    def looked_up(self, code):
+        """Flags that say a method's references were looked up, which it sees to before anything else."""
+        out, last = set(), None
+        for c in code:
+            if c[2] == 'mov' and c[3].endswith('], 1') and last and last[2] == 'call' and last[3].startswith('0x') and self.r.what(int(last[3], 16)) == 'metadata':
+                out.add(self.flag_place(c))
+            if c[2] != 'nop':
+                last = c
+        return out - {None}
+
+    def tests(self, code, i):
+        """The flag that a jump depends on."""
+        for c in reversed(code[max(i - 8, 0):i]):
+            if c[2] == 'cmp':
+                return self.flag_place(c) if c[3].endswith('], 0') else None
+            if c[2] not in ('mov', 'lea', 'nop', 'push', 'movzx', 'movsxd', 'movss', 'movsd', 'movups', 'movaps', 'movdqa', 'movdqu', 'xorps'):
+                return None
 
     def unwinding(self, code):
         """Code only exceptions reach can be left out when it does nothing and passes them on, as after most foreach loops."""
@@ -260,6 +304,7 @@ class X64(Lifter):
                 v = (base + mc.SIGN(v, 32)) & mc.MASK[64]
             rows.append(v)
         self.tables[start] = rows
+        self.data.add(start)
         return rows
 
     def checks(self, b):
@@ -276,6 +321,8 @@ class X64(Lifter):
                     return False
                 to = int(args, 16)
                 role = self.r.what(to)
+                if self.r.thrower(to):
+                    continue
                 if self.candidates(to) or role in ('new', 'newarr', 'box', 'metadata') or role != 'raise' and not self.r.ends_here(to) and pc == last:
                     return False
                 if role == 'raise' and not made:                       # an exception the runtime made itself is a check, too
@@ -886,6 +933,18 @@ class X64(Lifter):
         self.set_lanes(d, [x[2], x[3], y[2], y[3]])
 
     do_punpckhqdq = do_unpckhpd
+
+    def do_psrldq(self, d, n):
+        x, n = self.lanes(d), int(n, 0)
+        if n % 4:
+            raise Unknown('a vector shifted by odd bytes')
+        self.set_lanes(d, [*x, *[const(0, 32)] * 4][n // 4:][:4] if n < 16 else [const(0, 32)] * 4)
+
+    def do_pslldq(self, d, n):
+        x, n = self.lanes(d), int(n, 0)
+        if n % 4:
+            raise Unknown('a vector shifted by odd bytes')
+        self.set_lanes(d, [*[const(0, 32)] * (n // 4), *x][:4] if n < 16 else [const(0, 32)] * 4)
 
     def do_shufps(self, d, s, n):
         x, y, n = self.lanes(d), self.lanes(s), int(n, 0)

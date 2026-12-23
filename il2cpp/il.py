@@ -21,7 +21,16 @@ GETTERS = {'UnityEngine.Matrix4x4': {'identityMatrix': 'get_identity', 'zeroMatr
            **{f'System.Collections.Generic.{x}/Enumerator': {'_current': 'get_Current', '_currentValue': 'get_Current', '_currentKey': 'get_Current', 'currentValue': 'get_Current', 'currentKey': 'get_Current', '_currentElement': 'get_Current'} for x in
               ('HashSet`1', 'Dictionary`2', 'Dictionary`2/ValueCollection', 'Dictionary`2/KeyCollection', 'Queue`1', 'Stack`1', 'LinkedList`1', 'SortedDictionary`2')},
            'System.Collections.Generic.List`1/Enumerator': {'_current': 'get_Current', 'current': 'get_Current'}, 'System.Nullable`1': {'hasValue': 'get_HasValue', 'has_value': 'get_HasValue', 'value': 'GetValueOrDefault'},
-           'System.Collections.Generic.KeyValuePair`2': {'key': 'get_Key', 'value': 'get_Value'}}
+           'System.Collections.Generic.KeyValuePair`2': {'key': 'get_Key', 'value': 'get_Value'}, 'System.Collections.Generic.SortedList`2': {'_size': 'get_Count'},
+           'System.ArraySegment`1': {'_array': 'get_Array', '_offset': 'get_Offset', '_count': 'get_Count'}}
+MAKERS = {'System.Nullable`1': (('value',), ('hasValue', 'has_value')), 'System.Collections.Generic.KeyValuePair`2': (('key',), ('value',)), 'System.ArraySegment`1': (('_array',), ('_offset',), ('_count',)),
+          'UnityEngine.Ray': (('m_Origin',), ('m_Direction',))}      # what their constructors take
+# properties of the engine that do nothing but read and write a field; games often ship without them, the engine always has them
+PROPERTIES = {'UnityEngine.Plane': {'m_Normal': 'normal', 'm_Distance': 'distance'}, 'UnityEngine.Ray': {'m_Origin': 'origin', 'm_Direction': 'direction'}, 'UnityEngine.Bounds': {'m_Center': 'center', 'm_Extents': 'extents'},
+              'UnityEngine.Rect': {'m_XMin': 'x', 'm_YMin': 'y', 'm_Width': 'width', 'm_Height': 'height'}, 'UnityEngine.Vector3Int': {'m_X': 'x', 'm_Y': 'y', 'm_Z': 'z'}, 'UnityEngine.Vector2Int': {'m_X': 'x', 'm_Y': 'y'},
+              'UnityEngine.LayerMask': {'m_Mask': 'value'}, 'UnityEngine.Keyframe': {'m_Time': 'time', 'm_Value': 'value', 'm_InTangent': 'inTangent', 'm_OutTangent': 'outTangent'}, 'UnityEngine.RaycastHit': {'m_Point': 'point', 'm_Normal': 'normal', 'm_Distance': 'distance'},
+              'UnityEngine.RaycastHit2D': {'m_Centroid': 'centroid', 'm_Point': 'point', 'm_Normal': 'normal', 'm_Distance': 'distance', 'm_Fraction': 'fraction'}, 'UnityEngine.SceneManagement.Scene': {'m_Handle': ('handle', None)},
+              'UnityEngine.RectInt': {'m_XMin': 'x', 'm_YMin': 'y', 'm_Width': 'width', 'm_Height': 'height'}, 'UnityEngine.BoundsInt': {'m_Position': 'position', 'm_Size': 'size'}}
 
 
 KEPT_BY = {('MemoryPack.MemoryPackFormatterProvider/Check`1', 'registered'): 'IsRegistered'}          # what a generic method of the enclosing class returns
@@ -286,6 +295,12 @@ class Writer:
                 self.forget(b, owner, args[0])
                 break
         self.alive()
+        for b in self.blocks:                                             # what == of two rotations does
+            for q in b.stmts:
+                if q.op == 'call' and q.a[1].name == 'UnityEngine.Quaternion' and self.m.string(self.m.methods[q.a[0]].name) == 'IsEqualUsingDot' and self.m.image_of[q.a[1].index] is not self.m.image_of[self.x.d.declaring]:
+                    d = real(q.a[3][0])
+                    if d.op == 'call' and self.m.string(self.m.methods[d.a[0]].name) == 'Dot':
+                        q.a = (*q.a[:3], d.a[3], False)
         for b in self.blocks:
             for q in list(b.stmts):
                 if q.op not in ('load', 'store') or q.a[0] != 'elem':
@@ -522,7 +537,7 @@ class Writer:
             raise Unknown(f'the hidden field {owner.name}.{name}')
         for k in self.x.methods_of(owner):
             d = self.m.methods[k]
-            if d.flags & 7 == 6 and not d.parameterCount and bool(d.flags & 0x10) == static and (self.m.string(d.name) == want or want is None and self.rec.returns_field(k, f)):
+            if (d.flags & 7 == 6 or d.flags & 7 in (4, 5) and self.descends(owner.index)) and not d.parameterCount and bool(d.flags & 0x10) == static and (self.m.string(d.name) == want or want is None and self.rec.returns_field(k, f)):
                 return k
         if owner.value and not static:                          # a conversion, such as the one from LayerMask to int
             for k in self.x.methods_of(owner):
@@ -535,7 +550,7 @@ class Writer:
         """A public method that does nothing but set a field."""
         for k in self.x.methods_of(owner):
             d = self.m.methods[k]
-            if d.flags & 7 == 6 and d.parameterCount == 1 and not d.flags & 0x10 and self.rec.sets_field(k, f):
+            if (d.flags & 7 == 6 or d.flags & 7 in (4, 5) and self.descends(owner.index)) and d.parameterCount == 1 and not d.flags & 0x10 and self.rec.sets_field(k, f):
                 return k
         return None
 
@@ -553,7 +568,7 @@ class Writer:
         return out if owner.value else None
 
     # ---- places --------------------------------------------------------------------------------
-    def walk_to(self, kind, x, y, path):
+    def walk_to(self, kind, x, y, path, write=False):
         """Push what a load or store starts from; returns the fields still to follow."""
         if kind in ('obj', 'ref'):
             self.push(x)
@@ -571,19 +586,29 @@ class Writer:
             if path:
                 self.ldloca(y if isinstance(y, int) else x)
         for f, owner in path[:-1]:
-            self.step_into(f, owner, True, kind == 'statics' and f == path[0][0])
+            self.step_into(f, owner, True, kind == 'statics' and f == path[0][0], write)
 
-    def step_into(self, f, owner, address, static=False):
+    def step_into(self, f, owner, address, static=False, write=False):
         if not self.reach(f):
+            if write:                                                      # what a getter returns is a copy: writing into it would be lost
+                raise Unknown(f'a write into the hidden field {owner.name}.{self.m.string(self.m.fields[f].name)}')
             name, up = KEPT_BY.get((owner.name, self.m.string(self.m.fields[f].name))), self.p.outer.get(owner.index)
             if static and name and up is not None and not address:
                 k = next((k for k in self.x.methods_of(Type('def', self.p.full[up], up)) if self.m.string(self.m.methods[k].name) == name and not self.m.methods[k].parameterCount and self.m.methods[k].container >= 0), None)
                 if k is not None:
                     return self.token(0x28, self.asm.method_token(k, None, owner.args))
-            k = self.getter(f, owner, static)
-            if not static and self.m.methods[k].flags & 0x10:
+            try:
+                k = self.getter(f, owner, static)
+            except Unknown:
+                name = self.property(f, owner)
+                if not name or static:
+                    raise
+                self.token(0x28, self.asm.member(self.asm.token(owner), 'get_' + name, b'\x20\x00' + self.asm.sig(self.x.type_of_path(owner, ((f, owner),)))))
+                k = None
+            if k is not None and not static and self.m.methods[k].flags & 0x10:
                 self.token(0x71, self.asm.token(owner))
-            self.token(0x28 if owner.value or static else 0x6f, self.asm.method_token(k, owner))
+            if k is not None:
+                self.token(0x28 if owner.value or static else 0x6f, self.asm.method_token(k, owner))
             if address:
                 t = self.x.type_of_path(owner, ((f, owner),))
                 n = self.local(t)
@@ -625,14 +650,13 @@ class Writer:
                 t = self.x.type_of_path(path[-1][1], ((g, path[-1][1]),))
                 self.write_store(E('store', (kind, x, y, (*path[:-1], (g, path[-1][1])), tr(binary('shr', as_int(v), const(8 * o, 8)), 8 * n)), 0, False, t))
             return
-        self.walk_to(kind, x, y, path)
+        self.walk_to(kind, x, y, path, True)
         self.push_as(v, e.t)
         if path:
             f, owner = path[-1]
             if hidden:
-                k = self.setter(f, owner) if kind != 'statics' else None
-                if k is not None:
-                    return self.token(0x28 if owner.value else 0x6f, self.asm.method_token(k, owner))
+                if kind != 'statics':
+                    return self.set_property(f, owner)
                 raise Unknown(f'a write to the hidden field {owner.name}.{self.m.string(self.m.fields[f].name)}')
             self.token(0x80 if kind == 'statics' and len(path) == 1 else 0x7d, self.asm.field_token(f, owner))
         elif kind == 'elem':
@@ -1002,7 +1026,12 @@ class Writer:
             elif not all(any(p == (*path[:-1], (g, owner)) for p, _ in rows) for g, _, _ in parts):
                 more += [((*path[:-1], (g, owner)), tr(binary('shr', as_int(v), const(8 * o, 8)), 8 * n)) for g, o, n in parts]
         rows = more
+        if t.name in MAKERS:
+            return self.make_known(t, rows)
         k, order = self.rec.maker(t, [p for p, _ in rows])
+        if k is None:
+            rows = self.gathered(t, rows)
+            k, order = self.rec.maker(t, [p for p, _ in rows])
         if k is not None:
             by = dict(rows)
             for path in order:
@@ -1013,17 +1042,93 @@ class Writer:
         self.token(0xfe15, self.asm.token(t))
         for path, v in rows:
             v = real(v)
-            if v.op == 'undef' or isc(mc.as_c(v), 0):
+            if self.nothing(v):
                 continue
             self.ldloca(n)
             for f, owner in path[:-1]:
-                self.step_into(f, owner, True)
+                self.step_into(f, owner, True, write=True)
             f, owner = path[-1]
-            if not self.reach(f):
-                raise Unknown(f'a write to the hidden field {owner.name}.{self.m.string(self.m.fields[f].name)}')
             self.push_as(v, self.x.type_of_path(t, path))
-            self.token(0x7d, self.asm.field_token(f, owner))
+            if not self.reach(f):
+                self.set_property(f, owner)
+            else:
+                self.token(0x7d, self.asm.field_token(f, owner))
         self.ldloc(n)
+
+    def nothing(self, v):
+        """True for zeros and values never set, structs of nothing else included."""
+        v = real(v)
+        return v.op == 'undef' or v.op == 'make' and all(self.nothing(x) for _, x in v.a[1]) or v.op != 'make' and isc(mc.as_c(v), 0)
+
+    def gathered(self, t, rows):
+        """Parts below a field this method cannot name, as one value of that field."""
+        out, groups = [], {}
+        for path, v in rows:
+            i = next((max(i, 1) for i, (f, _) in enumerate(path) if not self.reach(f)), len(path))
+            if i >= len(path):
+                out.append((path, v))
+            else:
+                if path[:i] not in groups:
+                    groups[path[:i]] = []
+                    out.append((path[:i], groups[path[:i]]))
+                groups[path[:i]].append((path[i:], v))
+        return [(p, self.x.build(self.x.type_of_path(t, p), v) if isinstance(v, list) else v) for p, v in out]
+
+    def field(self, owner, names):
+        return next(g for _, g, _ in self.s.fields(owner) if self.m.string(self.m.fields[g].name) in names)
+
+    def make_known(self, t, rows):
+        """A struct of the class library out of the arguments of its constructor."""
+        want = [self.field(t, names) for names in MAKERS[t.name]]
+        by = {path[0][0]: v for path, v in self.gathered_by_field(t, rows)}
+        args = [by.get(f) for f in want]
+        zero = lambda v: v is None or self.nothing(v)
+        k = next(k for k in self.x.methods_of(t) if self.m.string(self.m.methods[k].name) == '.ctor' and self.m.methods[k].parameterCount == (1 if t.name == 'System.Nullable`1' else len(want)))
+        n = self.local(t)
+        self.ldloca(n)
+        self.token(0xfe15, self.asm.token(t))
+        if t.name == 'System.Nullable`1':
+            has, args, skip = args[1], args[:1], None
+            if not zero(has):
+                if not isc(mc.as_c(real(has))):
+                    skip = self.label()
+                    self.push(has)
+                    self.jump(0x39, skip)
+                self.push_as(args[0] if args[0] is not None else const(0, 32), t.args[0])
+                self.token(0x73, self.asm.method_token(k, t))
+                self.stloc(n)
+                if skip is not None:
+                    self.mark(skip)
+        elif not all(zero(v) for v in args):
+            if t.name == 'System.ArraySegment`1' and zero(args[0]) or any(v is None for v in args):
+                raise Unknown(f'an unusual {t.name}')
+            for v, f in zip(args, want):
+                self.push_as(v, self.x.type_of_path(t, ((f, t),)))
+            self.token(0x73, self.asm.method_token(k, t))
+            self.stloc(n)
+        self.ldloc(n)
+
+    def gathered_by_field(self, t, rows):
+        by = {}
+        for path, v in rows:
+            by.setdefault(path[:1], []).append((path[1:], v))
+        return [(p, v[0][1] if len(v) == 1 and not v[0][0] else self.x.build(self.x.type_of_path(t, p), v)) for p, v in by.items()]
+
+    def property(self, f, owner, write=False):
+        name = PROPERTIES.get(owner.name, {}).get(self.m.string(self.m.fields[f].name))
+        if isinstance(name, tuple):
+            name = name[write]
+        return name
+
+    def set_property(self, f, owner):
+        """With an address and a value pushed: set a field through the public way to it."""
+        k = self.setter(f, owner)
+        if k is not None:
+            return self.token(0x28 if owner.value else 0x6f, self.asm.method_token(k, owner))
+        name = self.property(f, owner, True)
+        if not name:
+            raise Unknown(f'a write to the hidden field {owner.name}.{self.m.string(self.m.fields[f].name)}')
+        self.token(0x28, self.asm.member(self.asm.token(owner), 'set_' + name, b'\x20\x01\x01' + self.asm.sig(self.x.type_of_path(owner, ((f, owner),)))))
 
     # ---- statements ----------------------------------------------------------------------------
     def statement(self, e):
@@ -1047,6 +1152,12 @@ class Writer:
                     self.stloc(n)
                     self.ldloca(n)
                 self.token(0x28, self.asm.member(self.asm.token(owner), name, bytes([0 if static else 0x20, int(static)]) + self.asm.sig(back) + (self.asm.sig(ts[0]) if static else b'')))
+                n = self.home.get(id(e))
+                return self.stloc(n) if n is not None else self.op(0x26)
+            if self.m.string(d.name) == 'IsEqualUsingDot' and len(args) == 2:
+                for v in args:
+                    self.push_as(v, owner)
+                self.token(0x28, self.asm.member(self.asm.token(owner), 'op_Equality', b'\x00\x02' + self.asm.sig(back) + 2 * self.asm.sig(owner)))
                 n = self.home.get(id(e))
                 return self.stloc(n) if n is not None else self.op(0x26)
             self.callable(k)

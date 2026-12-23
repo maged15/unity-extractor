@@ -145,11 +145,43 @@ def sx(e, w):
     return E('sx', (e,), w)
 
 
+def bits(e, at, n, depth=0):
+    """n bits of a number put together with shifts and `or`, when they are one of its parts; None otherwise."""
+    e = real(e)
+    if at == 0 and e.w == n:
+        return e
+    if e.op == 'const':
+        return const(e.a >> at, n)
+    if depth > 12 or e.f or at + n > e.w:
+        return None
+    x = real(e.a[0]) if e.op in ('zx', 'tr', 'shl', 'shr', 'or', 'cat') else None
+    if e.op == 'zx':
+        return const(0, n) if at >= x.w else bits(x, at, n, depth + 1) if at + n <= x.w else None
+    if e.op == 'tr':
+        return bits(x, at, n, depth + 1)
+    if e.op in ('shl', 'shr') and real(e.a[1]).op == 'const':
+        c = real(e.a[1]).a
+        if e.op == 'shr':
+            return bits(x, at + c, n, depth + 1) if at + c + n <= x.w else None
+        return const(0, n) if at + n <= c else bits(x, at - c, n, depth + 1) if at >= c else None
+    if e.op == 'cat':
+        return bits(e.a[at // 32], at % 32, n, depth + 1) if at // 32 == (at + n - 1) // 32 else None
+    if e.op == 'or':
+        a = bits(x, at, n, depth + 1)
+        b = bits(e.a[1], at, n, depth + 1) if a is not None else None
+        return b if b is not None and a.op == 'const' and a.a == 0 else a if b is not None and b.op == 'const' and b.a == 0 else None
+    return None
+
+
 def tr(e, w):
     """The low w bits."""
     e = real(e)
     if e.w == w:
         return e
+    if e.op in ('or', 'shr') and w < e.w and not e.f:
+        part = bits(e, 0, w)
+        if part is not None:
+            return part
     if e.w < w:
         return zx(e, w)
     if e.op == 'const':

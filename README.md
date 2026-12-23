@@ -76,10 +76,12 @@ Android and web packages are not supported.
 
 Not there yet:
 
-- **Il2Cpp** games (experimental): assemblies are rebuilt from `global-metadata.dat` and the x64 machine code. On one
-  game converted for testing, 95 % of the methods of its main assembly came back; the rest throw an exception that says
-  why. Scenes and assets came back the same as from the Mono build. Tested only on libraries built with Clang for
-  Linux, not on a released Il2Cpp game
+- **Il2Cpp** games (experimental): assemblies are rebuilt from `global-metadata.dat` and the x64 machine code, whether it
+  was built by Clang or by Microsoft's compiler. Two builds are used for testing. In a game converted for the purpose
+  (Clang, Unity 2022.3), 95 % of the methods of its main assembly come back. In a small released game (Microsoft,
+  Unity 2020.3) it is 93 % of the methods in its four main assemblies that the build has code for. The rest throw an
+  exception that says why: mostly `try` blocks, and generic methods. Scenes and assets of the converted game came back
+  the same as from its Mono build; the released game has not been recovered as a whole project yet
 - **Code without the editor**: source comes back only when the Unity version the game was made with is installed;
   otherwise the game's DLLs are used as they are
 - **Prefabs that the game ships only as part of another one**, or as a variant of another, come back as plain objects of the prefab they are in

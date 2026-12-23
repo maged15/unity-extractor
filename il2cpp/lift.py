@@ -5,7 +5,7 @@ the types of what they start from, calls to methods through the program's tables
 the instruction they stand for (new, box, throw, ...). Loops need types before their bodies were seen: what one pass
 learns about them is handed to the next, until nothing changes. Whatever has no certain meaning raises Unknown.
 """
-import collections, functools, re, struct, sys, time
+import bisect, collections, functools, re, struct, sys, time
 
 import machine as mc
 from machine import alike as same
@@ -36,6 +36,7 @@ class Runtime:
         self.p, self.s, self.dis = program, shapes, mc.Disassembler(program.l.arch)
         self.cache = {}
         self.at = dict(CLASS_AT.get(int(program.m.version), CLASS_AT[31]))
+        self.at.setdefault('flags', self.at['depth'] + 5)
         self.role = {}
         for name, role in EXPORTS.items():
             a = program.l.symbols.get(name)
@@ -48,9 +49,9 @@ class Runtime:
             if len(self.cache) > 1500:                               # a whole library, disassembled, would take gigabytes
                 for old in list(self.cache)[:500]:
                     del self.cache[old]
-            n = (end or self.p.end_of(a)) - a
+            rows = self.p.l.pieces.get(a) if end is None else None
             try:
-                self.cache[a] = self.dis(self.p.l.bytes(a, n), a)
+                self.cache[a] = [c for at, to in rows or [(a, end or self.p.end_of(a))] for c in self.dis(self.p.l.bytes(at, to - at), at)]
             except KeyError:
                 self.cache[a] = []
         return self.cache[a]
@@ -78,8 +79,11 @@ class Runtime:
         usages = self.p.usages
         x64 = self.p.l.arch == 'x64'
         starts = list(self.p.at_code)
+        depth, flags = collections.Counter(), collections.Counter()
         for a in starts[::max(len(starts) // 2500, 1)]:
             code = self.code(a)
+            if x64:
+                self.layout(code, depth, flags)
             where = {c[0]: i for i, c in enumerate(code)}
             page = {}
             for i, (at, size, op, args) in enumerate(code):
@@ -104,6 +108,11 @@ class Runtime:
                     j = where.get(int(args.split(', ')[-1].lstrip('#'), 16))
                     if j is not None and code[j][2] in ('call', 'bl') and code[j][3].lstrip('#').startswith('0x'):
                         null[int(code[j][3].lstrip('#'), 16)] += 1
+        if depth and depth.most_common(1)[0][1] > 2:                   # the class structure changed between versions: casts show where its parts are
+            d = depth.most_common(1)[0][0]
+            self.at.update(depth=d, count=d - 2, flags=d + 5)
+        if flags and flags.most_common(1)[0][1] > 2:
+            self.at['flags'] = flags.most_common(1)[0][0] - 1
         known = {self.thunk(a) for a, n in init.items() if n > 2}
         new = collections.Counter({a: n for a, n in new.items() if a not in self.p.at_code and a not in known})
         if new and new.most_common(1)[0][1] >= 3:
@@ -113,14 +122,114 @@ class Runtime:
                 if n >= max(3, votes.most_common(1)[0][1] // 5) and a not in self.p.at_code:
                     self.role[a] = role
 
+    def layout(self, code, depth, flags):
+        """Where a class keeps its depth in the hierarchy (two of them are compared) and its flags (tested before its constructor state)."""
+        for i, (_, _, op, args) in enumerate(code[:-3]):
+            if op == 'movzx':
+                m = re.search(r', byte ptr \[\w+ \+ (0x1[0-9a-f]{2})\]$', args)
+                if m and any(c[2] == 'cmp' and re.match(r'byte ptr \[\w+ \+ ' + m[1] + r'\], \w+$', c[3]) for c in code[i + 1:i + 5]):
+                    depth[int(m[1], 16)] += 1
+            elif op == 'test':
+                m = re.match(r'byte ptr \[(\w+) \+ (0x1[0-9a-f]{2})\], [24]$', args)
+                if m and code[i + 2][2] == 'cmp' and code[i + 2][3] == f'dword ptr [{m[1]} + {self.at["ready"]:#x}], 0':
+                    flags[int(m[2], 16)] += 1
+
+    # ---- copies of methods -----------------------------------------------------------------------
+    def size(self, a):
+        rows = self.p.l.pieces.get(a)
+        return sum(b - x for x, b in rows) if rows else None
+
+    @functools.cached_property
+    def sizes(self):
+        out = collections.defaultdict(list)
+        for a in self.p.at_code:
+            n = self.size(a)
+            if n:
+                out[n].append(a)
+        return out
+
+    def normal(self, a):
+        """A function's code without what differs between two copies of it: its place, and which of its flags say that its references were looked up."""
+        out = []
+        code = self.code(a)
+        inside = {c[0] for c in code}
+        for at, size, op, args in code:
+            if op in ('nop', 'int3'):
+                continue
+            m = re.search(r'\[rip ([+-]) (0x[0-9a-f]+)\]', args)
+            if m:
+                to = at + size + (1 if m[1] == '+' else -1) * int(m[2], 16)
+                args = args.replace(m[0], '[flag]' if self.p.l.writable(to) and to not in self.p.usages and args.startswith('byte ptr') else f'[{to:x}]')
+            elif args.startswith('0x') and op != 'push':
+                to = int(args, 16)
+                args = f'+{to - a:x}' if to in inside else f'{self.thunk(to):x}'
+            out.append((op, args))
+        return out
+
+    @functools.lru_cache(None)
+    def copy_of(self, a):
+        """The address of the method that a function without a name is a copy of (methods asked to be inlined get one in every file that calls them)."""
+        n = self.size(a)
+        if not n or a in self.p.at_code:
+            return None
+        mine = self.normal(a)
+        if len(mine) < 4:
+            return None
+        got = next((b for b in self.sizes.get(n, ()) if self.normal(b) == mine), None)
+        if a not in self.references[0]:
+            return got if got is not None and self.wrapper(self.thunk(a)) is None else None
+        if got is not None:
+            return got
+        rows = self.references[1][self.references[0][a]]                   # more or less was inlined into it, but a method starts by looking up all it refers to
+        return rows[0] if len(rows) == 1 else None
+
+    @functools.cached_property
+    def references(self):
+        """({function: what it looks up when it first runs}, {such a list: methods})."""
+        l, inits, by = self.p.l, {}, collections.defaultdict(list)
+        role = {a for a, r in self.role.items() if r == 'metadata'}
+        if l.arch != 'x64' or not l.unwind or not role:
+            return inits, by
+        roots = sorted((a, b, first) for first, rows in l.pieces.items() for a, b in rows)
+        starts = [r[0] for r in roots]
+        done = set()
+        for va, n, off, x in l.segments:
+            if not x:
+                continue
+            for m in re.finditer(rb'\x48\x8d' + (b'\x0d' if l.windows else b'\x3d') + rb'(....)\xe8(....)|\xc6\x05....\x01', l.raw[off:off + n], re.S):
+                at = va + m.start()
+                k = bisect.bisect_right(starts, at) - 1
+                if k < 0 or at >= roots[k][1] or roots[k][2] in done:
+                    continue
+                f = roots[k][2]
+                if m[1] is None:
+                    done.add(f)
+                    continue
+                to, call = at + 7 + struct.unpack('<i', m[1])[0], at + 12 + struct.unpack('<i', m[2])[0]
+                if to in self.p.usages and call in role:
+                    inits.setdefault(f, []).append(to)
+        inits = {f: tuple(v) for f, v in inits.items()}
+        for f, v in inits.items():
+            if f in self.p.at_code:
+                by[v].append(f)
+        return inits, by
+
+    def thrower(self, a):
+        """True for the class library's methods that do nothing but throw."""
+        m = self.p.m
+        return any(s is None and self.p.full[m.methods[k].declaring] == 'System.ThrowHelper' and m.string(m.methods[k].name).startswith('Throw') and self.p.type(m.methods[k].returns).name == 'void' and 'IfNull' not in m.string(m.methods[k].name) for k, s in self.p.at_code.get(a, ()))
+
     @functools.cached_property
     def endings(self):
         """Functions after which a method's code just stops: they do not come back."""
-        out = collections.Counter()
+        out, all_calls = collections.Counter(), collections.Counter()
         for a in self.p.at_code:
             code = [c for c in self.code(a) if c[2] not in ('nop', 'int3', 'ud2', 'brk', 'udf')]
+            all_calls.update(int(c[3].lstrip('#'), 16) for c in code if c[2] in ('call', 'bl') and c[3].lstrip('#').startswith('0x'))
             if code and code[-1][2] in ('call', 'bl') and code[-1][3].lstrip('#').startswith('0x'):
                 out[int(code[-1][3].lstrip('#'), 16)] += 1
+        for a in [a for a, n in out.items() if n < all_calls[a] / 100]:       # one odd method says nothing about a function used everywhere
+            del out[a]
         for a in out:
             self.role.pop(a, None) if self.role.get(a) not in ('raise', 'null') else None
         # the one that is handed exceptions made just before
@@ -152,10 +261,53 @@ class Runtime:
 
     @functools.lru_cache(None)
     def name(self, a):
-        """The name of a function of another library, when this is the way to it."""
+        """The name of a function of another library, when this is the way to it, or of one of the C library's that was linked in."""
+        if a in self.maths:
+            return self.maths[a]
+        if self.reports(a):
+            return self.reports(a)
         c = next((c for c in self.dis(self.p.l.bytes(a, 24), a) if c[2] not in ('endbr64', 'bnd')), None) if self.p.l.inside(a) else None
         m = re.search(r'\[rip ([+-]) (0x[0-9a-f]+)\]', c[3]) if c and c[2].split(' ')[-1] == 'jmp' else None
         return self.p.l.imports.get(c[0] + c[1] + (1 if m[1] == '+' else -1) * int(m[2], 16)) if m else None
+
+    @functools.cached_property
+    def maths(self):
+        """{address: C name} of the C library's calculations, seen in the methods that do nothing but call them."""
+        out, m = {}, self.p.m
+        names = {(v, n): k for k, (v, n) in MATH.items() if k[-1] != 'f'}
+        names['Ceil', 1] = 'ceil'
+        for cls in ('UnityEngine.Mathf', 'System.MathF', 'System.Math'):
+            t = m.types[self.p.find[cls]] if cls in self.p.find else None
+            for k in range(t.methodStart, t.methodStart + t.methodCount) if t else ():
+                c = names.get((m.string(m.methods[k].name), m.methods[k].parameterCount))
+                if c is None or k not in self.p.code_of:
+                    continue
+                code = self.code(self.p.code_of[k])
+                here = {x[0] for x in code}
+                to = {int(x[3], 16) for x in code if x[2] in ('call', 'jmp') and x[3].startswith('0x') and int(x[3], 16) not in here}
+                to = {x for x in to if x not in self.p.at_code and self.role.get(x) is None and self.role.get(self.thunk(x)) is None}
+                kinds = {self.p.type(m.params[m.methods[k].parameterStart + j].type).name for j in range(m.methods[k].parameterCount)}
+                if len(to) == 1 and len(kinds) == 1:
+                    single = kinds == {'float'} and not any(x[2] == 'cvtss2sd' for x in code)
+                    out.setdefault(to.pop(), c + 'f' * single)
+        return out
+
+    @functools.lru_cache(None)
+    def reports(self, a, deep=True):
+        """The C name a calculation gives itself when it reports an error."""
+        l = self.p.l
+        if self.p.at_code.get(a) or not l.windows:
+            return None
+        code = self.code(a)
+        for at, size, op, args in code:
+            m = re.search(r'\[rip ([+-]) (0x[0-9a-f]+)\]', args) if op == 'lea' else None
+            to = at + size + (1 if m[1] == '+' else -1) * int(m[2], 16) if m else None
+            if to and l.inside(to, False) and to not in self.p.usages:
+                name = bytes(l.bytes(to, 8)).split(b'\0')[0].decode('latin1')
+                if name in MATH:
+                    return name
+        ways = {int(c[3], 16) for c in code if c[2] in ('call', 'jmp') and c[3].startswith('0x')} - {c[0] for c in code}
+        return next((n for n in (self.reports(self.thunk(x), False) for x in ways) if n), None) if deep else None
 
     def ends_here(self, a):
         return (a in self.endings or self.gone(a)) and not self.p.at_code.get(a)
@@ -226,6 +378,8 @@ class Runtime:
 
     def what(self, a):
         self.endings
+        if a not in self.role and a in self.references[0] and not self.p.at_code.get(a) and self.copy_of(a):
+            return None
         if a not in self.role and self.thunk(a) not in self.role and not self.p.at_code.get(a):
             self.role[a] = None
             self.role[a] = self.wrapper(self.thunk(a))
@@ -290,7 +444,7 @@ class Lifter:
     # ---- one method ----------------------------------------------------------------------------
     def lift(self, k, spec=None, plain=False):
         self.k, d = k, self.m.methods[k]
-        self.homes, self.homeless = {}, {None} if plain else set()
+        self.homes, self.homeless, self.vacated = {}, {None} if plain else set(), {}
         self.d = d
         if k not in self.p.code_of:
             raise Unknown('the build has no code for it')
@@ -334,6 +488,7 @@ class Lifter:
 
     def run(self):
         self.seq, self.vars, self.unboxed, self.news, self.phis = 0, [], {}, [], []
+        self.same_code, self.based = 0, False
         self.finished, self.promises, self.refs = False, [], {}
         for b in self.blocks:
             b.reset()
@@ -361,7 +516,7 @@ class Lifter:
             if time.monotonic() > self.late:
                 raise TooLong('a method that takes too long to work out')
             for i, insn in enumerate(b.code):
-                self.insn = insn
+                self.insn, self.step_no = insn, i
                 self.step(*insn)
                 if b.term is not None:
                     break
@@ -1020,8 +1175,10 @@ class Lifter:
         if kind == 'klass':
             if off == self.at['statics']:
                 return E('statics', (x,), 64, False, x.t)
-            if n == 1 and off == self.at['depth'] + 5:                      # the first of the flags: set up without an error
+            if n == 1 and off == self.at['flags']:                          # the first of the flags: set up without an error
                 return const(1, 8)
+            if n == 1 and off == self.at['flags'] + 1:                      # it has a class constructor (which has run, see below)
+                return const(2, 8)
             if off == self.at['statics'] + w and n == w and x.t.kind == 'inst':
                 return E('rgctx', (self.m.image_of[x.t.index], self.m.types[x.t.index].token, x.t.args, ()), 64)
             if n <= 4 and off == self.at['ready'] or off >= self.at['ready'] and n <= 4 and off < self.at['ready'] + 12:
@@ -1041,6 +1198,10 @@ class Lifter:
         if kind == 'usage':
             if x.a[0] == 'method' and off == 0:
                 return E('code', (x,), 64)
+            if x.a[0] == 'method' and off == (4 if self.m.version >= 29 else 3) * w and n == w and x.a[1][1] is not None:       # the class it belongs to
+                k, cls, _ = self.p.spec(x.a[1][1])
+                i = self.m.methods[k].declaring
+                return E('klass', None, 64, False, Type('inst' if cls else 'def', self.p.full[i], i, tuple(cls), value=bool(self.m.types[i].bits & 1)))
             if x.a[0] == 'method' and off == (7 if self.m.version >= 29 else 6) * w and n == w and x.a[1][1] is not None:
                 k, cls, own = self.p.spec(x.a[1][1])
                 return E('rgctx', (self.m.image_of[self.m.methods[k].declaring], self.m.methods[k].token, cls, own), 64)
@@ -1193,7 +1354,7 @@ class Lifter:
         if kind == 'stack':
             return self.stack_store(off, value, n)
         if kind == 'fixed':
-            if off in self.p.usages or not self.p.l.inside(off):
+            if off in self.p.usages or not self.p.l.inside(off) and not self.p.l.writable(off):
                 raise Unknown('a write to fixed memory')
             return None                                                # the runtime's "already initialised" flags
         if kind not in ('obj', 'statics', 'elem', 'ref', 'local'):
@@ -1264,7 +1425,15 @@ class Lifter:
     # ---- stack -----------------------------------------------------------------------------------
     def home(self, off, n):
         """(start, type, variable) of the struct variable that some bytes of the stack belong to."""
-        return next(((o, t, v) for o, (t, v) in self.housed.items() if off < o + self.s.measure(t)[0] and o < off + n), None)
+        return next(((o, t, v) for o, (t, v) in self.housed.items() if off < o + self.s.measure(t)[0] and o < off + n and not (o in self.vacated and (self.b.index, self.step_no) >= self.vacated[o])), None)
+
+    def vacate(self, off):
+        """From here on the place holds something else: compilers use a place again once its variable is done with."""
+        if any(b.loop and self.b in b.loop for b in self.blocks):
+            return self.leave_home(off)
+        self.vacated[off] = self.b.index, self.step_no
+        self.changed = True
+        raise Unknown('a place on the stack with two uses')
 
     def leave_home(self, off):
         self.homeless.add(off)
@@ -1316,6 +1485,8 @@ class Lifter:
             if a < at or a + m > at + n:
                 self.leave_home(o)
             w = real(v if m == n else self.slice(v, a - at, m, n))
+            if m == 8 and self.s.reference(x) and (w.f or w.op == 'cat' and not all(isc(real(q), 0) or real(q).op == 'undef' for q in w.a)):
+                self.vacate(o)
             if w.op == 'undef' or w.op == 'cat' and any(real(q).op == 'undef' for q in w.a):
                 continue
             self.emit(E('store', ('local', var, t, path, self.typed(w, x)), 0, False, x))
@@ -1345,27 +1516,44 @@ class Lifter:
                     continue
                 if q.op != 'store':
                     break
-                if q.a[3] in want and here(q):
-                    got.setdefault(q.a[3], q)
+                inside = [p for p in want if p[:len(q.a[3])] == q.a[3]] if len(q.a[3]) > cut else ()
+                if inside and here(q):
+                    for p in inside:
+                        got.setdefault(p, q)
                     if len(got) == len(want):
                         break
+                elif len(q.a[3]) <= cut and here(q):
+                    break
                 elif q.a[3] and q.a[3][-1][0] in names:
                     break
-            vals = [real(q.a[4]) for q in got.values()]
-            if len(got) < len(want) or any(v.op == 'undef' for v in vals):
+            if len(got) < len(want):
                 continue
+            leaf = {p: self.inner(q.a[4], p[len(q.a[3]):]) for p, q in got.items()}
+            if any(v is None or v.op == 'undef' for v in leaf.values()):
+                continue
+            vals = [*leaf.values(), *(real(q.a[4]) for q in got.values())]
             first = min(q.seq for q in got.values())
             if any(q.seq > first and here(q) and not any(q is v for v in vals) for q in seen):
                 continue
             keep = list(self.b.stmts)
-            for q in got.values():
+            for q in {id(q): q for q in got.values()}.values():
                 self.b.stmts.remove(q)
-            v = self.build(t, [(p, got[(*path[:cut], *p)].a[4]) for _, _, p, _ in leaves])
+            v = self.build(t, [(p, leaf[(*path[:cut], *p)]) for _, _, p, _ in leaves])
             if v.op == 'make' and not self.hides(t):
                 self.b.stmts[:] = keep
                 continue
             self.emit(E('store', (kind, x, y, path[:cut], v), 0, False, t))
             return
+
+    def inner(self, v, path):
+        """A field of a struct value."""
+        v = real(v)
+        if not path:
+            return v
+        if v.op == 'make':
+            return next((real(x) for p, x in v.a[1] if p == path), None)
+        x = self.type_of_path(v.t, path) if v.t is not None else None
+        return E('part', (v.a[0], v.a[1] + path) if v.op == 'part' else (v, path), *self.natural(x), x) if x is not None else None
 
     def stack_load(self, off, n):
         if not isinstance(off, int):
@@ -1432,7 +1620,7 @@ class Lifter:
         n = len(self.vars) - 1
         if rows and len(rows) == len(self.s.leaves(t)) and self.s.struct(t):
             v = self.build(t, [(path, v) for path, v, _ in rows])
-            if v.op != 'make':
+            if v.op != 'make' or self.hides(t):
                 self.emit(E('store', ('local', n, t, (), v), 0, False, t))
                 return n
         for path, v, x in rows:
@@ -1500,7 +1688,7 @@ class Lifter:
         return self.build(t, self.scatter(t, lambda o, n: self.load(binary('add', ptr, const(o)), n)))
 
     def candidates(self, target):
-        return self.p.at_code.get(target) or self.p.at_code.get(self.r.thunk(target)) or (self.r.behind.get(self.r.thunk(target)) if not self.r.role.get(self.r.thunk(target)) else None) or []
+        return self.p.at_code.get(target) or self.p.at_code.get(self.r.copy_of(target)) or self.p.at_code.get(self.r.thunk(target)) or (self.r.behind.get(self.r.thunk(target)) if not self.r.role.get(self.r.thunk(target)) else None) or []
 
     def signature(self, k, cls=(), own=()):
         d = self.m.methods[k]
@@ -1508,6 +1696,122 @@ class Lifter:
         owner = Type('inst' if cls else 'def', self.p.full[t.i], t.i, tuple(cls), value=bool(t.bits & 1))
         ts = ([] if d.flags & 0x10 else [owner.ref() if owner.value else owner]) + [self.s.put(self.p.type(self.m.params[d.parameterStart + j].type), cls, own) for j in range(d.parameterCount)]
         return owner, ts, self.s.put(self.p.type(d.returns), cls, own)
+
+    def follow(self, a):
+        """Do what a small function does right here: for code that many methods share, when it does not matter which is meant."""
+        code = [c for c in self.r.code(self.r.thunk(a)) if c[2] not in ('nop', 'int3', 'endbr64')]
+        end = next((i for i, c in enumerate(code) if c[2] == 'ret'), None)
+        if self.conv.stack != 'rsp' or end is None or end > 24 or any(c[2] in ('call', 'push', 'pop', 'leave') or c[2][0] == 'j' or 'rsp' in c[3].replace('[rsp', '[') or 'rbp' in c[3] for c in code[:end]):
+            return False
+        here, sp = self.insn, real(self.get('rsp'))
+        if sp.op != 'sp' or not isinstance(sp.a, int):
+            return False
+        self.b.defs['rsp'] = E('sp', sp.a - self.pushed)
+        for c in code[:end]:
+            self.insn = c
+            self.step(*c)
+        self.insn, self.b.defs['rsp'] = here, sp
+        return True
+
+    def named(self):
+        """The method a function without a name must be: generic ones are handed their own description after their arguments."""
+        for i in range(len(self.conv.ints)):
+            try:
+                v = real(self.get(self.conv.ints[i]))
+            except Unknown:
+                return None
+            if v.op == 'undef':
+                return None
+            if v.op == 'usage' and v.a[0] == 'method' and v.a[1][1] is not None:
+                k, cls, own = self.p.spec(v.a[1][1])
+                _, ts, back = self.signature(k, cls, own)
+                places, _ = self.conv.arguments([*ts, prim('System.IntPtr')], back)
+                if places[-1][0][2] == ('r', self.conv.ints[i]):
+                    return k, cls, own
+                return None
+        return None
+
+    def invoker(self, a):
+        """A virtual or interface call the compiler moved out of line: slot, [interface,] object and arguments are handed on."""
+        text = ' '.join(c[3] for c in self.r.code(a) if '[' in c[3])
+        for h in (0, 1):                                                       # after the place for the result, if there is one
+            try:
+                slot, x, y = (real(self.get(r)) for r in self.conv.ints[h:h + 3])
+            except (Unknown, ValueError):
+                return None
+            while slot.op in ('zx', 'tr'):
+                slot = real(slot.a[0])
+            if slot.op != 'const' or slot.a > 0xfff:
+                continue
+            if x.op == 'klass' and x.t.kind in ('def', 'inst') and self.m.types[x.t.index].flags & 0x20 and hex(self.at['interfaces']) in text:
+                k = next((k for k in self.methods_of(x.t) if self.m.methods[k].slot == slot.a), None)
+                got = (k, x.t.args, (), (INT, prim('System.IntPtr')))
+            elif x.t is not None and self.s.reference(x.t) and hex(self.at['virtual']) in text:
+                got = (*self.virtual(self.sharper(x), slot.a), (INT,))
+            else:
+                continue
+            if got[0] is not None:
+                _, ts, back = self.signature(*got[:3])
+                if (self.conv.arguments([*got[3], *ts], back)[1] is not None) == bool(h):
+                    return got
+        return None
+
+    def nothing(self, rows):
+        """Which empty method is called: the constructor of an object's class or base class, or the only one its class has."""
+        o = real(self.get(self.conv.ints[0]))
+        if o.t is None or not self.s.reference(o.t):
+            return None
+        name = lambda k: self.m.string(self.m.methods[k].name)
+        own = [k for k in self.methods_of(o.t) if self.m.methods[k].parameterCount == 0 and name(k) == '.ctor'] if o.t.kind in ('def', 'inst') or o.t == prim('object') else []
+        if o.op == 'new':
+            return (own[0], o.t.args, ()) if own else None
+        if o.op == 'param' and o.a == 0 and name(self.k) == '.ctor' and not self.static and not self.based:
+            up = self.s.parent(self.me)
+            if up is not None:
+                k = next((k for k in self.methods_of(up) if self.m.methods[k].parameterCount == 0 and name(k) == '.ctor'), None)
+                if k is not None and (k in {q for q, _ in rows} or self.r.empty(self.p.code_of.get(k, 0))):
+                    self.based = True
+                    return k, up.args, ()
+        fits = [(k, o.t.args, ()) for k, spec in rows if spec is None and self.m.methods[k].declaring == o.t.index and not self.m.methods[k].flags & 0x10 and name(k) != '.ctor']
+        return fits[0] if len(fits) == 1 else None
+
+    def rank(self, k):
+        """Among methods with the same code: public before hidden, current before obsolete, declared first."""
+        d = self.m.methods[k]
+        image = self.m.image_of[d.declaring]
+        rows = self.p.attributes_of(image).get(d.token, ())
+        old = any(self.p.full[self.m.methods[c].declaring] == 'System.ObsoleteAttribute' for c, *_ in rows)
+        i, shown = d.declaring, d.flags & 7 == 6
+        while i is not None and shown:
+            shown = self.m.types[i].flags & 7 in (1, 2)
+            i = self.p.outer.get(i)
+        return not shown, old, k
+
+    def looks(self, k):
+        """False when an argument is plainly of another type than the method takes."""
+        _, ts, back = self.signature(k)
+        places, _ = self.conv.arguments(ts, back)
+        for t, at in zip(ts, places):
+            try:
+                v = real(self.read(at[0][2]))
+                if self.s.struct(t):
+                    if at[0][0] == 'by':
+                        v = real(self.load(v, 4))
+                        while v.op in ('lo', 'hi', 'tr', 'zx'):
+                            v = real(v.a[0])
+                        o = real(v.a[0]).t if v.op == 'part' else None
+                        if o is not None and self.s.struct(o) and o.plain() != t.plain():
+                            return False
+                    continue
+            except Unknown:
+                continue
+            if v.t is None or t.byref or v.t.byref:
+                continue
+            if self.s.reference(t) != self.s.reference(v.t) and v.op != 'const':
+                return False
+            if self.s.reference(t) and self.s.reference(v.t) and t != prim('object') and v.t != prim('object') and not self.s.derives(v.t, t) and not self.s.derives(t, v.t) and not self.m.types[t.index].flags & 0x20:
+                return False
+        return True
 
     def choose(self, rows):
         """Which of the methods that share this code is meant: the last argument says so, or the object it is called on."""
@@ -1538,9 +1842,20 @@ class Lifter:
                 if self.m.methods[k].flags & 0x10:
                     continue
                 o = self.read(self.conv.arguments(ts, self.signature(k)[2])[0][0][0][2])
-                if o.t is not None and (o.t.plain() == owner or self.s.reference(o.t) and self.s.derives(o.t, owner)):
+                if o.op == 'sp' and isinstance(o.a, int) and self.housed:
+                    h = self.home(o.a, 1)
+                    if h and h[0] == o.a and h[1] == owner:
+                        better.append((k, cls, own))
+                elif o.t is not None and (o.t.plain() == owner or self.s.reference(o.t) and self.s.derives(o.t, owner)):
                     better.append((k, cls, own))
-            fits = better or fits
+            fits = better or [f for f in fits if self.m.methods[f[0]].flags & 0x10]
+            if len(fits) > 1:                                              # the linker keeps one copy of equal code: any of these does the same
+                fits = sorted((f for f in fits if self.looks(f[0])), key=lambda f: self.rank(f[0]))
+                kinds = {self.signature(f[0])[2] for f in fits}
+                if len(kinds) > 1 and (not all(self.s.simple(t) for t in kinds) or len({self.natural(t) for t in kinds}) > 1):
+                    raise Unknown(f'code shared by {len(rows)} methods')
+                self.same_code += len(fits) > 1
+                fits = fits[:1]
         if not fits:                                                       # a generic type's method, called without its description: the object tells
             for k, cls, own in hidden:
                 if self.m.methods[k].flags & 0x10 or own or any(k == q for q, _, _ in fits):
@@ -1572,8 +1887,24 @@ class Lifter:
             if not rows and self.r.name(target.a) in MATH:
                 return self.mathematics(self.r.name(target.a))
             if not rows:
-                return self.helper(target.a)
-            return self.invoke(*self.choose(rows), False)
+                k = self.named()
+                if k:
+                    return self.invoke(*k, False)
+                k = self.invoker(target.a)
+                return self.invoke(*k[:3], True, before=k[3]) if k else self.helper(target.a)
+            if self.r.empty(target.a) and len(rows) > 1:
+                k = self.nothing(rows)
+                if k is None:                                              # one of many empty methods: nothing happens either way
+                    self.clobber()
+                    return None
+                return self.invoke(*k, False)
+            try:
+                k = self.choose(rows)
+            except Unknown:
+                if not self.follow(target.a):
+                    raise
+                return self.b.defs.get(self.conv.result[0])
+            return self.invoke(*k, False)
         if target.op == 'code':
             k, spec = target.a[0].a[1]
             d, cls, own = self.p.spec(spec) if spec is not None else (k, (), ())
@@ -1668,9 +1999,10 @@ class Lifter:
         self.invoke(k, it.args, (), True)
         return True
 
-    def invoke(self, k, cls, own, virtual, this=None):
+    def invoke(self, k, cls, own, virtual, this=None, before=()):
         owner, ts, back = self.signature(k, cls, own)
-        places, hidden = self.conv.arguments(ts, back)
+        places, hidden = self.conv.arguments([*before, *ts], back)
+        places = places[len(before):]
         name = self.m.string(self.m.methods[k].name)
         args, after = [], []
         for n, (t, at) in enumerate(zip(ts, places)):
@@ -2003,9 +2335,7 @@ class Lifter:
                 p = E('param', n, 0, False, t)
                 if at[0][0] == 'by':
                     self.vars.append(t)
-                    for o, size, path, x in self.s.leaves(t):
-                        w, f = self.natural(x)
-                        self.emit(E('store', ('local', len(self.vars) - 1, t, path, E('part', (p, path), w, f, x)), 0, False, x))
+                    self.emit(E('store', ('local', len(self.vars) - 1, t, (), p), 0, False, t))
                     self.arrive(b, at[0][2], E('local', (len(self.vars) - 1,), 64, False, t.ref()))
                     continue
                 parts = []
