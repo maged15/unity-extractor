@@ -163,13 +163,20 @@ def write(r):
     loose(r)
 
 
+def written_by_packages(project):
+    """Streaming files that a package adds to every build itself: with the same file in the project, Unity refuses to build."""
+    f = project / 'Packages/manifest.json'
+    names = json.loads(f.read_text())['dependencies'] if f.exists() else ()
+    return {'UnityServicesProjectConfiguration.json'} if any(n.startswith('com.unity.services.') for n in names) else set()
+
+
 def loose(r):
     """Streaming files, native plugins and the Addressables table."""
     data, w = r.data, r.w
-    streaming, own = data / 'StreamingAssets', bool(r.catalog)
+    streaming, own, made = data / 'StreamingAssets', bool(r.catalog), written_by_packages(w.root)
     for f in sorted(streaming.rglob('*')) if streaming.exists() else ():
         rel = f.relative_to(streaming)
-        if f.is_file() and not (own and rel.parts[0] == 'aa'):
+        if f.is_file() and not (own and rel.parts[0] == 'aa') and str(rel) not in made:
             to = f'Assets/StreamingAssets/{rel}'
             w.folder(Path(to).parent)
             shutil.copyfile(f, w.root / to)
