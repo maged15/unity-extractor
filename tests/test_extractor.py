@@ -6,7 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-import animation_names, audio_clips, avatar_masks, binary_writer, catalog, controllers, project_files, raw_files, three_way, unity_fileid, words  # noqa: E401,E402
+import animation_clips, animation_names, audio_clips, avatar_masks, binary_writer, catalog, controllers, project_files, raw_files, three_way, unity_fileid, words  # noqa: E401,E402
 import editor_forms as ef, unity_text as ut  # noqa: E401,E402
 
 crc = lambda s: zlib.crc32(s.encode())
@@ -46,6 +46,10 @@ class Names(unittest.TestCase):
     def test_an_invented_path_has_the_hash_asked_for(self):
         for wanted in (0xdeadbeef, 1, 0xffffffff):
             self.assertEqual(crc(ef.PathNames().invent(wanted)), wanted)
+
+    def test_a_stepped_key_stays_stepped(self):
+        segments = [(0.0, 0.0, 0.0, 0.0, 1.0), (1.0, 0.0, 0.0, 0.0, 2.0), (2.0, 0.0, 0.0, 0.0, 2.0), (3.0, 0.0, 0.0, 0.0, 2.0)]
+        self.assertEqual([k[2] for k in animation_clips.keys_of(segments, 3.0)], [0.0, float('inf'), 0.0, 0.0])
 
     def test_material_and_constraint_bindings(self):
         low = lambda s: crc(s) & 0x0fffffff
