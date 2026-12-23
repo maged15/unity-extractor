@@ -5,7 +5,7 @@ the types of what they start from, calls to methods through the program's tables
 the instruction they stand for (new, box, throw, ...). Loops need types before their bodies were seen: what one pass
 learns about them is handed to the next, until nothing changes. Whatever has no certain meaning raises Unknown.
 """
-import collections, functools, re, struct, sys
+import collections, functools, re, struct, sys, time
 
 import machine as mc
 from machine import alike as same
@@ -277,6 +277,10 @@ class Runtime:
         return inner.pop() if len(inner) == 1 else None
 
 
+class TooLong(Unknown):
+    pass
+
+
 class Lifter:
     """Shared by all processors; a subclass knows registers and instructions."""
     def __init__(self, program, shapes, runtime):
@@ -301,10 +305,13 @@ class Lifter:
         self.back = self.p.type(d.returns)
         self.graph()
         self.hints, self.banned = {}, set()
+        self.late = time.monotonic() + 30
         for _ in range(16):
             self.changed, stopped = False, None
             try:
                 self.run()
+            except TooLong:
+                raise
             except Unknown as e:                                    # a value from a loop may still be without a type: what was seen so far helps the next pass
                 stopped = e
                 self.finished = True
@@ -351,6 +358,8 @@ class Lifter:
             self.b = b
             self.flags = None
             b.term = None
+            if time.monotonic() > self.late:
+                raise TooLong('a method that takes too long to work out')
             for i, insn in enumerate(b.code):
                 self.insn = insn
                 self.step(*insn)
@@ -391,6 +400,8 @@ class Lifter:
         op = c.a[0]
         for x, y, o in ((real(c.a[1]), real(c.a[2]), op), (real(c.a[2]), real(c.a[1]), mc.SWAP[op])):
             got = None
+            if isc(y, 0) and x.op in ('rgctx', 'klass', 'usage') and o in ('eq', 'ne') and x.a is not None:
+                return const(int(o == 'ne'), 1)
             if y.op == 'klass' and o in ('eq', 'ne'):
                 if x.op == 'ancestor' and x.a[0].op == 'objklass':
                     got = x.a[0].a[0]
@@ -916,7 +927,7 @@ class Lifter:
         terms, off = self.split(addr)
         if not terms:
             return 'fixed', None, None, off & mc.MASK[64]
-        bases = [(x, k) for x, k in terms if k == 1 and (x.op in ('klass', 'statics', 'sp', 'usage', 'method', 'objklass', 'local', 'unbox', 'kfield', 'helper', 'fixed') or x.t is not None and (self.s.reference(x.t) or self.s.pointer(x.t)))]
+        bases = [(x, k) for x, k in terms if k == 1 and (x.op in ('klass', 'statics', 'sp', 'usage', 'rgctx', 'method', 'objklass', 'local', 'unbox', 'kfield', 'helper', 'fixed') or x.t is not None and (self.s.reference(x.t) or self.s.pointer(x.t)))]
         if not bases and len([x for x, k in terms if x.op == 'phi' and x.w == 64]) == 1 and len(terms) == 1:
             return 'loose', terms[0][0], None, off
         if len(bases) != 1:
@@ -927,7 +938,7 @@ class Lifter:
             if rest:
                 raise Unknown('a computed place on the stack')
             return 'stack', None, None, base.a + off
-        if base.op in ('klass', 'statics', 'usage', 'method', 'objklass', 'kfield', 'helper'):
+        if base.op in ('klass', 'statics', 'usage', 'rgctx', 'method', 'objklass', 'kfield', 'helper'):
             return base.op, base, rest, off
         if base.op == 'local':
             return 'local', base.a[0], base.t.plain(), off
@@ -998,9 +1009,21 @@ class Lifter:
             return self.spread(x, off, n) or E('kfield', (x, off), 8 * n)
         if kind == 'fixed':
             return self.fixed_load(off, n)
+        if kind == 'rgctx' and off % w == 0 and n == w and not y:
+            image, token, cls, own = x.a
+            got = self.p.context(image, token, off // w, cls, own, self.s.put)
+            if got is None:
+                raise Unknown('an entry of a generic table that is not there')
+            return self.reference(got)
+        if kind == 'statics' and x.t.name == 'System.EmptyArray`1' and n == w:
+            return self.emit(E('call', (self.library('System.Array', 'Empty', 0), Type('def', 'System.Array', self.p.find['System.Array']), x.t.args, (), False), 64, False, Type('array', of=x.t.args[0])))
         if kind == 'klass':
             if off == self.at['statics']:
                 return E('statics', (x,), 64, False, x.t)
+            if n == 1 and off == self.at['depth'] + 5:                      # the first of the flags: set up without an error
+                return const(1, 8)
+            if off == self.at['statics'] + w and n == w and x.t.kind == 'inst':
+                return E('rgctx', (self.m.image_of[x.t.index], self.m.types[x.t.index].token, x.t.args, ()), 64)
             if n <= 4 and off == self.at['ready'] or off >= self.at['ready'] and n <= 4 and off < self.at['ready'] + 12:
                 return const(1, 8 * n)
             return E('kfield', (x, off), 8 * n)
@@ -1018,6 +1041,9 @@ class Lifter:
         if kind == 'usage':
             if x.a[0] == 'method' and off == 0:
                 return E('code', (x,), 64)
+            if x.a[0] == 'method' and off == (7 if self.m.version >= 29 else 6) * w and n == w and x.a[1][1] is not None:
+                k, cls, own = self.p.spec(x.a[1][1])
+                return E('rgctx', (self.m.image_of[self.m.methods[k].declaring], self.m.methods[k].token, cls, own), 64)
             return E('kfield', (x, off), 8 * n)
         if kind == 'helper':
             return E('kfield', (x, off), 8 * n)

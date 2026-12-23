@@ -7,7 +7,7 @@ from machine import E, as_int, binary, compare, const, isc, negate, real, tr, zx
 from program import Type, prim
 from shapes import BYTES, SIGNED, Unknown
 
-RUNTIME = {'kfield', 'objklass', 'ancestor', 'klass', 'helper', 'helped', 'code', 'statics'}
+RUNTIME = {'kfield', 'rgctx', 'objklass', 'ancestor', 'klass', 'helper', 'helped', 'code', 'statics'}
 STATEMENTS = {'load', 'store', 'call', 'newobj', 'newarr', 'len', 'box', 'boxed', 'as', 'cast', 'throw', 'new', 'begin', 'helper', 'helped'}
 EFFECTS = STATEMENTS - {'load', 'len', 'helped', 'as'}
 BIN = {'add': 0x58, 'sub': 0x59, 'mul': 0x5a, 'sdiv': 0x5b, 'udiv': 0x5c, 'srem': 0x5d, 'urem': 0x5e, 'and': 0x5f, 'or': 0x60, 'xor': 0x61, 'shl': 0x62, 'sar': 0x63, 'shr': 0x64, 'fadd': 0x58, 'fsub': 0x59, 'fmul': 0x5a, 'fdiv': 0x5b}
@@ -16,7 +16,7 @@ TEST = {'eq': (1, 0), 'ne': (1, 1), 'slt': (4, 0), 'sge': (4, 1), 'sgt': (2, 0),
         'feq': (1, 0), 'fne': (1, 1), 'flt': (4, 0), 'fnlt': (4, 1), 'fgt': (2, 0), 'fngt': (2, 1), 'fge': (5, 1), 'fnge': (5, 0), 'fle': (3, 1), 'fnle': (3, 0)}
 JUMP = {'eq': 0x3b, 'sge': 0x3c, 'sgt': 0x3d, 'sle': 0x3e, 'slt': 0x3f, 'ne': 0x40, 'uge': 0x41, 'ugt': 0x42, 'ule': 0x43, 'ult': 0x44,
         'feq': 0x3b, 'fge': 0x3c, 'fgt': 0x3d, 'fle': 0x3e, 'flt': 0x3f, 'fne': 0x40, 'fnlt': 0x41, 'fnle': 0x42, 'fngt': 0x43, 'fnge': 0x44}
-GETTERS = {'System.Collections.Generic.List`1': {'_size': 'get_Count'}, 'System.Collections.Generic.Stack`1': {'_size': 'get_Count'}, 'System.Collections.Generic.Queue`1': {'_size': 'get_Count'}, 'System.Collections.Generic.LinkedList`1': {'count': 'get_Count'},
+GETTERS = {'UnityEngine.Matrix4x4': {'identityMatrix': 'get_identity', 'zeroMatrix': 'get_zero'}, 'System.Collections.Generic.List`1': {'_size': 'get_Count'}, 'System.Collections.Generic.Stack`1': {'_size': 'get_Count'}, 'System.Collections.Generic.Queue`1': {'_size': 'get_Count'}, 'System.Collections.Generic.LinkedList`1': {'count': 'get_Count'},
            'System.Collections.Generic.HashSet`1': {'_count': 'get_Count'}, 'System.Collections.Generic.LinkedListNode`1': {'item': 'get_Value'}, 'System.TimeSpan': {'_ticks': 'get_Ticks'},
            **{f'System.Collections.Generic.{x}/Enumerator': {'_current': 'get_Current', '_currentValue': 'get_Current', '_currentKey': 'get_Current', 'currentValue': 'get_Current', 'currentKey': 'get_Current', '_currentElement': 'get_Current'} for x in
               ('HashSet`1', 'Dictionary`2', 'Dictionary`2/ValueCollection', 'Dictionary`2/KeyCollection', 'Queue`1', 'Stack`1', 'LinkedList`1', 'SortedDictionary`2')},
@@ -24,6 +24,7 @@ GETTERS = {'System.Collections.Generic.List`1': {'_size': 'get_Count'}, 'System.
            'System.Collections.Generic.KeyValuePair`2': {'key': 'get_Key', 'value': 'get_Value'}}
 
 
+KEPT_BY = {('MemoryPack.MemoryPackFormatterProvider/Check`1', 'registered'): 'IsRegistered'}          # what a generic method of the enclosing class returns
 STAND_INS = {('UnityEngine.Quaternion', 'Internal_FromEulerRad'): ('EulerRotation', True), ('UnityEngine.Quaternion', 'Internal_ToEulerRad'): ('ToEuler', False)}
 
 
@@ -458,6 +459,8 @@ class Writer:
         """True when this method may use a field by name; the field is opened up when it belongs to the same assembly."""
         i = self.p.field_owner(f)
         flags = self.p.type(self.m.fields[f].type).attrs & 7
+        if not self.visible(i):
+            return False
         if flags == 6 or self.nested_in(i):
             return True
         same = self.m.image_of[i] is self.m.image_of[self.x.d.declaring]
@@ -469,6 +472,17 @@ class Writer:
             self.asm.opened.add(('Field', f))
             return True
         return False
+
+    def visible(self, i):
+        """True when this method may name a type of another assembly."""
+        if self.m.image_of[i] is self.m.image_of[self.x.d.declaring]:
+            return True
+        while i is not None:
+            flags = self.m.types[i].flags & 7
+            if not (flags in (1, 2) or flags in (0, 5, 7) and self.friend(i) or flags in (4, 7) and self.p.outer.get(i) is not None and self.descends(self.p.outer[i])):
+                return False
+            i = self.p.outer.get(i)
+        return True
 
     def friend(self, i):
         """True when the other assembly lets this one in."""
@@ -492,6 +506,8 @@ class Writer:
         d = self.m.methods[k]
         i, flags = d.declaring, d.flags & 7
         same = self.m.image_of[i] is self.m.image_of[self.x.d.declaring]
+        if not self.visible(i):
+            raise Unknown(f'a call to {self.p.full[i]}.{self.m.string(d.name)}, which is not public')
         if flags == 6 or self.nested_in(i) or flags in (3, 5) and (same or self.friend(i)) or flags in (4, 5) and self.descends(i):
             return
         if same:
@@ -502,6 +518,8 @@ class Writer:
     def getter(self, f, owner, static=False):
         name = self.m.string(self.m.fields[f].name)
         want = GETTERS.get(owner.name, {}).get(name)
+        if not self.visible(owner.index):
+            raise Unknown(f'the hidden field {owner.name}.{name}')
         for k in self.x.methods_of(owner):
             d = self.m.methods[k]
             if d.flags & 7 == 6 and not d.parameterCount and bool(d.flags & 0x10) == static and (self.m.string(d.name) == want or want is None and self.rec.returns_field(k, f)):
@@ -557,6 +575,11 @@ class Writer:
 
     def step_into(self, f, owner, address, static=False):
         if not self.reach(f):
+            name, up = KEPT_BY.get((owner.name, self.m.string(self.m.fields[f].name))), self.p.outer.get(owner.index)
+            if static and name and up is not None and not address:
+                k = next((k for k in self.x.methods_of(Type('def', self.p.full[up], up)) if self.m.string(self.m.methods[k].name) == name and not self.m.methods[k].parameterCount and self.m.methods[k].container >= 0), None)
+                if k is not None:
+                    return self.token(0x28, self.asm.method_token(k, None, owner.args))
             k = self.getter(f, owner, static)
             if not static and self.m.methods[k].flags & 0x10:
                 self.token(0x71, self.asm.token(owner))

@@ -111,6 +111,11 @@ def as_float(e):
         return fconst(struct.unpack('<f' if e.w == 32 else '<d', struct.pack('<I' if e.w == 32 else '<Q', e.a))[0], e.w)
     if e.op == 'bits':
         return e.a[0]
+    if e.op == 'cat' and e.w == 64 and all(real(x).op == 'undef' for x in e.a):
+        return E('undef', real(e.a[0]).a, 64, True)
+    if e.op == 'cat' and e.w == 64 and all(real(x).op in ('const', 'fconst') for x in e.a):
+        lo, hi = (as_int(x).a for x in e.a)
+        return as_float(const(hi << 32 | lo))
     if e.op == 'cat' and e.w == 64:
         raise Unknown('a pair of values read as one number')
     if e.t is not None and e.w == 32 and e.op == 'phi':

@@ -259,8 +259,42 @@ class Program:
     def insts(self):
         return self.l.ptrs(self.p_insts, self.n_insts)
 
+    @functools.cached_property
+    def contexts(self):
+        """{image name: ({token: (first, count)}, table)} of what shared generic code looks up at run time."""
+        l, w, out = self.l, self.w, {}
+        for name, a in self.modules.items():
+            try:
+                n, ranges, m, table = (l.ptr(a + w * i) for i in (8, 9, 10, 11)) if self.m.version >= 24.5 else (0, 0, 0, 0)
+                n, m = n & 0xffffffff, m & 0xffffffff
+                rows = {t: (s, c) for t, s, c in struct.iter_unpack('<3I', l.bytes(ranges, 12 * n))} if n and l.inside(ranges) else {}
+                if all(s + c <= m for s, c in rows.values()):
+                    out[name] = rows, table
+            except (KeyError, struct.error):
+                pass
+        return out
+
+    def context(self, image, token, i, cls, own, put):
+        """Entry i of the table of a generic class or method: (kind, value), as `usage` gives it."""
+        rows, table = self.contexts.get(self.m.string(image.name), ({}, 0))
+        first, count = rows.get(token, (0, 0))
+        if not 0 <= i < count:
+            return None
+        l, new = self.l, self.m.version >= 27.2
+        a = table + (2 * self.w if new else 8) * (first + i)
+        kind, v = l.u32(a), l.u32(l.ptr(a + self.w)) if new else l.u32(a + 4)
+        if kind in (1, 2, 4):
+            t = put(self.type(v), cls, own)
+            return 'type' if kind == 1 else 'class', t if kind != 4 or t.kind == 'array' else Type('array', of=t)
+        if kind == 3 and v < len(self.specs):
+            d, c, o = self.spec(v)
+            return 'method', (d, (d, tuple(put(x, cls, own) for x in c), tuple(put(x, cls, own) for x in o)))
+        return None
+
     def spec(self, k):
         """(method, class arguments, method arguments) of a generic instance."""
+        if isinstance(k, tuple):
+            return k
         d, c, x = self.specs[k]
         return d, self.arguments(self.insts[c]) if c >= 0 else (), self.arguments(self.insts[x]) if x >= 0 else ()
 
