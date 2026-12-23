@@ -102,6 +102,9 @@ def main():
     report = a.project / 'recovery-report.json'
     if report.exists() and 'assemblies' in (made := json.loads(report.read_text())):
         three_ways(a, work, made.get('options', {}))
+        now = json.loads((work / 'base/recovery-report.json').read_text()).get('tool')
+        if made.get('tool') != now:
+            print('Note: the project was made by another version of this tool. Where the two write something differently it counts as your change and stays.')
         return
     before, after = scenes(a.old), scenes(a.new)
     (work / 'scenes-old.txt').write_text(''.join(f'{i}:{s}\n' for i, s in enumerate(before)))

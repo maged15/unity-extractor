@@ -9,7 +9,7 @@ existing project is needed. Engine data is written as shipped (textures and mesh
 numbers in the shortest form that reads back to the same bits), and whatever could not be recovered
 is listed in recovery-report.json instead of being guessed.
 """
-import argparse, atexit, collections, contextlib, functools, gc, json, multiprocessing, os, re, shutil, sys, tempfile, time, traceback
+import hashlib, argparse, atexit, collections, contextlib, functools, gc, json, multiprocessing, os, re, shutil, sys, tempfile, time, traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -64,6 +64,13 @@ def scene_numbers(text):
             raise SystemExit(f'"{part}" is not a scene number; write them like 0,3,7-9')
         out += range(int(m[1]), int(m[2] or m[1]) + 1)
     return list(dict.fromkeys(out))
+
+
+def tool_version():
+    """A fingerprint of this tool's own code: an update compares it, because another version may write the same asset differently."""
+    here = Path(__file__).resolve().parent
+    files = sorted(p.relative_to(here).as_posix() for d in ('.', 'il2cpp', 'shader_rebuild', 'editor') for p in (here / d).glob('*') if p.suffix in ('.py', '.json', '.txt', '.cs', '.cginc', '.hlsl'))
+    return hashlib.sha256(b''.join(f.encode() + (here / f).read_bytes().replace(b'\r\n', b'\n') for f in files)).hexdigest()[:12]
 
 
 class Recover:
@@ -683,7 +690,7 @@ class Recover:
 
     def report(self):
         options = {k: v for k, v in vars(self.a).items() if k not in ('game', 'project', 'jobs', 'limit', 'editor') and v not in (None, False)}
-        r = {'made by': 'unity-extractor', 'game': self.name, 'unity': self.version, 'options': options, 'seconds': round(time.time() - self.t0), 'written': dict(sorted(self.stats.items())),
+        r = {'made by': 'unity-extractor', 'tool': tool_version(), 'game': self.name, 'unity': self.version, 'options': options, 'seconds': round(time.time() - self.t0), 'written': dict(sorted(self.stats.items())),
              'references without a target': dict(self.missing.most_common()), 'problems': {k: v for k, v in sorted(self.notes.items())},
              'assemblies': {a: [f, self.code.why.get(a, '')] for a, f in sorted(self.code.fate.items()) if f != 'engine'} if self.code else {}}
         if self.methods:                        # packages and the engine come from Unity, so only the rest matters
