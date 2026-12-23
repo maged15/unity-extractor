@@ -59,8 +59,13 @@ Work in progress, and not everything below is proven yet:
 - **A small game made for testing** (Unity 2022.3) was recovered from nothing, opened and built in Unity, and the result
   compared with the original.
 - **One large released game** (Unity 2022.3, Mono, Built-in Render Pipeline, Windows x64, Addressables, 166 scenes) is
-  recovered completely, without a reference that leads nowhere. Samples of its scenes and all of its shaders were
-  compared with the shipped ones. **The complete recovered project has not been imported and built in Unity yet.**
+  recovered completely, without a reference that leads nowhere. Unity opened the project and built it with all 166 scenes.
+  Every object of that build was compared with the shipped game: 98.8 % of the 309,523 objects in its bundles and 98.5 %
+  of the 2,387,157 in its scenes are identical. **What causes the remaining differences is still being sorted out, and
+  nobody has played the build yet.**
+- **A small released Il2Cpp game** (Unity 2020.3, Universal Render Pipeline, Windows x64, Addressables) comes back as a whole
+  project in 75 seconds: scenes, prefabs, sounds, all 29 of its shaders and its own code as C# source. **It was opened and
+  built in Unity 2022.3, not in the 2020.3 it was made with, and nobody has played the result yet.**
 
 The three-way update was tried on a small game made for it, in two versions and with edits of every kind in between; the
 result was opened and built in Unity and compared with the real newer version. Editing in place was used to bring the
@@ -79,14 +84,15 @@ Not there yet:
 - **Il2Cpp** games (experimental): assemblies are rebuilt from `global-metadata.dat` and the x64 machine code, whether it
   was built by Clang or by Microsoft's compiler. Two builds are used for testing. In a game converted for the purpose
   (Clang, Unity 2022.3), 97 % of the methods of its main assembly come back, `try` blocks and generic methods included.
-  In a small released game (Microsoft, Unity 2020.3) it is 97 % of all methods in all 67 assemblies, Unity's packages
-  included. The rest throw an exception that says why, never a guess. `[DllImport]` and `[MarshalAs]` are read back from
+  In the small released game (Microsoft, Unity 2020.3) the recovered project needs 6,534 methods, and 98.2 % of them come back
+  (6,418); the 116 others are all in third-party libraries, none in the game's own code. Another 11,633 methods belong to
+  Unity packages, which the project gets from Unity itself; of those 96.7 % would come back.
+  Whatever does not come back throws an exception that says why, never a guess. A `finally` block, also the hidden one of
+  `using` and many `foreach` loops, comes back as a `catch` that does the same and throws the error on. `[DllImport]` and `[MarshalAs]` are read back from
   the code: in the converted game all 2,264 of them do the same as in the original. Generic methods that nothing in
   the game used are not in a build at all, and the report names them. In the converted game, some
-  10,800 recovered methods were run side by side with the originals and gave the same results, errors included. Scenes and assets of the
-  converted game came back the same as from its Mono build; the released game has not been recovered as a whole project yet
-- **Code without the editor**: source comes back only when the Unity version the game was made with is installed;
-  otherwise the game's DLLs are used as they are
+  9,800 recovered methods were run side by side with the originals and gave the same results, errors included. Scenes and assets of the
+  converted game came back the same as from its Mono build
 - **Prefabs that the game ships only as part of another one**, or as a variant of another, come back as plain objects of the prefab they are in
 - **Shaders**: reduced precision (`min16float`) becomes full precision. Direct3D 12 programs are not read. Geometry and tessellation programs come back from Direct3D 11 only; from the other graphics APIs such a
   shader keeps just its properties. A game that ships only OpenGL or OpenGL ES code has OpenGL's depth direction built
@@ -100,7 +106,7 @@ Python 3.11 or newer, then:
 
 | Also needed | For |
 |---|---|
-| The Unity editor version the game was made with | Recovering code as source |
+| The [.NET SDK](https://dotnet.microsoft.com/download), or any Unity editor from 2021.2 on | Recovering code as source: every file is compiled again as a check |
 | [ILSpy's command line tool](https://www.nuget.org/packages/ilspycmd) (`ilspycmd`) | Recovering code as source |
 | `ffmpeg` with libvorbis | Vorbis sounds |
 | `d3dasm` | Direct3D 11 shaders |
