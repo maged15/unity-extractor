@@ -10,7 +10,7 @@ A list of the gaps, not a promise and without dates. What does not work today is
 
 ## Next
 
-- Build the large test game again with the fixes made since it was compared, and play the result.
+- Build the large released game again with the fixes made since it was compared, and play the result.
 - Open and build the small Il2Cpp game in the Unity version it was made with (2020.3), and play it.
 - Open the Unity 2023.2 and 6000.6 recoveries in Unity.
 - Find out why Unity's import drops one terrain tree.
@@ -27,4 +27,4 @@ A list of the gaps, not a promise and without dates. What does not work today is
 
 ## Not planned
 
-- Breaking copy protection. This project does not do it and will not accept changes that do.
+- Breaking copy protection. This project does not do that.
