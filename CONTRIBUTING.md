@@ -18,7 +18,8 @@ Before you send them, open them in a text editor and remove:
 
 - the game's name (`"game"` in the report, the first line of the output, and wherever else it appears)
 - every path on your computer, which can hold your user name: in `options`, in the output and in tracebacks
-- names of the game's assets, objects, scenes, classes and assemblies, for example in `problems`, `assemblies` and
+- names of the game's assets, objects, scenes, classes and assemblies, for example in `problems`,
+  `references without a target`, `assemblies`, `methods recovered from machine code` (Il2Cpp) and
   `libraries from original releases`. Replace them with `A`, `B`, `C`. Keep the kind of problem, the count and the error
   message
 
@@ -28,7 +29,11 @@ Read what is left once more. If in doubt, take it out and say that you did.
 
 Python 3.11 or newer:
 
+    python3 -m venv .venv
+    . .venv/bin/activate
     pip install -r requirements.txt
+
+On Windows, use `py` in place of `python3`, and `.venv\Scripts\activate` in place of the second line.
 
 The other programs that a recovery needs (.NET SDK or Unity, `ilspycmd`, `ffmpeg`, `d3dasm`) are listed in the
 [README](README.md#setup). The tests do not need them; those that need `ffmpeg` are skipped without it.
@@ -68,6 +73,8 @@ Reading a game and writing a project:
 | `unpack.py` | Finds the data folder; unpacks `data.unity3d` |
 | `newer_unity.py` | File formats of recent Unity versions that UnityPy does not read yet |
 | `layouts.py` | Corrects the layouts of the game's script objects |
+| `signatures.py` | Hides from the layout generator what Unity does not save |
+| `broken.py` | Keeps one object that cannot be read from costing more than itself |
 | `unity_text.py`, `binary_writer.py` | Write objects as text assets and as binary assets |
 | `project_text.py`, `binary_asset.py` | Read project assets back |
 | `project_files.py` | Paths, GUIDs and `.meta` files |

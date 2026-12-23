@@ -41,7 +41,8 @@ under "Unreleased". What is proven and what is not is in the [README](README.md#
 ### Changed
 
 - Shader programs are kept in folders that Unity does not import, which makes the first import of a project much shorter.
-- Recovering code as source no longer needs the editor the game was made with: any C# compiler does.
+- Recovering code as source no longer needs the editor the game was made with: the .NET SDK, or any Unity
+  editor from 2021.2 on, does.
 - Projects record the version of the tool, and an update says when it differs.
 
 ### Fixed
@@ -53,3 +54,9 @@ under "Unreleased". What is proven and what is not is in the [README](README.md#
 - Text is read and written as UTF-8 on every system.
 - A game with Vorbis sounds no longer stops the recovery when `ffmpeg` is missing.
 - Work folders that hold other files are refused.
+- Script layouts: fields that Unity does not save (arrays of several dimensions, `IntPtr`, `UIntPtr`), names outside
+  ASCII and assemblies that are missing but not needed no longer spoil a layout; a failed layout says what it may lack.
+- A hang of forked workers in the layout library.
+- New prefabs are only made of copies that can be read whole, and a renderer that cannot be read keeps the merged mesh it
+  may draw from.
+- The comparison with the shipped game lays out each build by its own Unity version.
