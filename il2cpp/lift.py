@@ -423,7 +423,7 @@ class Runtime:
         """True for a function that does nothing."""
         return next((c[2] for c in self.code(self.thunk(a)) if c[2] not in ('endbr64', 'nop', 'bti')), None) == 'ret'
 
-    def guarded(self, a):
+    def thrown_inside(self, a):
         """True for methods with try blocks, where the library says so."""
         u = getattr(self.p.l, 'handlers', None)
         return bool(u) and a in u
@@ -602,6 +602,7 @@ class Lifter:
         return self.work(plain)
 
     slots = None
+    insist = False                    # take ways apart even where learning more might have been enough
 
     def filled(self, start, kinds, k):
         """The code at `start`, which belongs to no method: it calls the constructors of the attributes in a list. kinds: their types; k: a method of the same assembly."""
@@ -682,7 +683,13 @@ class Lifter:
             self.learn()
             if not self.changed:
                 if stopped:
-                    raise stopped
+                    e = getattr(stopped, 'ways', None)                  # nothing more to learn: now the ways are worth taking apart
+                    if not e or not self.insist or copies >= 24 or not self.separate(e.block, e.groups, e.last):
+                        raise stopped
+                    copies, again = copies + 1, 0
+                    self.homes, self.homeless, self.vacated = {}, {None} if plain else set(), {}
+                    self.hints, self.banned, self.moved, self.made = {}, set(), set(), {}
+                    continue
                 break
         else:
             raise Unknown('types of a loop did not settle')
@@ -992,6 +999,40 @@ class Lifter:
                 t = k
         return t
 
+    def flagged(self, c, x):
+        """The class that x is of when c holds, where c asks for a flag that is only set on ways on which x was found to be one."""
+        c = real(c)
+        if c.op != 'cmp' or c.a[0] != 'ne' or not isc(real(c.a[2]), 0):
+            return None
+        flag = tested = real(c.a[1])
+        while flag.op in ('zx', 'sx', 'tr', 'lo'):
+            flag = real(flag.a[0])
+        if flag.op != 'phi' or not flag.a['args'] or flag.a['at'][1] in flag.block.waiting:
+            return None
+        found = None
+        for q, v in flag.a['args']:
+            v = real(tr(as_int(real(v)), tested.w))                          # only the part of the register that is asked for
+            if not isc(v):
+                return None
+            if v.a:
+                here = {t for o, t in self.facts(q) if not t.value and self.equal(o, x)}
+                found = here if found is None else found & here
+        t = found.pop() if found and len(found) == 1 else None
+        interface = x.t.kind in ('def', 'inst') and self.m.types[x.t.index].flags & 0x20
+        return t if t is not None and (x.t == prim('object') or interface or self.s.derives(t, x.t)) else None
+
+    def narrowed(self, x):
+        """What a check made of an object, when its class says more than x's does: registers filled before the check still hold x."""
+        b = self.b
+        while True:
+            for o, e in b.casts:
+                t = x.t
+                if self.equal(x, o) and e.t != t and (t == prim('object') or self.s.derives(e.t, t) or t.kind in ('def', 'inst') and self.m.types[t.index].flags & 0x20):
+                    return e
+            if b.up is None or b.up is b:
+                return x
+            b = b.up
+
     def failure(self, b):
         """The error a block raises, by name."""
         for _ in range(8):
@@ -1002,14 +1043,27 @@ class Lifter:
         a = call[3].lstrip('#') if call else ''
         return self.r.error(int(a, 16)) if a.startswith('0x') else None
 
+    def raised_by(self, b):
+        """The try blocks around the call with which a block raises its error."""
+        if not getattr(self, 'trys', None):
+            return ()
+        for _ in range(8):
+            if b.end[0] != 'jump':
+                break
+            b = b.next[0]
+        call = next((c for c in reversed(b.code) if c[2] in ('call', 'bl', 'jmp', 'b')), None)
+        return (call and self.guard.chain(call[0])) or ()
+
     def passed(self, b, c, way):
         """A check that throws when it fails: from here on what it checked is certain."""
         c, error = real(c), self.failure(way)
         soft = error == NULL
+        b.within = self.raised_by(way)
         if c.op == 'cmp' and c.a[0] == 'ne' and error == CAST:                   # `as` that must not fail
             e, o = real(c.a[1]), None
             if e.op == 'as' and isc(real(c.a[2]), 0) and len(e.a) == 1 and self.s.reference(e.t):
                 e.op, o = 'cast', real(e.a[0])
+                b.casts.append((o, e))
                 for v, x in list(b.defs.items()):
                     if real(x) is o:
                         b.defs[v] = e
@@ -1021,6 +1075,7 @@ class Lifter:
                 b.sure.append((o, t))
                 return
             e = self.emit(E('as' if soft else 'cast', (o,), 64, False, t))         # `x as T` without a check of its own: null, and the use of it fails
+            b.casts.append((o, e))
             for v, x in list(b.defs.items()):
                 if real(x) is o or self.equal(x, o):
                     b.defs[v] = e
@@ -1682,6 +1737,8 @@ class Lifter:
                 i = real(i.a[0]) if i.op in ('zx', 'sx') and i.a[0].w == 32 else tr(i, 32)
                 return 'char', base, binary('add', i, const((off - 2 * self.p.w - 4) // 2, 32)), 0
             raise Unknown('a computed field')
+        base = self.narrowed(base)
+        t = base.t
         k = self.sharper(base)
         if k != t and k is not None:
             if k.value and off >= 2 * self.p.w:
@@ -2998,7 +3055,13 @@ class Lifter:
             return got[0]
         kind, x, y, off = self.place(v)
         if kind not in ('obj', 'statics', 'elem', 'ref', 'local', 'unboxed'):
-            raise Unknown(f'the address of {kind}')
+            why = Unknown(f'the address of {kind}')
+            if kind == 'loose':                              # one variable or another by the way here: if that stays so, take each way alone
+                try:
+                    self.by_ways([(x, 1)], str(why), True)
+                except Ways as ways:
+                    why.ways = ways
+            raise why
         if kind in ('obj', 'statics'):
             i = y or x.t
             rows = self.s.fields(i) if kind == 'obj' else [(o, path[0][0], None) for o, _, path, _ in self.s.statics(i)]

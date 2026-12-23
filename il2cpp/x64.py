@@ -1118,6 +1118,8 @@ class X64(Lifter):
             ts = [v.t for v in (x, y) if v.t is not None and not isc(v)]
             if ts and e.w == 64 and all(self.s.reference(t) for t in ts):
                 e.t = c.t if real(c).op == 'is' and isc(y, 0) and self.equal(x, c.a[0]) and not c.t.value else ts[0] if len(ts) == 1 else self.s.common(*ts)
+                if isc(y, 0) and x.t is not None:
+                    e.t = self.flagged(c, x) or e.t
         return e
 
     def setcc(self, cc, d):

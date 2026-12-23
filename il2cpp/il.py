@@ -217,10 +217,13 @@ class Writer:
             return notes[b.index]
 
         def repeated(b, v, which):
-            seen, todo = set(), []
+            seen, todo, within = set(), [], b.within
 
             def follow(b, same):
-                for n in self.x.targets(b):
+                ways = self.x.targets(b)
+                if b.term[0] == 'try' and any(t.entries is b.kind[1].entries for t in within):
+                    ways = ways[:1]           # the check is made inside this try block: an error from the use that repeats it takes the same way
+                for n in ways:
                     more, met = set(same), False
                     for e in merges.get(n.index, ()):                    # the way there may already use it, or go on under another name
                         for q, x in e.a['args']:
@@ -2115,11 +2118,12 @@ class Recovery:
         raise Unknown('code that differs from type to type')
 
     def version(self, asm, k, i):
-        first, homes, opaque = None, False, False
-        for plain, opening in ((False, False), (True, False), (False, True), (True, True)):
-            if plain and not homes or opening and not opaque:
+        first, homes, opaque, insist = None, False, False, False
+        for again, plain, opening in ((a, p, o) for a in (False, True) for p, o in ((False, False), (True, False), (False, True), (True, True))):
+            if plain and not homes or opening and not opaque or again and not insist:    # again: only when nothing else was left to try
                 continue
             x = self.last = self.machine(self.p, self.s, self.r)
+            x.insist = again
             try:
                 x.lift(k, i, plain, opening)                            # plain: a place on the stack is only sometimes a struct; opening: helpers without a name are read in place
                 asm.banned = {t.name for t in x.solid}
@@ -2132,6 +2136,7 @@ class Recovery:
                 if first is None or str(first).startswith('a function of the runtime') and opening and 'of the runtime' not in str(e):
                     first = e
                 homes, opaque = bool(x.homes) if not plain else homes, opaque or bool(x.opaque)
+                insist = insist or hasattr(e, 'ways')
         raise first
 
     def give_up(self, asm, k, reason):

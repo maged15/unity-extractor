@@ -708,6 +708,37 @@ class Returned(unittest.TestCase):
         self.assertIsNone(il.Recovery.result(SimpleNamespace(blocks=[b])))
 
 
+class Checked(unittest.TestCase):
+    """What an object is known to be after a check of its class."""
+    def setUp(self):
+        self.object, self.base, self.more = program.prim('object'), Type('def', 'Base', 0), Type('def', 'More', 1)
+        self.x = x = object.__new__(x64.X64)
+        x.equal = lambda a, b: a is b
+        x.s = SimpleNamespace(derives=lambda t, u: (t.name, u.name) == ('More', 'Base'))
+        x.m = SimpleNamespace(types=[SimpleNamespace(flags=0), SimpleNamespace(flags=0)])
+        self.value = E('held', (), 64, False, self.base)
+
+    def flag(self, *ways):
+        """A flag that each way sets: (number, whether the check was passed on it)."""
+        phi = E('phi', {'at': (3, 'rax'), 'args': [(known, const(n, 64)) for n, known in ways]}, 64)
+        phi.block = SimpleNamespace(waiting={})
+        self.x.facts = lambda q: [(self.value, self.more)] if q else []
+        return self.x.flagged(E('cmp', ('ne', E('tr', (phi,), 8), const(0, 8)), 1), self.value)
+
+    def test_a_flag_tells_the_class(self):
+        self.assertEqual(self.flag((1, True), (0, False)), self.more)
+
+    def test_a_flag_set_without_the_check_tells_nothing(self):
+        self.assertIsNone(self.flag((1, True), (1, False)))
+
+    def test_registers_filled_before_a_check(self):
+        b, made = Block(0), E('as', (self.value,), 64, False, self.more)
+        b.up, b.casts, self.x.b = b, [(self.value, made)], b
+        self.assertIs(self.x.narrowed(self.value), made)
+        b.casts = [(self.value, E('as', (self.value,), 64, False, self.object))]      # says less than is known
+        self.assertIs(self.x.narrowed(self.value), self.value)
+
+
 prim_bool = program.prim('bool')
 
 
