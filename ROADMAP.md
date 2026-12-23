@@ -1,7 +1,8 @@
 # Roadmap
 
-A list of the gaps, not a promise and without dates. What does not work today is described in full in the
-[README](README.md#not-there-yet).
+A list of the gaps, not a promise and without dates. What does not work today, or is not proven, is in the
+README: [what it recovers](README.md#what-it-recovers) (the "Limits" column), [what has been tested](README.md#what-has-been-tested)
+and [not there yet](README.md#not-there-yet).
 
 ## Being worked on
 

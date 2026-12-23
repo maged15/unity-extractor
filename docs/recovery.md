@@ -1,5 +1,10 @@
 # What it recovers, in detail
 
+This page says how each part is done, not how far each part is proven. Read it together with
+[what has been tested](../README.md#what-has-been-tested) and [not there yet](../README.md#not-there-yet). For example:
+Direct3D 12 programs are not read, geometry and tessellation programs come back from Direct3D 11 only, and which prefab a
+variant was made from is judged, not read.
+
 | | |
 |---|---|
 | **Shaders** | Every shipped program becomes readable HLSL inside a ShaderLab file, with Unity's own names put back, from Direct3D 11, Vulkan, Metal, OpenGL or OpenGL ES code. Compute shaders too, except from Metal. A build step keeps exactly the shipped variants. Direct3D needs [d3dasm](../README.md#shader-decompiler), the others nothing extra |

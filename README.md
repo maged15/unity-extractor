@@ -5,6 +5,7 @@
 ![Python 3.11 or newer](https://img.shields.io/badge/python-3.11%2B-blue)
 
 **Turns a built Unity game back into a Unity project you can open, edit and build.** Free, and written in Python.
+It reads the folder of a game built for Windows, Linux or macOS (macOS untested). Android and web builds are not supported.
 
 ![Before: the folder of a built game with its .assets and level files. Then the tool runs and prints what it finds. After: the folders of the recovered Unity project, and its scene "Main" rendered by Unity.](docs/images/before-after.gif)
 
@@ -12,7 +13,8 @@
 
 **98.5 % of 2,387,157 scene objects were identical** to the shipped game after the recovered project of a large released
 game (166 scenes) was built again in Unity and compared. That was measured once, on one game. It has not been measured
-again since the fixes that followed, and nobody has played that build. Il2Cpp games are experimental. See
+again since the fixes that followed, and nobody has played that build. Games built with Il2Cpp (their C# turned into
+machine code) are experimental. See
 [what has been tested](#what-has-been-tested) and [what is not there yet](#not-there-yet).
 
 ## Install and run
@@ -21,11 +23,16 @@ Python 3.11 or newer:
 
     git clone https://github.com/maged15/unity-extractor
     cd unity-extractor
+    python3 -m venv .venv
+    . .venv/bin/activate
     pip install -r requirements.txt
     python unity_extractor.py
 
-The last command opens a window: choose the game's folder, choose an empty folder for the project, press Start. Or do
-the same in one command:
+On Windows, use `py` in place of `python3`, and `.venv\Scripts\activate` in place of the line that starts with a dot.
+
+The last command opens a window: choose the game's folder, choose an empty folder for the project, press Start. The window
+needs Python's `tkinter`; on Ubuntu and Debian that is the package `python3-tk`. Or do the same in one command, without a
+window:
 
     python unity_extractor.py recover "<game folder>" "<new project folder>"
 
@@ -47,7 +54,7 @@ guessed. The [detailed list](docs/recovery.md) says how each part is done.
 | **Meshes and textures** | The shipped bytes, not compressed a second time. Objects merged by static batching get a mesh again | Where the game no longer ships the original mesh, it is cut out of the merged one |
 | **Sprite atlases** | Settings, list of packed sprites, a source texture for each | Sprites packed turned by 90 degrees, scaled down or with alpha in a second texture are reported instead |
 | **Shaders** | HLSL inside ShaderLab files, from Direct3D 11, Vulkan, Metal, OpenGL or OpenGL ES | No Direct3D 12, no compute shaders from Metal. Direct3D 11 needs `d3dasm`. See [Not there yet](#not-there-yet) |
-| **Code** | C# source that is compiled as a check; Unity packages go into `Packages/manifest.json` | An assembly that fails stays a DLL, with its source beside it for reading |
+| **Code** | The game's own code as C# source, compiled as a check; third-party code stays as DLLs unless you ask for source; Unity packages go into `Packages/manifest.json` | An assembly that fails stays a DLL, with its source beside it for reading |
 | **Animation** | Clips with the exact shipped keys, controllers with layers, masks, blend trees | |
 | **Sound** | Vorbis back into `.ogg` without encoding again; audio mixers | Needs `ffmpeg` |
 | **The rest** | Materials, fonts, texts, videos, Addressables groups and addresses, project settings, streaming files | |
@@ -177,7 +184,7 @@ A shader that cannot be decompiled is written with its properties only, so mater
 Add `--help` to any of them for the options. On Windows files are written one at a time, which takes longer.
 `--paths overrides.json` decides where assets go; paths that the game itself records (Resources, Addressables, scenes)
 are used automatically. The window also checks which of the tools under [Setup](#setup) are there (and can install the
-Python packages). It needs Python's `tkinter`; on Ubuntu and Debian that is the package `python3-tk`.
+Python packages).
 
 `python -m unittest discover tests` checks an installation without needing a game.
 
