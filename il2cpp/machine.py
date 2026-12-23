@@ -516,7 +516,7 @@ def compare(op, x, y):
         return compare(op, x.a[0], y.a[0])
     if x is y:
         return const(op in ('eq', 'sle', 'sge', 'ule', 'uge'), 1)
-    if op in ('eq', 'ne') and x.op == 'sp' and y.op == 'const':
+    if op in ('eq', 'ne') and (x.op == 'sp' and y.op == 'const' or x.op == 'native' and isc(y, 0)):
         return const(op == 'ne', 1)
     return E('cmp', (op, x, y), 1)
 

@@ -34,6 +34,16 @@ class Bodies:
             return self.r.give_up(asm, k, 'an error in the recovery itself')
 
 
+    def extern(self, k):
+        return self.r.extern(k)
+
+    def field(self, i, f):
+        return self.r.field(i, f)
+
+    def room(self, i):
+        return self.r.room(i)
+
+
 JOB = None
 
 

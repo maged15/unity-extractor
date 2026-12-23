@@ -1,10 +1,13 @@
 """Il2Cpp checks that need no game: exception tables made up byte by byte, and which code a try block covers."""
 import struct, sys, unittest
+from types import SimpleNamespace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'il2cpp'))
 import guards  # noqa: E402
 import il  # noqa: E402
+import native  # noqa: E402
+import x64  # noqa: E402
 from machine import E, Block, binary, const  # noqa: E402
 from shapes import Unknown  # noqa: E402
 
@@ -243,6 +246,153 @@ class Presence(unittest.TestCase):
         m.home[id(v)] = 0
         with self.assertRaises(Unknown):
             m.present({})
+
+
+class Copies(unittest.TestCase):
+    """Code that depends on the way to it is taken once for each way: how Microsoft's compiler leaves a finally block."""
+    def lifter(self, ways):
+        rows = {n: Block(n) for n in ways}
+        for n, to in ways.items():
+            rows[n].next = [rows[k] for k in to]
+        x = object.__new__(x64.X64)
+        x.trys, x.quiet = [], set()
+        x.arrange(rows[1])
+        return x, rows
+
+    def ways(self, first, end):
+        """The places passed on every way from a block to one place."""
+        out, todo = set(), [(first, (first.at,))]
+        while todo:
+            b, path = todo.pop()
+            if b.at == end:
+                out.add(path)
+            todo += [(n, (*path, n.at)) for n in b.next]
+        return out
+
+    def test_every_way_gets_its_own_copy(self):
+        x, b = self.lifter({1: [2, 3], 2: [4], 3: [4], 4: [5, 6], 5: [7], 6: [7], 7: []})
+        before = self.ways(b[1], 7)
+        self.assertTrue(x.separate(b[4], [[b[2]], [b[3]]], b[5]))
+        self.assertIsNot(b[2].next[0], b[3].next[0])
+        self.assertEqual({q.at for q in (b[2].next[0], b[3].next[0])}, {4})
+        self.assertIsNot(b[2].next[0].next[0], b[3].next[0].next[0])
+        self.assertIs(b[2].next[0].next[1], b[3].next[0].next[1])                # not needed twice
+        self.assertEqual(self.ways(b[1], 7), before)
+
+    def test_a_try_block_inside_is_copied_as_a_whole(self):
+        x, b = self.lifter({1: [2, 3], 2: [4], 3: [4], 4: [5], 5: [6, 7], 6: [8], 7: [8], 8: []})
+        t = guards.Try([7])
+        t.begin, t.hand, t.first, t.body, b[5].kind = b[5], b[7], b[6], {b[6]}, ('try', t)
+        x.trys = [t]
+        self.assertTrue(x.separate(b[4], [[b[2]], [b[3]]], b[8]))
+        other = next(u for u in x.trys if u is not t)
+        self.assertIsNot(other.begin, t.begin)
+        self.assertEqual((other.begin.kind, other.begin.next), (('try', other), [other.first, other.hand]))
+        self.assertTrue(other.first in other.body and not other.body & t.body)
+        self.assertIs(b[3].next[0].next[0], other.begin)
+
+    def test_the_try_block_around_it_covers_the_copies(self):
+        x, b = self.lifter({1: [2, 8], 2: [3, 4], 3: [5], 4: [5], 5: [6], 6: [7], 7: [], 8: [7]})
+        t = guards.Try([8])
+        t.begin, t.hand, t.first, t.body, b[1].kind = b[1], b[8], b[2], {b[2], b[3], b[4], b[5], b[6]}, ('try', t)
+        x.trys = [t]
+        self.assertTrue(x.separate(b[5], [[b[3]], [b[4]]], b[6]))
+        self.assertEqual(sorted(q.at for q in t.body), [2, 3, 4, 5, 5, 6, 6])
+
+    def test_code_inside_the_try_block_that_would_be_copied_is_refused(self):
+        x, b = self.lifter({1: [2], 2: [3, 9], 3: [4, 5], 4: [6], 5: [6], 6: [7], 7: [2, 8], 8: [], 9: [8]})
+        t = guards.Try([9])
+        t.begin, t.hand, t.first, t.body, b[2].kind = b[2], b[9], b[3], {b[3], b[4], b[5], b[6]}, ('try', t)
+        x.trys = [t]
+        self.assertFalse(x.separate(b[6], [[b[4]], [b[5]]], b[2]))
+
+
+class Borders(unittest.TestCase):
+    """Extern methods: what the runtime is asked for, and in which form the answer comes."""
+    ASK = 0x5000
+
+    def border(self, code, windows=False, size=8, types=()):
+        l = Library(windows)
+        l.put(BASE, 'lib'.encode('utf-16-le') if windows else b'lib')
+        l.put(BASE + 0x20, b'Function')
+        runner = SimpleNamespace(code=lambda a: self.lines(code), thunk=lambda a: a, natives=({self.ASK}, {}), role={})
+        kinds = [SimpleNamespace(byref=False, kind='prim', name=n, attrs=a, of=None, index=-1) for n, a in types]
+        method = SimpleNamespace(parameterCount=len(types), parameterStart=0, returns=len(types), flags=0x2010)
+        kinds.append(SimpleNamespace(byref=False, kind='prim', name='bool', attrs=0, of=None, index=-1))
+        meta = SimpleNamespace(methods=[method], params=[SimpleNamespace(type=j) for j in range(len(types))])
+        program = SimpleNamespace(m=meta, l=l, w=8, code_of={0: 0}, type=lambda j: kinds[j], code=None, takes=lambda k: kinds[:-1])
+        shapes = SimpleNamespace(simple=lambda t: t.name if t.name in ('int', 'long', 'bool') else None, struct=lambda t: False)
+        return native.Border(SimpleNamespace(p=program, s=shapes, r=runner))
+
+    def lines(self, text):
+        rows = []
+        for k, line in enumerate(text.strip().splitlines()):
+            op, _, args = line.strip().partition(' ')
+            at = 0x1000 + 8 * k
+            rows.append((at, 8, op, args.replace('LIB', f'[rip + {BASE - at - 8:#x}]').replace('NAME', f'[rip + {BASE + 0x20 - at - 8:#x}]')))
+        return rows
+
+    LINUX = """push rbx
+        sub rsp, 0x30
+        mov rax, qword ptr [rip + 0x100]
+        test rax, rax
+        jne 0x2000
+        lea rax, LIB
+        mov qword ptr [rsp], rax
+        mov qword ptr [rsp + 8], 3
+        lea rax, NAME
+        mov qword ptr [rsp + 0x10], rax
+        mov qword ptr [rsp + 0x18], 8
+        movabs rax, 0x200000001
+        mov qword ptr [rsp + 0x20], rax
+        mov dword ptr [rsp + 0x28], SIZE
+        mov byte ptr [rsp + 0x2c], 0
+        mov rax, rsp
+        mov rdi, rax
+        call 0x5000
+        call rax
+        """
+    WINDOWS = """mov r11, rsp
+        push rdi
+        sub rsp, 0x60
+        mov r10, qword ptr [rip + 0x100]
+        test r10, r10
+        jne 0x2000
+        mov qword ptr [r11 - 0x30], 3
+        lea rax, LIB
+        mov qword ptr [r11 - 0x38], rax
+        lea rcx, [r11 - 0x38]
+        mov qword ptr [r11 - 0x20], 8
+        lea rax, NAME
+        mov qword ptr [r11 - 0x28], rax
+        mov dword ptr [rsp + 0x50], 1
+        mov dword ptr [rsp + 0x54], 2
+        mov dword ptr [rsp + 0x58], SIZE
+        mov byte ptr [rsp + 0x5c], r10b
+        call 0x5000
+        call rax
+        """
+
+    def test_both_compilers_tell_the_same(self):
+        for code, windows in (self.LINUX, False), (self.WINDOWS, True):
+            got = self.border(code.replace('SIZE', '8'), windows).asked(0)
+            self.assertEqual((got.library, got.name, got.form, got.chars, got.size, got.exact), ('lib', 'Function', 1, 2, 8, False))
+
+    def test_a_value_that_is_not_known_is_not_made_up(self):
+        self.assertIsNone(self.border(self.LINUX.replace('movabs rax, 0x200000001', 'mov rax, qword ptr [rbx]').replace('SIZE', '8')).asked(0))
+
+    def test_the_size_of_a_yes_or_no(self):
+        for tail, n in (('test al, al\nsetne al', 1), ('mov ebx, eax\ncall 0x6000\ntest ebx, ebx', 4), ('mov ebx, eax\ncall 0x6000\ncmp bl, 0', 1), ('mov eax, ecx\ntest eax, eax', None)):
+            self.assertEqual(self.border('').result(self.lines('call rax\n' + tail)), n, tail)
+
+    def test_a_declaration(self):
+        code = self.LINUX.replace('SIZE', '0xc') + 'test al, al\nsetne al'
+        got, flags, specs = self.border(code, types=[('long', 0), ('bool', 0x2000)]).extern(0)
+        self.assertEqual((got.name, flags, specs), ('Function', 0x200, {0: b'\x03', 2: b'\x03'}))
+
+    def test_arguments_of_another_size_are_refused(self):
+        with self.assertRaisesRegex(Unknown, 'another size'):
+            self.border(self.LINUX.replace('SIZE', '0x10') + 'test al, al', types=[('long', 0), ('int', 0)]).extern(0)
 
 
 class Generic(unittest.TestCase):

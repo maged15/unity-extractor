@@ -81,6 +81,8 @@ class Metadata:
         self.field_defaults = {r.owner: r for r in self.table('fieldDefaultValues', DEFAULT)}
         self.param_defaults = {r.owner: r for r in self.table('parameterDefaultValues', DEFAULT)}
         self.references = ints('referencedAssemblies')
+        rows = ints('fieldMarshaledSizes')
+        self.marshaled = {rows[k]: rows[k + 2] for k in range(0, len(rows) - 2, 3)}                # {field: its size on the other side of the border to native code}
         self.field_refs = [struct.unpack_from('<ii', data, self.at['fieldRefs'][0] + 8 * k) for k in range(self.at['fieldRefs'][1] // 8)]
         self.image_of = {}
         for m in self.images:

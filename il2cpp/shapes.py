@@ -15,6 +15,13 @@ class Unknown(Exception):
     """Something the reconstruction does not understand: the method keeps no body rather than a wrong one."""
 
 
+class Native(Exception):
+    """What the runtime is told when it has to find a function of another library."""
+    def __init__(self, library, name, form, chars, size, exact):
+        super().__init__(name)
+        self.library, self.name, self.form, self.chars, self.size, self.exact = library, name, form, chars, size, exact
+
+
 class Shapes:
     def __init__(self, program):
         self.p, self.m, self.w = program, program.m, program.w

@@ -79,8 +79,9 @@ Not there yet:
 - **Il2Cpp** games (experimental): assemblies are rebuilt from `global-metadata.dat` and the x64 machine code, whether it
   was built by Clang or by Microsoft's compiler. Two builds are used for testing. In a game converted for the purpose
   (Clang, Unity 2022.3), 96 % of the methods of its main assembly come back, `try` blocks and generic methods included.
-  In a small released game (Microsoft, Unity 2020.3) it is 95 % of all methods in its four main assemblies. The rest throw
-  an exception that says why, never a guess; `finally` is still missing in some shapes. Generic methods that nothing in
+  In a small released game (Microsoft, Unity 2020.3) it is 92 % of all methods in all 67 assemblies, Unity's packages
+  included. The rest throw an exception that says why, never a guess. `[DllImport]` and `[MarshalAs]` are read back from
+  the code: in the converted game all 2,264 of them do the same as in the original. Generic methods that nothing in
   the game used are not in a build at all, and the report names them. In the converted game, thousands of recovered
   methods were run side by side with the originals and gave the same results, errors included. Scenes and assets of the
   converted game came back the same as from its Mono build; the released game has not been recovered as a whole project yet

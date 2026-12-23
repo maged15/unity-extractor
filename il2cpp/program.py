@@ -217,6 +217,11 @@ class Program:
         """(instance size with header, native size, static size, thread static size)"""
         return struct.unpack_from('<IiII', self.l.bytes(self.l.ptr(self.p_sizes + self.w * i), 16))
 
+    def takes(self, k):
+        """The types of a method's arguments, without the object."""
+        d = self.m.methods[k]
+        return [self.type(self.m.params[d.parameterStart + j].type) for j in range(d.parameterCount)]
+
     # ---- methods -------------------------------------------------------------------------------
     def map_methods(self):
         m = self.m

@@ -5,7 +5,7 @@ the types of what they start from, calls to methods through the program's tables
 the instruction they stand for (new, box, throw, ...). Loops need types before their bodies were seen: what one pass
 learns about them is handed to the next, until nothing changes. Whatever has no certain meaning raises Unknown.
 """
-import bisect, collections, functools, re, struct, sys, time
+import bisect, collections, copy, functools, re, struct, sys, time
 
 import guards
 import machine as mc
@@ -134,6 +134,26 @@ class Runtime:
                 m = re.match(r'byte ptr \[(\w+) \+ (0x1[0-9a-f]{2})\], [24]$', args)
                 if m and code[i + 2][2] == 'cmp' and code[i + 2][3] == f'dword ptr [{m[1]} + {self.at["ready"]:#x}], 0':
                     flags[int(m[2], 16)] += 1
+
+    @functools.cached_property
+    def natives(self):
+        """(the runtime's functions that look up one in another library, {where such a pointer is kept: the method it was looked up for})."""
+        finders, kept = collections.Counter(), {}
+        for k, d in enumerate(self.p.m.methods if self.p.l.arch == 'x64' else ()):
+            if not d.flags & 0x2000 or k not in self.p.code_of:
+                continue
+            code = self.code(self.p.code_of[k])
+            for i, c in enumerate(code):
+                if c[2] != 'call' or not c[3].startswith('0x'):
+                    continue
+                for at, size, op, args in code[i + 1:i + 32]:
+                    m = re.match(r'qword ptr \[rip ([+-]) (0x[0-9a-f]+)\], rax$', args)
+                    if op == 'mov' and m:
+                        finders[self.thunk(int(c[3], 16))] += 1
+                        kept.setdefault(at + size + (1 if m[1] == '+' else -1) * int(m[2], 16), k)
+                    if m or op == 'call' or op[0] == 'j' or re.match(r'(rax|eax|al)\b', args):
+                        break
+        return {a for a, n in finders.items() if n >= max(2, finders.most_common(1)[0][1] // 10)}, kept
 
     # ---- copies of methods -----------------------------------------------------------------------
     def size(self, a):
@@ -452,8 +472,12 @@ class Runtime:
         if tested and first == 'assignable':
             return 'isinst'
         words = {code[x][2] for x in seen if x in code}
-        if len(seen) < 12 and first in (None, 'other') and any(w in ('lock cmpxchg', 'cmpxchg') for w in words):
+        if not inner and len(seen) < 24 and {'bts', 'shr', 'lock cmpxchg'} <= words and any(code[x][2] == 'lea' and '[rip' in code[x][3] for x in seen if x in code):
+            return 'barrier'                                       # a bit in the garbage collector's own table for a place that was written to
+        if len(seen) < 12 and first in (None, 'other', 'barrier') and any(w in ('lock cmpxchg', 'cmpxchg') for w in words):
             return 'exchange'
+        if 'barrier' in inner:                                     # it writes something as well
+            return None
         if not inner and len(seen) < 8 and any(w in ('mfence', 'dmb') or w.startswith('lock') for w in words):
             return 'init'                                          # a memory barrier: what volatile fields compile to
         if inner and inner <= {'init', 'null'} and 'init' in inner or inner == {'null'} and len(seen) < 8:
@@ -464,6 +488,13 @@ class Runtime:
 
 class TooLong(Unknown):
     pass
+
+
+class Ways(Unknown):
+    """What a block does depends on the way it was reached: the code from one place on is needed once for each."""
+    def __init__(self, reason, block, groups, last):
+        super().__init__(reason)
+        self.block, self.groups, self.last = block, groups, last
 
 
 class Lifter:
@@ -498,12 +529,21 @@ class Lifter:
         self.graph()
         self.hints, self.banned, self.moved = {}, set(), set()
         self.late = time.monotonic() + 30
-        for _ in range(16):
+        again = copies = 0
+        while again < 16:
+            again += 1
             self.changed, stopped = False, None
             try:
                 self.run()
             except TooLong:
                 raise
+            except Ways as e:
+                if copies >= 24 or not self.separate(e.block, e.groups, e.last):
+                    raise Unknown(str(e))
+                copies, again = copies + 1, 0
+                self.homes, self.homeless, self.vacated = {}, {None} if plain else set(), {}
+                self.hints, self.banned, self.moved, self.made = {}, set(), set(), {}
+                continue
             except Unknown as e:                                    # a value from a loop may still be without a type: what was seen so far helps the next pass
                 stopped = e
                 self.finished = True
@@ -647,6 +687,83 @@ class Lifter:
                     self.hints.get((b.index, v), {}).pop('through', None)
                     self.changed = True
                     break
+
+    def by_ways(self, terms, reason):
+        """Give up on a number that depends on the way to an earlier block, so that the code from there on is taken once for each way."""
+        for x, _ in terms:
+            todo, seen = [real(x)], set()
+            while todo:
+                x = todo.pop()
+                if id(x) in seen:
+                    continue
+                seen.add(id(x))
+                if x.op == 'phi':
+                    if x.a['kind'] not in ('whole', 'narrow') or x.block.waiting.get(x.a['at'][1]) is x or x.a['at'][1] in x.block.waiting:
+                        continue
+                    groups = {}
+                    for q, v in x.a['args']:
+                        v = real(v)
+                        groups.setdefault(v.a if isc(v) else None, []).append(q)
+                    if len(groups) > 1:
+                        raise Ways(reason, x.block, list(groups.values()), self.b)
+                    todo += [real(v) for _, v in x.a['args']]
+                elif x.op in ('zx', 'sx', 'tr', 'lo'):
+                    todo.append(real(x.a[0]))
+                elif x.op in ('add', 'sub', 'shl', 'mul', 'ins', 'and', 'or'):
+                    todo += [real(x.a[0]), real(x.a[1])]
+
+    def separate(self, first, groups, last):
+        """Copy the blocks from one block to another, a copy for each group of ways that lead to the first."""
+        def reach(b, follow):
+            seen, todo = set(), [b]
+            while todo:
+                for n in follow(todo.pop()):
+                    if n is not first and n not in seen:
+                        seen.add(n)
+                        todo.append(n)
+            return seen
+        area = reach(first, lambda b: b.next) & (reach(last, lambda b: b.preds) | {last}) | {first}
+        inner, more = [], True
+        while more:                                                        # try blocks are copied as a whole
+            more = False
+            for t in self.trys:
+                if t.begin in area and t not in inner:
+                    inner.append(t)
+                    area |= t.body | {t.hand}
+                    more = True
+        if any(first in t.body or first is t.hand for t in inner) or len(self.blocks) + len(area) * (len(groups) - 1) > 1500:
+            return False
+        groups = [[self.blocks[q] if isinstance(q, int) else q for q in g] for g in groups]
+        maps = [{b: b for b in area}]
+        for _ in groups[1:]:
+            new = {b: mc.Block(b.at) for b in area}
+            trys = {}
+            for t in inner:
+                trys[id(t)] = u = copy.copy(t)
+                self.trys.insert(self.trys.index(t) + 1, u)
+                u.begin, u.hand, u.first, u.body = new[t.begin], new[t.hand], new[t.first], {new[b] for b in t.body}
+            for t in inner:
+                u = trys[id(t)]
+                u.up = trys.get(id(t.up), t.up)
+            for b, n in new.items():
+                n.code, n.end, n.index = b.code, b.end, b.index
+                n.kind = b.kind and (b.kind[0], trys.get(id(b.kind[1]), b.kind[1]))
+                n.part = b.part and trys.get(id(b.part), b.part)
+            for t in self.trys:
+                if t not in inner and id(t) not in {id(u) for u in trys.values()}:
+                    t.body |= {new[b] for b in area if b in t.body}
+            maps.append(new)
+        entry = {q: m[first] for g, m in zip(groups, maps) for q in g}
+        old = {b: list(b.next) for b in {*area, *entry}}
+        for b in entry:
+            if b not in area:
+                b.next = [entry[b] if n is first else n for n in old[b]]
+        for m in maps:
+            for b in area:
+                m[b].next = [entry.get(b, m[first]) if n is first else m.get(n, n) for n in old[b]]
+        self.throws, self.quiet, self.slot_cache = {}, set(), {}
+        self.arrange(self.blocks[0])
+        return True
 
     def targets(self, b):
         t = b.term
@@ -1196,8 +1313,16 @@ class Lifter:
         return t
 
     def steady(self, a, b, block):
-        """No effects between two points of a block."""
-        return block is self.b and not any(a < q.seq < b and q.op != 'load' for q in block.stmts)
+        """No effects between two points: the first in this block or in one that leads nowhere else than here."""
+        now, seen = self.b, 0
+        while now is not block:
+            if seen > 20 or any(q.op not in ('load', 'len') for q in now.stmts):
+                return False
+            ways = [q for q in now.preds if q.done and now.index in q.live]
+            if len(ways) != 1 or not all(q.done for q in now.preds if self.known_reached(now, q)):
+                return False
+            now, seen = ways[0], seen + 1
+        return not any(a < q.seq < b and q.op not in ('load', 'len') for q in block.stmts)
 
     # ---- memory ----------------------------------------------------------------------------------
     def split(self, e):
@@ -1235,6 +1360,7 @@ class Lifter:
         rest = [(x, k) for x, k in terms if x is not base]
         if base.op == 'sp':
             if rest:
+                self.by_ways(rest, 'a computed place on the stack')
                 raise Unknown('a computed place on the stack')
             return 'stack', None, None, base.a + off
         if base.op in ('klass', 'statics', 'usage', 'rgctx', 'method', 'objklass', 'kfield', 'helper'):
@@ -1555,6 +1681,9 @@ class Lifter:
         if l.writable(a):
             if n == 1 or n == 4:
                 return const(1, 8 * n)                                  # "already initialised" flags: initialising is the runtime's business
+            k = self.r.natives[1].get(a)
+            if k is not None and n == 8:                                # a function of another library, once it was looked up
+                return E('native', (k,), 64)
             raise Unknown('a variable of the runtime')
         try:
             raw = l.bytes(a, n)
@@ -2055,6 +2184,8 @@ class Lifter:
     def call(self, target, tail=False):
         target = real(target)
         self.pushed = 0 if tail or self.conv.stack != 'rsp' else 8         # a call puts the way back below the arguments
+        if target.op == 'native':
+            return self.invoke(target.a[0], (), (), False)
         if target.op == 'const':
             role = self.r.what(target.a)
             rows = self.candidates(target.a)

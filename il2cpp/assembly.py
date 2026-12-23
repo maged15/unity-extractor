@@ -13,20 +13,20 @@ PRIMITIVE = {'System.Void': 'void', 'System.Boolean': 'bool', 'System.Char': 'ch
              'System.UInt32': 'uint', 'System.Int64': 'long', 'System.UInt64': 'ulong', 'System.Single': 'float', 'System.Double': 'double', 'System.String': 'string', 'System.Object': 'object',
              'System.IntPtr': 'System.IntPtr', 'System.UIntPtr': 'System.UIntPtr', 'System.TypedReference': 'System.TypedReference'}
 FULL = {v: k for k, v in PRIMITIVE.items()}
-TABLES = {'Module': 0, 'TypeRef': 1, 'TypeDef': 2, 'Field': 4, 'MethodDef': 6, 'Param': 8, 'InterfaceImpl': 9, 'MemberRef': 10, 'Constant': 11, 'CustomAttribute': 12, 'ClassLayout': 15, 'FieldLayout': 16,
-          'StandAloneSig': 17, 'EventMap': 18, 'Event': 20, 'PropertyMap': 21, 'Property': 23, 'MethodSemantics': 24, 'MethodImpl': 25, 'TypeSpec': 27, 'FieldRVA': 29, 'Assembly': 32, 'AssemblyRef': 35,
+TABLES = {'Module': 0, 'TypeRef': 1, 'TypeDef': 2, 'Field': 4, 'MethodDef': 6, 'Param': 8, 'InterfaceImpl': 9, 'MemberRef': 10, 'Constant': 11, 'CustomAttribute': 12, 'FieldMarshal': 13, 'ClassLayout': 15, 'FieldLayout': 16,
+          'StandAloneSig': 17, 'EventMap': 18, 'Event': 20, 'PropertyMap': 21, 'Property': 23, 'MethodSemantics': 24, 'MethodImpl': 25, 'ModuleRef': 26, 'TypeSpec': 27, 'ImplMap': 28, 'FieldRVA': 29, 'Assembly': 32, 'AssemblyRef': 35,
           'NestedClass': 41, 'GenericParam': 42, 'MethodSpec': 43, 'GenericParamConstraint': 44}
-CODED = {'TypeDefOrRef': (2, ('TypeDef', 'TypeRef', 'TypeSpec')), 'HasConstant': (2, ('Field', 'Param', 'Property')),
+CODED = {'HasFieldMarshal': (1, ('Field', 'Param')), 'MemberForwarded': (1, ('Field', 'MethodDef')), 'TypeDefOrRef': (2, ('TypeDef', 'TypeRef', 'TypeSpec')), 'HasConstant': (2, ('Field', 'Param', 'Property')),
          'HasCustomAttribute': (5, ('MethodDef', 'Field', 'TypeRef', 'TypeDef', 'Param', 'InterfaceImpl', 'MemberRef', 'Module', None, 'Property', 'Event', 'StandAloneSig', None, 'TypeSpec', 'Assembly', 'AssemblyRef', None, None, None, 'GenericParam')),
          'MemberRefParent': (3, ('TypeDef', 'TypeRef', None, 'MethodDef', 'TypeSpec')), 'HasSemantics': (1, ('Event', 'Property')), 'MethodDefOrRef': (1, ('MethodDef', 'MemberRef')),
-         'CustomAttributeType': (3, (None, None, 'MethodDef', 'MemberRef')), 'ResolutionScope': (2, ('Module', None, 'AssemblyRef', 'TypeRef')), 'TypeOrMethodDef': (1, ('TypeDef', 'MethodDef'))}
-SHAPE = {'Module': ('H', 's', 'g', 'g', 'g'), 'TypeRef': ('ResolutionScope', 's', 's'), 'TypeDef': ('I', 's', 's', 'TypeDefOrRef', '>Field', '>MethodDef'), 'Field': ('H', 's', 'b'),
+         'CustomAttributeType': (3, (None, None, 'MethodDef', 'MemberRef')), 'ResolutionScope': (2, ('Module', 'ModuleRef', 'AssemblyRef', 'TypeRef')), 'TypeOrMethodDef': (1, ('TypeDef', 'MethodDef'))}
+SHAPE = {'FieldMarshal': ('HasFieldMarshal', 'b'), 'ModuleRef': ('s',), 'ImplMap': ('H', 'MemberForwarded', 's', '>ModuleRef'), 'Module': ('H', 's', 'g', 'g', 'g'), 'TypeRef': ('ResolutionScope', 's', 's'), 'TypeDef': ('I', 's', 's', 'TypeDefOrRef', '>Field', '>MethodDef'), 'Field': ('H', 's', 'b'),
          'MethodDef': ('I', 'H', 'H', 's', 'b', '>Param'), 'Param': ('H', 'H', 's'), 'InterfaceImpl': ('>TypeDef', 'TypeDefOrRef'), 'MemberRef': ('MemberRefParent', 's', 'b'), 'Constant': ('H', 'HasConstant', 'b'),
          'CustomAttribute': ('HasCustomAttribute', 'CustomAttributeType', 'b'), 'ClassLayout': ('H', 'I', '>TypeDef'), 'FieldLayout': ('I', '>Field'), 'StandAloneSig': ('b',), 'EventMap': ('>TypeDef', '>Event'),
          'Event': ('H', 's', 'TypeDefOrRef'), 'PropertyMap': ('>TypeDef', '>Property'), 'Property': ('H', 's', 'b'), 'MethodSemantics': ('H', '>MethodDef', 'HasSemantics'), 'MethodImpl': ('>TypeDef', 'MethodDefOrRef', 'MethodDefOrRef'),
          'TypeSpec': ('b',), 'FieldRVA': ('I', '>Field'), 'Assembly': ('I', 'H', 'H', 'H', 'H', 'I', 'b', 's', 's'), 'AssemblyRef': ('H', 'H', 'H', 'H', 'I', 'b', 's', 's', 'b'), 'NestedClass': ('>TypeDef', '>TypeDef'),
          'GenericParam': ('H', 'H', 'TypeOrMethodDef', 's'), 'MethodSpec': ('MethodDefOrRef', 'b'), 'GenericParamConstraint': ('>GenericParam', 'TypeDefOrRef')}
-SORT = {'InterfaceImpl': 0, 'Constant': 1, 'CustomAttribute': 0, 'ClassLayout': 2, 'FieldLayout': 1, 'MethodSemantics': 2, 'MethodImpl': 0, 'FieldRVA': 1, 'NestedClass': 0, 'GenericParam': 2, 'GenericParamConstraint': 0}
+SORT = {'FieldMarshal': 0, 'ImplMap': 1, 'InterfaceImpl': 0, 'Constant': 1, 'CustomAttribute': 0, 'ClassLayout': 2, 'FieldLayout': 1, 'MethodSemantics': 2, 'MethodImpl': 0, 'FieldRVA': 1, 'NestedClass': 0, 'GenericParam': 2, 'GenericParamConstraint': 0}
 THROW = b'\x14\x7a'                                    # ldnull, throw
 
 
@@ -242,7 +242,7 @@ class Assembly:
                 self.row('InterfaceImpl', self.mine[i], self.token(p.type(m.interfaces[x])))
             self.layout(i, t)
             self.generic(t.container, ('TypeDef', self.mine[i]))
-        self.pending = []
+        self.pending, self.natives = [], set()
         for i in order:
             t = m.types[i]
             for f in range(t.fieldStart, t.fieldStart + t.fieldCount):
@@ -259,6 +259,8 @@ class Assembly:
         size = 0
         if t.bits & 1 and not t.fieldCount or kind == 0x10 and t.bits & 1:
             size = max(self.p.size(i)[0] - 2 * self.p.w, 0) if self.p.p_sizes else 0
+        elif kind == 8 and not t.bits >> 11 & 1 and self.bodies:
+            size = self.bodies.room(i)
         if pack or size:
             self.row('ClassLayout', 1 << (pack - 1) if pack and not t.bits >> 10 & 1 else 0, size if not t.bits >> 11 & 1 or not t.fieldCount else 0, self.mine[i])
 
@@ -276,6 +278,13 @@ class Assembly:
         d, ty = self.m.fields[f], self.p.type(self.m.fields[f].type)
         flags = ty.attrs & ~0x1000
         r = self.my_fields[f]
+        if ty.attrs & 0x1000 and self.bodies:
+            spec = self.bodies.field(i, f)
+            if spec:
+                self.row('FieldMarshal', ('Field', r), self.b(spec))
+                flags |= 0x1000
+            elif spec is None:
+                self.notes['fields whose form in other libraries is not known'] += 1
         if flags & 0x100 and f not in self.m.field_defaults:
             flags &= ~0x100
         self.row('Field', flags, self.s(self.m.string(d.name)), self.b(b'\x06' + self.sig(ty)))
@@ -306,14 +315,28 @@ class Assembly:
 
     def method(self, k, params):
         d = self.m.methods[k]
-        self.row('MethodDef', None, d.iflags | 3 if self.runtime(d) else d.iflags & ~0x1003 & 0xffff, d.flags & ~0x2000, self.s(self.m.string(d.name)), self.b(self.method_sig(k)), params)
+        native = self.bodies.extern(k) if d.flags & 0x2000 and self.bodies else None
+        if native:
+            got, how, specs = native
+            self.natives.add(k)
+            self.row('ImplMap', how, ('MethodDef', self.my_methods[k]), self.s(got.name), self.once('ModuleRef', self.s(got.library)))
+        marshal = native[2] if native else {}
+        self.row('MethodDef', None, d.iflags | 3 if self.runtime(d) else d.iflags & ~0x1003 & 0xffff, d.flags if native else d.flags & ~0x2000, self.s(self.m.string(d.name)), self.b(self.method_sig(k)), params)
         self.pending.append(k)
+        if marshal.get(0):                                              # the answer has a row of its own, before the arguments'
+            r = self.row('Param', 0x2000, 0, self.s(''))
+            self.row('FieldMarshal', ('Param', r), self.b(marshal[0]))
+            params += 1
         for j in range(d.parameterCount):
             q = self.m.params[d.parameterStart + j]
             v = self.m.param_defaults.get(q.i)
             flags = self.p.type(q.type).attrs & ~0x3000
+            if marshal.get(j + 1):
+                flags |= 0x2000
+                self.row('FieldMarshal', ('Param', len(self.rows['Param']) + 1), self.b(marshal[j + 1]))
             r = self.row('Param', flags & ~0x1000 | (0x1000 if v is not None and self.constant(('Param', len(self.rows['Param']) + 1), v) else 0), j + 1, self.s(self.m.string(q.name)))
-            assert r == self.my_params[q.i]
+            assert r == params + j
+            self.my_params[q.i] = r
         self.generic(d.container, ('MethodDef', self.my_methods[k]))
         return params + d.parameterCount
 
@@ -475,7 +498,7 @@ class Assembly:
         head = 72
         for k in self.pending:
             d = self.m.methods[k]
-            if d.flags & 0x400 or self.runtime(d):          # abstract, or supplied by the runtime
+            if d.flags & 0x400 or self.runtime(d) or k in self.natives:          # abstract, or supplied by the runtime or by another library
                 starts.append(0)
                 continue
             got = self.bodies(self, k) if self.bodies else None

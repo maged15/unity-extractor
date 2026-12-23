@@ -6,6 +6,7 @@ import machine as mc
 from assembly import packed
 from machine import E, as_int, binary, compare, const, isc, negate, real, tr, zx
 from program import Type, prim
+from native import Border
 from shapes import BYTES, NULL, RANGE, SIGNED, Unknown
 
 RUNTIME = {'kfield', 'rgctx', 'objklass', 'ancestor', 'klass', 'helper', 'helped', 'code', 'statics'}
@@ -43,7 +44,7 @@ class Writer:
     def __init__(self, asm, lifted, recovery):
         self.asm, self.x, self.p, self.m, self.s, self.rec = asm, lifted, lifted.p, lifted.m, lifted.s, recovery
         self.items, self.locals, self.home, self.labels = [], [], {}, 0
-        self.temps, self.numbers = {}, set()
+        self.temps, self.numbers, self.held = {}, set(), []
 
     # ---- output --------------------------------------------------------------------------------
     def op(self, code, operand=b''):
@@ -711,7 +712,7 @@ class Writer:
     def cover(self, f, owner):
         """[(field, first byte, bytes)] of accessible fields that lie exactly where a hidden one does."""
         rows = [(o, g, self.s.measure(x)[0], x) for o, g, x in self.s.fields(owner)]
-        o, _, n, _ = next(r for r in rows if r[1] == f)
+        o, _, n, _ = next((r for r in rows if r[1] == f), (0, f, 0, None))
         out, at = [], o
         while at < o + n:
             r = next((r for r in rows if r[0] == at and r[1] != f and at + r[2] <= o + n and self.s.simple(r[3]) and self.reach(r[1])), None)
@@ -719,7 +720,52 @@ class Writer:
                 return None
             out.append((r[1], at - o, r[2]))
             at += r[2]
-        return out if owner.value else None
+        return (out or None) if owner.value else None
+
+    def hole(self, path, write=False):
+        """(fields up to it, struct, offset, type) of a field inside a struct of plain numbers that there is no other way to than by its place in memory."""
+        i = next((i for i, (f, owner) in enumerate(path) if not self.reach(f)), None)
+        if i is None:
+            return None
+        f, owner = path[i]
+        rows = self.s.leaves(owner) if owner.kind == 'def' and owner.value else ()
+        at = next((r for r in rows if r[2] == tuple(path[i:])), None)
+        if at is None or not all(self.s.simple(r[3]) for r in rows) or not self.visible(owner.index):
+            return None
+        if write and i == len(path) - 1 and (self.setter(f, owner) is not None or self.property(f, owner, True)):
+            return None
+        if not write:
+            try:
+                self.getter(f, owner)
+                return None
+            except Unknown:
+                if self.property(f, owner):
+                    return None
+        return path[:i], owner, at[0], self.s.simple(at[3])
+
+    def number_at(self, at, t, write=False):
+        """With the address of a struct variable pushed: read a number inside it (or have it ready for one to be written)."""
+        self.op(0xe0)
+        if at:
+            self.number(at)
+            self.op(0x58)
+        if not write:
+            self.op({'bool': 0x47, 'byte': 0x47, 'sbyte': 0x46, 'short': 0x48, 'char': 0x49, 'ushort': 0x49, 'int': 0x4a, 'uint': 0x4b, 'long': 0x4c, 'ulong': 0x4c, 'float': 0x4e, 'double': 0x4f}[t])
+
+    def push_number(self, v, t):
+        if real(v).t is not None and (self.s.reference(real(v).t) or self.s.pointer(real(v).t)):
+            raise Unknown('an object where a number belongs')
+        self.push_as(v, t)
+
+    def write_number(self, t):
+        self.op(0x56 if t == 'float' else 0x57 if t == 'double' else {1: 0x52, 2: 0x53, 4: 0x54, 8: 0x55}[BYTES[t]])
+
+    def struct_in(self, n, t):
+        """A value that sits in a variable already."""
+        e = E('held', (), 0, False, t)
+        self.home[id(e)] = n
+        self.held.append(e)
+        return e
 
     # ---- places --------------------------------------------------------------------------------
     def walk_to(self, kind, x, y, path, write=False):
@@ -775,6 +821,11 @@ class Writer:
         kind, x, y, path = e.a
         if path and kind != 'statics' and not self.reach(path[-1][0]):
             rows = self.cover(*path[-1])
+            hole = None if rows else self.hole(path)
+            if hole:
+                up, owner, at, t = hole
+                self.write_load(E('load', (kind, x, y, up), 0, False, owner))
+                return self.read_hole(owner, at, t)
             for i, (g, o, n) in enumerate(rows or ()):
                 self.write_load(E('load', (kind, x, y, (*path[:-1], (g, path[-1][1]))), 8 * n))
                 if o:
@@ -798,8 +849,30 @@ class Writer:
         else:
             self.token(0x71, self.asm.token(y))
 
+    def read_hole(self, owner, at, t):
+        n = self.local(owner)
+        self.stloc(n)
+        self.ldloca(n)
+        self.number_at(at, t)
+
     def write_store(self, e):
         kind, x, y, path, v = e.a
+        w = real(v)
+        if path and w.op == 'part' and w.a[1] and w.a[1][-1] == path[-1] and path[-1][1].value and len(self.s.leaves(path[-1][1])) == 1:      # all there is in it: the struct is copied
+            whole = real(w.a[0]) if len(w.a[1]) == 1 else E('part', (w.a[0], w.a[1][:-1]), 0, False, path[-1][1])
+            return self.write_store(E('store', (kind, x, y, path[:-1], whole), 0, False, path[-1][1]))
+        hole = self.hole(path, True) if path and not all(self.reach(f) for f, _ in path) and not (self.reach(path[-1][0]) or self.cover(*path[-1])) else None
+        if hole:
+            up, owner, at, t = hole
+            n = x if kind == 'local' and not up else self.local(owner)
+            if n is not x:
+                self.write_load(E('load', (kind, x, y, up), 0, False, owner))
+                self.stloc(n)
+            self.ldloca(n)
+            self.number_at(at, t, True)
+            self.push_number(v, e.t)
+            self.write_number(t)
+            return None if n is x else self.write_store(E('store', (kind, x, y, up, self.struct_in(n, owner)), 0, False, owner))
         hidden = path and not self.reach(path[-1][0])
         rows = self.cover(*path[-1]) if hidden and kind != 'statics' else None
         if rows:
@@ -943,6 +1016,19 @@ class Writer:
         elif op == 'text':
             self.op(0x72, struct.pack('<I', self.asm.user(a)))
         elif op == 'part':
+            rows = None if self.reach(a[1][-1][0]) else self.cover(*a[1][-1])
+            if rows:                                                       # a hidden number made of open ones
+                f, owner = a[1][-1]
+                v = None
+                for g, o, n in rows:
+                    p = E('part', (a[0], (*a[1][:-1], (g, owner))), 8 * n, False, self.x.type_of_path(owner, ((g, owner),)))
+                    v = p if len(rows) == 1 else binary('or', v, binary('shl', zx(p, e.w), const(8 * o, 8))) if v is not None else zx(p, e.w)
+                return self.push(v)
+            hole = self.hole(a[1])
+            if hole:
+                up, owner, at, t = hole
+                self.push(E('part', (a[0], up), 0, False, owner) if up else a[0])
+                return self.read_hole(owner, at, t)
             self.push(a[0])
             for f, owner in a[1]:
                 if self.reach(f):
@@ -1234,9 +1320,16 @@ class Writer:
             if self.nothing(v):
                 continue
             self.ldloca(n)
-            for f, owner in path[:-1]:
+            hole = self.hole(path, True)
+            for f, owner in hole[0] if hole else path[:-1]:
                 self.step_into(f, owner, True, write=True)
             f, owner = path[-1]
+            if hole:
+                _, _, at, x = hole
+                self.number_at(at, x, True)
+                self.push_number(v, self.x.type_of_path(t, path))
+                self.write_number(x)
+                continue
             self.push_as(v, self.x.type_of_path(t, path))
             if not self.reach(f):
                 self.set_property(f, owner)
@@ -1899,14 +1992,40 @@ class Recovery:
         self.machine, self.lifted, self.makers, self.fields = Machine, {}, {}, {}
         self.friends = {}
         self.good, self.bad, self.reasons = 0, {}, collections.Counter()
+        self.border, self.unclear = Border(self), {}
 
     def prepare(self):
         """Find out now what every method asks for, so that worker processes share it."""
         if self.machine:
-            self.r.endings, self.r.behind, self.p.usages, self.p.shared
+            self.r.endings, self.r.behind, self.p.usages, self.p.shared, self.border.keeper, self.border.spellers
         gc.collect()
         if hasattr(gc, 'freeze'):
             gc.freeze()
+
+    def extern(self, k):
+        """The declaration of a method that lives in another library, or None: then it gets a body that says why."""
+        try:
+            got = self.border.extern(k)
+            self.good += 1
+            return got
+        except Unknown as e:
+            self.unclear[k] = str(e)
+            return None
+
+    def room(self, i):
+        """The size a type was given on purpose, larger than its fields need; else 0."""
+        try:
+            size = self.p.size(i)[1]
+            return size if size > self.border.shape(i)[0] else 0
+        except Unknown:
+            return 0
+
+    def field(self, i, f):
+        """How a field looks in other libraries: empty when that needs no words, None when it is not known."""
+        try:
+            return self.border.field(i, f) or b''
+        except Unknown:
+            return None
 
     def lift(self, k):
         if k not in self.lifted:
@@ -1922,6 +2041,8 @@ class Recovery:
     def __call__(self, asm, k):
         if k not in self.p.code_of and k not in self.p.shared:
             reason = NOT_BUILT
+        elif k in self.unclear:
+            reason = self.unclear[k]
         else:
             try:
                 got = self.body(asm, k)
