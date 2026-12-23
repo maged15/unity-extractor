@@ -29,7 +29,7 @@ class Build:
         self.tags = ut.read_tags(self.side.file('globalgamemanagers').objects.values())
         self.layout, self.idents = {}, {}
         moved = Path(reftypes).with_name('moved-classes.json') if reftypes else None                   # old name -> new name, see update.py
-        self.moved = json.loads(moved.read_text()) if moved and moved.exists() else {}
+        self.moved = json.loads(moved.read_text(encoding='utf-8')) if moved and moved.exists() else {}
 
     def cls(self, sf, obj):
         if obj.type.name != 'MonoBehaviour':

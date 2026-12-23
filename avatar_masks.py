@@ -45,11 +45,11 @@ def content(text):
 
 def main():
     game, project, out = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
-    have = {p.stem: (content(p.read_text()), re.search(r'^guid: (\w+)', Path(f'{p}.meta').read_text(), re.M)[1]) for p in (project / 'Assets').rglob('*.mask')}
+    have = {p.stem: (content(p.read_text(encoding='utf-8')), re.search(r'^guid: (\w+)', Path(f'{p}.meta').read_text(encoding='utf-8'), re.M)[1]) for p in (project / 'Assets').rglob('*.mask')}
     bone_names = {zlib.crc32(p.encode()): p for (c, _) in have.values() for p in c[1]}
     found = collections.defaultdict(list)
     for p in (project / 'Assets').rglob('*.controller'):
-        found[re.search(r'(?m)^AnimatorController:\n(?:  .*\n)*?  m_Name: (.*)$', p.read_text())[1].strip('"\'')].append(p)
+        found[re.search(r'(?m)^AnimatorController:\n(?:  .*\n)*?  m_Name: (.*)$', p.read_text(encoding='utf-8'))[1].strip('"\'')].append(p)
     data, shipped = cpd.data_dir(game), {}
     for src in [*sorted(data.glob('*.assets')), *sorted(data.rglob('*.bundle'))]:
         for o in UnityPy.load(str(src)).objects:
@@ -66,7 +66,7 @@ def main():
             print(f'{title}: {len(versions)} controllers of this name have different masks, left alone')
             continue
         (masks, tos), = versions.items()
-        paths = {p: p.read_text() for p in found[title]}
+        paths = {p: p.read_text(encoding='utf-8') for p in found[title]}
         paths = {p: t for p, t in paths.items() if re.findall(r'(?m)^  - serializedVersion: 5\n    m_Name: (.*)$', t) == list(names)}
         if not paths:
             print(f'{title}: no controller with these layers in the project')
@@ -88,8 +88,8 @@ def main():
                 guid, how = pf.guid_for(rel), 'new mask'
                 p = out / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text(body, newline='\n')
-                Path(f'{p}.meta').write_text(f'fileFormatVersion: 2\nguid: {guid}\nNativeFormatImporter:\n  externalObjects: {{}}\n  mainObjectFileID: 31900000\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n', newline='\n')
+                p.write_text(body, encoding='utf-8', newline='\n')
+                Path(f'{p}.meta').write_text(f'fileFormatVersion: 2\nguid: {guid}\nNativeFormatImporter:\n  externalObjects: {{}}\n  mainObjectFileID: 31900000\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n', encoding='utf-8', newline='\n')
                 have[name] = (me, guid)
             for p, text in paths.items():
                 at = [*re.finditer(r'(?m)^    m_Mask: .*$', text)][i]
@@ -98,10 +98,10 @@ def main():
                     paths[p] = text[:at.start()] + new + text[at.end():]
                     print(f'{p.relative_to(project)} / {names[i]}: {sum(parts)} of {len(parts)} body parts, {len(bones)} bones, {sum(w > 0 for _, w in bones)} on -> {how}')
         for p, text in paths.items():
-            if text != p.read_text():
+            if text != p.read_text(encoding='utf-8'):
                 to = out / p.relative_to(project)
                 to.parent.mkdir(parents=True, exist_ok=True)
-                to.write_text(text, newline='\n')
+                to.write_text(text, encoding='utf-8', newline='\n')
 
 
 if __name__ == '__main__':

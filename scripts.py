@@ -89,8 +89,8 @@ class Scripts:
     def __init__(self, data, generator, monoscripts, writer, editor=None, mode='auto', versions=None, log=print):
         self.managed, self.gen, self.w, self.editor, self.mode, self.log = data, generator, writer, editor, mode, log
         self.monos = monoscripts                      # [(assembly without .dll, namespace, class, execution order)]
-        self.table = json.loads((Path(__file__).parent / 'package_scripts.json').read_text())
-        self.listed = json.loads((Path(__file__).parent / 'package_versions.json').read_text())
+        self.table = json.loads((Path(__file__).parent / 'package_scripts.json').read_text(encoding='utf-8'))
+        self.listed = json.loads((Path(__file__).parent / 'package_versions.json').read_text(encoding='utf-8'))
         self.versions = versions or {}
         self.fate, self.why, self.packages, self.compared = {}, {}, {}, {}
         self.refs = {}
@@ -101,7 +101,7 @@ class Scripts:
         # a package may add files to an assembly of another one; its entry for that assembly is empty then
         owner = {a: p for full in (False, True) for p, v in self.table.items() for a, c in v['assemblies'].items() if bool(c) == full}
         lib = {d: p for p, v in self.table.items() for d in v['libraries']}
-        jit = {f'{n}.dll' for n in (Path(__file__).parent / 'framework_dlls.txt').read_text().split()}
+        jit = {f'{n}.dll' for n in (Path(__file__).parent / 'framework_dlls.txt').read_text(encoding='utf-8').split()}
         if self.editor:
             jit = {p.name for d in ('unityjit-win32', 'unityjit-win32/Facades') for p in (self.editor / 'MonoBleedingEdge/lib/mono' / d).glob('*.dll')}
             jit |= {p.name for p in (self.editor / 'Managed/UnityEngine').glob('*.dll')}
@@ -136,7 +136,7 @@ class Scripts:
         if self.editor:
             f = self.editor / 'Resources/PackageManager/Editor/manifest.json'
             if f.exists():
-                recommended = json.loads(f.read_text())['packages']
+                recommended = json.loads(f.read_text(encoding='utf-8'))['packages']
         for p in self.packages:
             whole = all(used[a] <= c.keys() for a, c in self.table[p]['assemblies'].items() if c)
             t, near = self.table[p], unity(self.version) == TABLE_FROM
@@ -152,7 +152,7 @@ class Scripts:
         env = {**os.environ, 'DOTNET_ROLL_FORWARD': 'Major', 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'}
         for _ in range(3):
             shutil.rmtree(out, ignore_errors=True)
-            r = subprocess.run([tool, '--disable-updatecheck', '-p', '-lv', 'CSharp' + language(self.version).replace('.', '_'), '-r', str(self.managed), '-o', str(out), str(self.managed / f'{a}.dll')], capture_output=True, text=True, env=env)
+            r = subprocess.run([tool, '--disable-updatecheck', '-p', '-lv', 'CSharp' + language(self.version).replace('.', '_'), '-r', str(self.managed), '-o', str(out), str(self.managed / f'{a}.dll')], capture_output=True, encoding='utf-8', errors='replace', env=env)
             files = list(out.rglob('*.cs'))
             if r.returncode == 0 and (out / f'{a}.csproj').exists() and files and all(f.stat().st_size for f in files):       # it can stop half way and leave empty files
                 return out
@@ -161,7 +161,7 @@ class Scripts:
     def types(self, path):
         """Names of all types in an assembly, without the ones compilers make."""
         tool = shutil.which('ilspycmd') or str(Path.home() / '.dotnet/tools/ilspycmd')
-        r = subprocess.run([tool, '--disable-updatecheck', '-l', 'cisde', str(path)], capture_output=True, text=True, env={**os.environ, 'DOTNET_ROLL_FORWARD': 'Major', 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'})
+        r = subprocess.run([tool, '--disable-updatecheck', '-l', 'cisde', str(path)], capture_output=True, encoding='utf-8', errors='replace', env={**os.environ, 'DOTNET_ROLL_FORWARD': 'Major', 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'})
         if r.returncode or not r.stdout.strip():
             raise RuntimeError(f'types of {path.name} not readable: {r.stderr.strip()[-120:]}')
         return {l.split(' ', 1)[1].strip() for l in r.stdout.splitlines() if re.match(r'(Class|Struct|Interface|Delegate|Enum) ', l) and not re.search(r'[<$]|__JobReflection|UnitySourceGenerated|\.BurstDirectCall|PostfixBurstDelegate|BurstCompilerInitialize|^\w+ (Microsoft\.CodeAnalysis|System\.Runtime\.CompilerServices)\.', l)}
@@ -231,7 +231,7 @@ class Scripts:
         rows = ['-nologo -target:library -langversion:' + language(self.version) + ' -optimize+ -deterministic -unsafe -nostdlib -noconfig -warn:0', f'-out:"{out}"']
         rows += [f'-r:"{p}"' for p in sorted(self.managed.glob('*.dll')) if p.stem != a] + [f'"{p}"' for p in sorted(folder.rglob('*.cs'))]
         rsp.write_text('\n'.join(rows), encoding='utf-8')
-        r = subprocess.run([*self.compiler, '-noconfig', f'@{rsp}'], capture_output=True, text=True, env={**os.environ, 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'})
+        r = subprocess.run([*self.compiler, '-noconfig', '-utf8output', f'@{rsp}'], capture_output=True, encoding='utf-8', errors='replace', env={**os.environ, 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'})
         bad = [(m[1], int(m[2]), m[3], m[4]) for m in re.finditer(r'^(.*?)\((\d+),\d+\): error (CS\d+): (.*)$', r.stdout, re.M)]
         if r.returncode and not bad:
             raise RuntimeError(f'compiler failed: {(r.stdout + r.stderr).strip()[-300:]}')

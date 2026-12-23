@@ -53,7 +53,7 @@ def main():
     game, reftypes, project, run, out = sys.argv[1], sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), Path(sys.argv[5])
     new = Build(game, reftypes, True)
     scenes = next(o for o in new.side.file('globalgamemanagers').objects.values() if o.type.name == 'BuildSettings').read_typetree()['scenes']
-    known = {line.split(':', 1)[1] for line in (run / 'scenes-old.txt').read_text().splitlines()}
+    known = {line.split(':', 1)[1] for line in (run / 'scenes-old.txt').read_text(encoding='utf-8').splitlines()}
     given = game_settings.scene_guids([new.side.file(p.name) for p in sorted(new.side.data.glob('*.assets'))])
     r = NewScenes(new, project, run, out)
     added = [(i, s, given.get(s) or pf.guid_for(s)) for i, s in enumerate(scenes) if s not in known]

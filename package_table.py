@@ -58,7 +58,7 @@ def package(folder):
 def main():
     args, sources_of, out = sys.argv[1:], {}, {}
     if args[0] == '--manifest':
-        sources_of = {k: v for k, v in json.loads(Path(args[1]).read_text())['dependencies'].items() if '://' in v}
+        sources_of = {k: v for k, v in json.loads(Path(args[1]).read_text(encoding='utf-8'))['dependencies'].items() if '://' in v}
         args = args[2:]
     for root in map(Path, args[:-1]):
         for folder in sorted(p for p in root.iterdir() if (p / 'package.json').exists()):

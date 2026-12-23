@@ -826,7 +826,7 @@ class Originals:
         rows = ['-nologo -target:library -langversion:' + language(code.version) + ' -optimize+ -deterministic -nostdlib -noconfig -warn:0' + (' -unsafe' if d.data.get('allowUnsafeCode') else ''), f'-out:"{out}"', '-define:' + ';'.join(sorted(have))]
         rows += [f'-r:"{p}"' for p in refs.values()] + [f'"{p}"' for p in sources]
         rsp.write_text('\n'.join(rows), encoding='utf-8')
-        r = subprocess.run([*code.compiler, '-noconfig', f'@{rsp}'], capture_output=True, text=True, env={**os.environ, 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'})
+        r = subprocess.run([*code.compiler, '-noconfig', '-utf8output', f'@{rsp}'], capture_output=True, encoding='utf-8', errors='replace', env={**os.environ, 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'})
         if r.returncode or not out.is_file():
             errors = re.findall(r'^.*?error (CS\d+: .*)$', r.stdout, re.M)
             hint = '' if self.editor else ' (no Unity editor found: compiled against the game\'s cut-down DLLs)'

@@ -45,7 +45,7 @@ def main():
     planned = pickle.load(open(run / 'merge.pkl', 'rb')).get('planned', {})
     files = sorted(p for p in staged.rglob('*') if p.is_file())
     count, bad = collections.Counter(), collections.defaultdict(list)
-    swap = json.loads((run / 'replaced-files.json').read_text()) if (run / 'replaced-files.json').exists() and (staged / 'Assets').exists() else []
+    swap = json.loads((run / 'replaced-files.json').read_text(encoding='utf-8')) if (run / 'replaced-files.json').exists() and (staged / 'Assets').exists() else []
     swap = [s for s in swap if (staged / s['new']).exists()]
     for s in swap:
         index.pop(s['guid'].encode(), None)
@@ -108,7 +108,7 @@ def main():
         for old in (s['old'], s['old'] + '.meta'):             # moved into the backup, not deleted
             (backup / old).parent.mkdir(parents=True, exist_ok=True)
             shutil.move(project / old, backup / old)
-    gone = json.loads((run / 'removed-files.json').read_text()) if (run / 'removed-files.json').exists() else []
+    gone = json.loads((run / 'removed-files.json').read_text(encoding='utf-8')) if (run / 'removed-files.json').exists() else []
     for owner, old in gone:                                        # programs a rebuilt shader no longer uses
         if (staged / owner).exists() and (project / old).exists():
             (backup / old).parent.mkdir(parents=True, exist_ok=True)
@@ -121,12 +121,12 @@ def main():
         os.replace(str(to) + '.part', to)
     scenes = run / 'new-scenes.json'
     settings = project / 'ProjectSettings/EditorBuildSettings.asset'
-    text = settings.read_text()
+    text = settings.read_text(encoding='utf-8')
     if scenes.exists():
         shutil.copy2(settings, backup / 'EditorBuildSettings.asset')
-        add = ''.join(f'  - enabled: 1\n    path: {s}\n    guid: {g}\n' for _, s, g in json.loads(scenes.read_text()) if g not in text)
+        add = ''.join(f'  - enabled: 1\n    path: {s}\n    guid: {g}\n' for _, s, g in json.loads(scenes.read_text(encoding='utf-8')) if g not in text)
         at = re.search(r'(?m)^  m_Scenes:\n(?:  - .*\n(?:    .*\n)*)+', text).end()
-        settings.write_text(text[:at] + add + text[at:])
+        settings.write_text(text[:at] + add + text[at:], encoding='utf-8')
     count = make_native({s['guid'].encode() for s in swap}, project, backup) if swap else 0
     os.sync()
     wrong = [str(p) for p in files if (project / p.relative_to(staged)).stat().st_size != p.stat().st_size or not count and not filecmp.cmp(p, project / p.relative_to(staged), shallow=False)]

@@ -81,7 +81,7 @@ def dump_reference_types(game_data, out):
                         flat.append([n.m_Level, n.m_Type, n.m_Name, n.m_ByteSize, n.m_Version, n.m_MetaFlag])
                         stack.extend(reversed(n.m_Children))
                     types['|'.join((r.m_AssemblyName, r.m_NameSpace, r.m_ClassName))] = flat
-    with open(out, 'w') as fh:
+    with open(out, 'w', encoding='utf-8') as fh:
         json.dump(types, fh)
     return len(types)
 
@@ -93,7 +93,7 @@ def use_reference_types(path=None, generator=None, files=()):
     from UnityPy.helpers import TypeTreeHelper
     table, seen = {}, {}
     if path:
-        with open(path) as fh:
+        with open(path, encoding='utf-8') as fh:
             table = {k: TypeTreeNode.from_list([TypeTreeNode(lv, t, n, size, ver, m_MetaFlag=flag)
                                                 for lv, t, n, size, ver, flag in v]) for k, v in json.load(fh).items()}
 

@@ -483,14 +483,14 @@ class Merge:
             path.parent.mkdir(parents=True, exist_ok=True)
             if guid in self.fresh:
                 docs = sorted(ops['add'], key=lambda d: not d[1].startswith('--- !u!1 ')) if rel.endswith('.prefab') else ops['add']
-                path.write_text(ut.HEADER + ''.join(d for _, d in docs), encoding='utf-8', newline='\n')
+                path.write_text(ut.HEADER + ''.join(d for _, d in docs), encoding='utf-8', encoding='utf-8', newline='\n')
                 imp = 'PrefabImporter:\n  externalObjects: {}\n' if rel.endswith('.prefab') else \
                     f'NativeFormatImporter:\n  externalObjects: {{}}\n  mainObjectFileID: {docs[0][0]}\n'
-                Path(str(path) + '.meta').write_text(f'fileFormatVersion: 2\nguid: {guid}\n{imp}  userData: \n  assetBundleName: \n  assetBundleVariant: \n', newline='\n')
+                Path(str(path) + '.meta').write_text(f'fileFormatVersion: 2\nguid: {guid}\n{imp}  userData: \n  assetBundleName: \n  assetBundleVariant: \n', encoding='utf-8', newline='\n')
                 self.stats['new files'] += 1
                 continue
             if rel.endswith('.asset') and is_binary(self.project / rel):
-                path.write_text(ut.HEADER + ''.join(self.whole(guid)), encoding='utf-8', newline='\n')
+                path.write_text(ut.HEADER + ''.join(self.whole(guid)), encoding='utf-8', encoding='utf-8', newline='\n')
                 self.stats['binary files rewritten'] += 1
                 continue
             asset = pt.Asset(self.project / rel)
@@ -525,8 +525,8 @@ class Merge:
             self.taken.add(str(to).lower())
             path = self.out / to
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(ut.HEADER + self.new_docs(sf, q, 2800000, guid)[0][1], encoding='utf-8', newline='\n')
-            Path(f'{path}.meta').write_text(f'fileFormatVersion: 2\nguid: {guid}\nNativeFormatImporter:\n  externalObjects: {{}}\n  mainObjectFileID: 2800000\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n', newline='\n')
+            path.write_text(ut.HEADER + self.new_docs(sf, q, 2800000, guid)[0][1], encoding='utf-8', encoding='utf-8', newline='\n')
+            Path(f'{path}.meta').write_text(f'fileFormatVersion: 2\nguid: {guid}\nNativeFormatImporter:\n  externalObjects: {{}}\n  mainObjectFileID: 2800000\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n', encoding='utf-8', newline='\n')
             replaced.append({'guid': guid, 'old': rel, 'new': str(to)})
             self.stats['textures made native'] += 1
         (self.run / 'replaced-files.json').write_text(json.dumps(replaced, indent=1))
@@ -573,7 +573,7 @@ def main():
     m = Merge(Build(old_game, reftypes, True), Build(new_game, reftypes, True), Path(project), Path(run), Path(out))
     say = lambda s: print(f'[{time.time() - t0:.0f}s] {s}', flush=True)
     if '--paths' in sys.argv:
-        m.paths = {k.lower(): v for k, v in json.load(open(sys.argv[sys.argv.index('--paths') + 1]))['Files'].items()}
+        m.paths = {k.lower(): v for k, v in json.loads(Path(sys.argv[sys.argv.index('--paths') + 1]).read_text(encoding='utf-8-sig'))['Files'].items()}
     m.pair()
     say(f'{len(m.pairs)} objects paired; {dict(m.stats)}')
     m.assign()
