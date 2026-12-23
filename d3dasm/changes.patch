@@ -11,9 +11,18 @@ index 949c26c..572bc6d 100644
  pub use instruction::{
      Sm4Component, Sm4Effect, Sm4Fence, Sm4Index, Sm4Instruction, Sm4MemoryAlias, Sm4MemoryEvent,
 diff --git a/crates/decompiler/src/dialect.rs b/crates/decompiler/src/dialect.rs
-index 77a07a8..490cb22 100644
+index 77a07a8..237e8a1 100644
 --- a/crates/decompiler/src/dialect.rs
 +++ b/crates/decompiler/src/dialect.rs
+@@ -17,7 +17,7 @@ use cfglib::ir::mlil::{
+ };
+ use cfglib::ir::rtl::{self, LiftedStatement, ScalarType, ValueShape, VarExpr};
+ use cfglib::{EdgeKind, Vocabulary};
+-use dxbc::shex::Opcode;
++use dxbc::shex::{MinPrecision, Opcode};
+ 
+ pub use cfglib::ir::rtl::Edge;
+ 
 @@ -85,6 +85,8 @@ pub enum RegFile {
      Sampler,
      /// `u#` unordered access views.
@@ -32,7 +41,16 @@ index 77a07a8..490cb22 100644
      /// `vCoverage`.
      Coverage,
      /// `vPrim` (primitive id).
-@@ -195,6 +199,14 @@ pub enum RtlOp {
+@@ -162,6 +166,8 @@ pub struct AluHead {
+     pub tex_offsets: Option<[i8; 3]>,
+     /// `resinfo` return-type selector (0 float, 1 rcp-float, 2 uint).
+     pub resinfo_return_type: Option<u32>,
++    /// Minimum precision of the destination operand (`min16float` and kin).
++    pub precision: MinPrecision,
+ }
+ 
+ /// Pure RTL operators.
+@@ -195,6 +201,16 @@ pub enum RtlOp {
          /// Mapped lanes selected by the read.
          lanes: Vec<u8>,
      },
@@ -44,10 +62,12 @@ index 77a07a8..490cb22 100644
 +        /// Mapped lanes selected by the read.
 +        lanes: Vec<u8>,
 +    },
++    /// A value read through an operand that carries a minimum precision.
++    Narrow(MinPrecision),
      /// A scalar zero test producing a boolean.
      Test {
          /// Polarity: `true` is non-zero.
-@@ -213,7 +225,11 @@ pub(crate) fn resinfo_application(value: &Expr) -> Option<(&AluHead, &[Expr])> {
+@@ -213,7 +229,11 @@ pub(crate) fn resinfo_application(value: &Expr) -> Option<(&AluHead, &[Expr])> {
      else {
          return None;
      };
@@ -60,7 +80,7 @@ index 77a07a8..490cb22 100644
  }
  
  /// Effect-bearing RTL operations.
-@@ -239,6 +255,37 @@ pub enum EffectOp {
+@@ -239,6 +259,37 @@ pub enum EffectOp {
          /// Written lanes in value order.
          lanes: Vec<u8>,
      },
@@ -98,15 +118,16 @@ index 77a07a8..490cb22 100644
      /// A geometry-shader vertex emit to stream 0.
      Emit,
      /// A geometry-shader strip cut on stream 0.
-@@ -281,6 +328,7 @@ impl rtl::Dialect for ShaderDialect {
+@@ -281,6 +332,8 @@ impl rtl::Dialect for ShaderDialect {
              RtlOp::LoadMem(_) => "load",
              RtlOp::LoadInput { .. } => "load_input",
              RtlOp::LoadInputDynamic { .. } => "load_input_dynamic",
 +            RtlOp::LoadInputRange { .. } => "load_input_range",
++            RtlOp::Narrow(_) => "min_precision",
              RtlOp::Test { .. } => "test",
          }
      }
-@@ -290,6 +338,10 @@ impl rtl::Dialect for ShaderDialect {
+@@ -290,6 +343,10 @@ impl rtl::Dialect for ShaderDialect {
              EffectOp::StoreMem(_) => "store",
              EffectOp::StoreOutput { .. } => "store_output",
              EffectOp::StoreUav { .. } => "store_uav",
@@ -117,7 +138,7 @@ index 77a07a8..490cb22 100644
              EffectOp::Emit => "emit",
              EffectOp::Cut => "cut",
              EffectOp::Discard => "discard",
-@@ -363,7 +415,13 @@ impl Dialect for ShaderDialect {
+@@ -363,7 +420,13 @@ impl Dialect for ShaderDialect {
                      add_read_effects(operand, &mut effects);
                  }
                  let base = match operation {
@@ -132,7 +153,7 @@ index 77a07a8..490cb22 100644
                      EffectOp::StoreOutput { .. } | EffectOp::Emit | EffectOp::Cut => Effect::Export,
                      EffectOp::Discard | EffectOp::Bare(_) => Effect::Control,
                  };
-@@ -418,6 +476,9 @@ fn add_read_effects(value: &Expr, effects: &mut Vec<Effect>) {
+@@ -418,6 +481,9 @@ fn add_read_effects(value: &Expr, effects: &mut Vec<Effect>) {
          if reads && !effects.contains(&Effect::Read) {
              effects.push(Effect::Read);
          }
@@ -142,7 +163,7 @@ index 77a07a8..490cb22 100644
      });
  }
  
-@@ -564,3 +625,38 @@ impl hlil::LiftDialect for ShaderDialect {
+@@ -564,3 +630,38 @@ impl hlil::LiftDialect for ShaderDialect {
          read_only(moved_effects) && read_only(crossed_effects)
      }
  }
@@ -181,6 +202,18 @@ index 77a07a8..490cb22 100644
 +            | Opcode::AtomicUMin
 +    )
 +}
+diff --git a/crates/decompiler/src/dialect/constant/tests.rs b/crates/decompiler/src/dialect/constant/tests.rs
+index 19fb477..5e11930 100644
+--- a/crates/decompiler/src/dialect/constant/tests.rs
++++ b/crates/decompiler/src/dialect/constant/tests.rs
+@@ -11,6 +11,7 @@ fn head(opcode: Opcode) -> AluHead {
+         bindings: Vec::new(),
+         tex_offsets: None,
+         resinfo_return_type: None,
++        precision: dxbc::shex::MinPrecision::Default,
+     }
+ }
+ 
 diff --git a/crates/decompiler/src/interp.rs b/crates/decompiler/src/interp.rs
 index 0fd0112..18d02a1 100644
 --- a/crates/decompiler/src/interp.rs
@@ -1097,10 +1130,19 @@ index 51473d3..feb4ca3 100644
 +    }
 +}
 diff --git a/crates/decompiler/src/lib.rs b/crates/decompiler/src/lib.rs
-index 6693ad2..cc39cc4 100644
+index 6693ad2..805e8e7 100644
 --- a/crates/decompiler/src/lib.rs
 +++ b/crates/decompiler/src/lib.rs
-@@ -18,7 +18,7 @@ mod render;
+@@ -8,6 +8,8 @@
+ //! consumers, and the renderer spells the result as compilable HLSL with
+ //! honest types and RDEF-derived names.
+ 
++use std::collections::BTreeMap;
++
+ pub mod cfg;
+ mod dialect;
+ pub mod interp;
+@@ -18,7 +20,7 @@ mod render;
  pub use dialect::ShaderDialect;
  pub use lift::{Declarations, LiftedShader, Unsupported, lift_program};
  pub use names::{CbField, CbNames, ResourceNames};
@@ -1109,7 +1151,7 @@ index 6693ad2..cc39cc4 100644
  
  use dxbc::shex::Program;
  
-@@ -50,12 +50,19 @@ pub fn decompile_shader(shader: &d3dasm::Shader<'_>) -> Result<String, Unsupport
+@@ -50,20 +52,34 @@ pub fn decompile_shader(shader: &d3dasm::Shader<'_>) -> Result<String, Unsupport
          integral: matches!(element.component_type, 1 | 2),
          mask: element.mask,
      };
@@ -1118,26 +1160,41 @@ index 6693ad2..cc39cc4 100644
 +        register: element.register,
 +        mask: element.mask,
 +        component_type: element.component_type,
++        precision: element.min_precision.map_or(dxbc::shex::MinPrecision::Default, |p| {
++            dxbc::shex::MinPrecision::from_u32(p.to_u32())
++        }),
++    };
++    // Several integer elements may share a register: its lanes are their union.
++    let merge = |rows: &mut BTreeMap<u32, render::SemanticRow>,
++                 element: &dxbc::chunks::SignatureElement<'_>| {
++        let new = row(element);
++        let held = rows.entry(element.register).or_insert_with(|| new.clone());
++        if held.integral && new.integral {
++            held.mask |= new.mask;
++        }
 +    };
      if let Some(signature) = shader.input_signature() {
          for element in &signature.elements {
-             semantics
-                 .inputs
-                 .entry(element.register)
-                 .or_insert_with(|| row(element));
+-            semantics
+-                .inputs
+-                .entry(element.register)
+-                .or_insert_with(|| row(element));
++            merge(&mut semantics.inputs, element);
 +            semantics.input_elements.push(exact(element));
          }
      }
      if let Some(signature) = shader.output_signature() {
-@@ -64,6 +71,7 @@ pub fn decompile_shader(shader: &d3dasm::Shader<'_>) -> Result<String, Unsupport
-                 .outputs
-                 .entry(element.register)
-                 .or_insert_with(|| row(element));
+         for element in &signature.elements {
+-            semantics
+-                .outputs
+-                .entry(element.register)
+-                .or_insert_with(|| row(element));
++            merge(&mut semantics.outputs, element);
 +            semantics.output_elements.push(exact(element));
          }
      }
      if let Some(signature) = shader.patch_constant_signature() {
-@@ -86,6 +94,26 @@ fn decompile_with_semantics(
+@@ -86,6 +102,26 @@ fn decompile_with_semantics(
      program: &Program,
      semantics: &SemanticNames,
      resources: ResourceNames,
@@ -1164,7 +1221,7 @@ index 6693ad2..cc39cc4 100644
  ) -> Result<String, Unsupported> {
      let lifted = lift_program(program)?;
      let structured = |function: &cfglib::ir::rtl::Function<ShaderDialect>| {
-@@ -107,7 +135,7 @@ fn decompile_with_semantics(
+@@ -107,7 +143,7 @@ fn decompile_with_semantics(
              .map_err(|error| Unsupported(format!("HLIL recovery: {error}")))?;
          if !hlil.report.is_fully_structured() {
              return Err(Unsupported(format!(
@@ -2056,12 +2113,17 @@ index 0000000..c8fdf26
 +    }
 +}
 diff --git a/crates/decompiler/src/lift/walk.rs b/crates/decompiler/src/lift/walk.rs
-index 51ac834..fcc5821 100644
+index 51ac834..b9052c8 100644
 --- a/crates/decompiler/src/lift/walk.rs
 +++ b/crates/decompiler/src/lift/walk.rs
-@@ -3,11 +3,14 @@
+@@ -1,13 +1,18 @@
+ //! The structured-marker walk: operands, control flow, and computation.
+ 
  use cfglib::ir::rtl::{Expr, Place, ScalarType, Statement, ValueShape};
- use dxbc::shex::{ComponentSelect, Instruction, Opcode, Operand, OperandIndex, RegisterType};
+-use dxbc::shex::{ComponentSelect, Instruction, Opcode, Operand, OperandIndex, RegisterType};
++use dxbc::shex::{
++    ComponentSelect, Instruction, MinPrecision, Opcode, Operand, OperandIndex, RegisterType,
++};
  
 -use crate::dialect::{AluHead, Binding, EffectOp, MemRef, RegFile, Register, RtlOp, ShaderDialect};
 +use crate::dialect::{
@@ -2077,7 +2139,7 @@ index 51ac834..fcc5821 100644
  };
  
  impl Walk {
-@@ -18,6 +21,14 @@ impl Walk {
+@@ -18,6 +23,14 @@ impl Walk {
          lanes: &[u8],
          scalar: ScalarType,
      ) -> Result<LiftExpr, Unsupported> {
@@ -2092,7 +2154,7 @@ index 51ac834..fcc5821 100644
          // Immediates carry no swizzle: their lanes are the destination
          // lanes themselves.
          let mapped = if matches!(
-@@ -105,6 +116,41 @@ impl Walk {
+@@ -105,6 +118,41 @@ impl Walk {
                      _ => return unsupported("computed control-point index"),
                  }
              }
@@ -2134,7 +2196,16 @@ index 51ac834..fcc5821 100644
              RegisterType::Input if operand.indices.len() == 2 => {
                  // A geometry-shader input: v[vertex][register].
                  let (Some(OperandIndex::Imm32(vertex)), Some(OperandIndex::Imm32(register))) =
-@@ -187,6 +233,26 @@ impl Walk {
+@@ -131,7 +179,7 @@ impl Walk {
+                 }
+             }
+         };
+-        Ok(modified(base, operand))
++        Ok(modified(narrowed(base, operand, scalar, width), operand))
+     }
+ 
+     /// Builds an addressable-file reference and its optional relative
+@@ -187,6 +235,26 @@ impl Walk {
          operands: &[Operand],
          span: (u32, u32),
      ) -> Result<(), Unsupported> {
@@ -2161,7 +2232,7 @@ index 51ac834..fcc5821 100644
          match instruction.opcode {
              Opcode::If => self.open_if(instruction, operands, span),
              Opcode::Else => self.open_else(),
-@@ -229,6 +295,8 @@ impl Walk {
+@@ -229,6 +297,8 @@ impl Walk {
                  Ok(())
              }
              Opcode::StoreUavTyped => self.store_uav(instruction, operands, span),
@@ -2170,7 +2241,7 @@ index 51ac834..fcc5821 100644
              Opcode::DclStream => {
                  // Stream declarations carry no code; only stream 0 is
                  // modeled.
-@@ -253,7 +321,7 @@ impl Walk {
+@@ -253,7 +323,7 @@ impl Walk {
              Opcode::Sync => {
                  self.emit(
                      Statement::Effect {
@@ -2179,7 +2250,7 @@ index 51ac834..fcc5821 100644
                          operands: Vec::new(),
                          effects: Vec::new(),
                          may_throw: false,
-@@ -262,6 +330,7 @@ impl Walk {
+@@ -262,6 +332,7 @@ impl Walk {
                  );
                  Ok(())
              }
@@ -2187,7 +2258,7 @@ index 51ac834..fcc5821 100644
              _ => self.alu(instruction, operands, span),
          }
      }
-@@ -296,6 +365,171 @@ impl Walk {
+@@ -296,6 +367,171 @@ impl Walk {
          Ok(())
      }
  
@@ -2359,7 +2430,7 @@ index 51ac834..fcc5821 100644
      /// Lowers one typed UAV store.
      pub(super) fn store_uav(
          &mut self,
-@@ -414,15 +648,22 @@ impl Walk {
+@@ -414,15 +650,22 @@ impl Walk {
  
      pub(super) fn close_loop(&mut self) -> Result<(), Unsupported> {
          let (walk, mut sink) = self.parts();
@@ -2382,7 +2453,7 @@ index 51ac834..fcc5821 100644
          let (walk, mut sink) = self.parts();
          Ok(walk.continue_loop(&mut sink, conditional)?)
      }
-@@ -457,11 +698,17 @@ impl Walk {
+@@ -457,11 +700,17 @@ impl Walk {
          let mut dests: Vec<(&Operand, Vec<u8>, usize)> = Vec::new();
          let mut sources: Vec<&Operand> = Vec::new();
          let mut bindings: Vec<&Operand> = Vec::new();
@@ -2402,7 +2473,7 @@ index 51ac834..fcc5821 100644
                      bindings.push(operand);
                  }
                  RegisterType::Immediate32 | RegisterType::Immediate64 => sources.push(operand),
-@@ -512,7 +759,26 @@ impl Walk {
+@@ -512,7 +761,34 @@ impl Walk {
          let mut assignments: Vec<(Place<ShaderDialect>, LiftExpr)> = Vec::new();
          let mut effects: Vec<(EffectOp, Vec<LiftExpr>)> = Vec::new();
          for (operand, lanes, position) in &dests {
@@ -2427,10 +2498,18 @@ index 51ac834..fcc5821 100644
 +            } else {
 +                self.alu_value(instruction, &bindings, &sources, lanes, *position)?
 +            };
++            let mut value = value;
++            if let Expr::Apply {
++                operator: RtlOp::Alu(head),
++                ..
++            } = &mut value
++            {
++                head.precision = operand.min_precision;
++            }
              match operand.reg_type {
                  RegisterType::IndexableTemp => {
                      let (reference, address) =
-@@ -659,7 +925,13 @@ impl Walk {
+@@ -659,7 +935,13 @@ impl Walk {
                  operands.push(source(self, 1, ScalarType::Bits)?);
                  operands.push(source(self, 2, ScalarType::Bits)?);
              }
@@ -2445,7 +2524,7 @@ index 51ac834..fcc5821 100644
                  let coordinates = coordinate_lanes(bindings, &self.declarations, false);
                  let operand = sources
                      .first()
-@@ -670,6 +942,31 @@ impl Walk {
+@@ -670,6 +952,31 @@ impl Walk {
                      operands.push(scalar_arg(self, 1, ScalarType::F32)?);
                  }
              }
@@ -2477,7 +2556,7 @@ index 51ac834..fcc5821 100644
              Opcode::Ld => {
                  let coordinates = coordinate_lanes(bindings, &self.declarations, true);
                  let operand = sources
-@@ -686,20 +983,54 @@ impl Walk {
+@@ -686,20 +993,54 @@ impl Walk {
                  operands.push(self.source(operand, &[0, 1], ScalarType::I32)?);
                  operands.push(scalar_arg(self, 1, ScalarType::I32)?);
              }
@@ -2534,7 +2613,15 @@ index 51ac834..fcc5821 100644
              _ => {
                  for position in 0..sources.len() {
                      operands.push(source(self, position, operand_scalar)?);
-@@ -733,6 +1064,7 @@ impl Walk {
+@@ -713,6 +1054,7 @@ impl Walk {
+             bindings: Self::alu_bindings(bindings, dest_lanes)?,
+             tex_offsets: instruction.tex_offsets,
+             resinfo_return_type: instruction.resinfo_return_type,
++            precision: MinPrecision::Default,
+         };
+         Ok(Expr::Apply {
+             operator: RtlOp::Alu(head),
+@@ -733,6 +1075,7 @@ impl Walk {
                  let file = match operand.reg_type {
                      RegisterType::Resource => RegFile::Resource,
                      RegisterType::Sampler => RegFile::Sampler,
@@ -2542,7 +2629,7 @@ index 51ac834..fcc5821 100644
                      _ => RegFile::Uav,
                  };
                  let index = match operand.indices.first() {
-@@ -755,3 +1087,22 @@ impl Walk {
+@@ -755,3 +1098,36 @@ impl Walk {
              .collect()
      }
  }
@@ -2565,11 +2652,42 @@ index 51ac834..fcc5821 100644
 +        _ => ScalarType::U32,
 +    }
 +}
++
++/// Keeps the minimum precision of a source operand: the value was declared
++/// `min16float` (or similar), and reading it at full precision would make the
++/// recompiled program a different one.
++fn narrowed(value: LiftExpr, operand: &Operand, scalar: ScalarType, width: u8) -> LiftExpr {
++    if operand.min_precision == MinPrecision::Default {
++        return value;
++    }
++    Expr::Apply {
++        operator: RtlOp::Narrow(operand.min_precision),
++        operands: vec![value],
++        shape: ValueShape::vector(scalar, width),
++    }
++}
 diff --git a/crates/decompiler/src/render.rs b/crates/decompiler/src/render.rs
-index 3634ac1..689e386 100644
+index 3634ac1..74462e4 100644
 --- a/crates/decompiler/src/render.rs
 +++ b/crates/decompiler/src/render.rs
-@@ -68,6 +68,22 @@ pub struct PatchRow {
+@@ -16,7 +16,7 @@ use cfglib::ir::hlil::{
+ };
+ use cfglib::ir::mlil::VariableId as MlilVariableId;
+ use cfglib::ir::rtl::{LiftedStatement, ScalarType, ValueShape, VarExpr, WebInfo, referenced_webs};
+-use dxbc::shex::{Opcode, Program};
++use dxbc::shex::{MinPrecision, Opcode, Program};
+ 
+ use crate::dialect::{AluHead, RegFile, ShaderDialect, SystemInput};
+ use crate::lift::{Declarations, Unsupported};
+@@ -34,6 +34,7 @@ type Webs = cfglib::ir::rtl::Webs<ShaderDialect>;
+ type Reads<'a> = cfglib::ir::rtl::ReadResolver<'a, ShaderDialect, ShaderDialect>;
+ 
+ mod interface;
++mod precision;
+ mod statement;
+ mod value;
+ 
+@@ -68,6 +69,24 @@ pub struct PatchRow {
      pub integral: bool,
  }
  
@@ -2587,12 +2705,14 @@ index 3634ac1..689e386 100644
 +    pub mask: u8,
 +    /// `D3D_REGISTER_COMPONENT_TYPE`: 1 uint32, 2 sint32, 3 float32.
 +    pub component_type: u32,
++    /// Minimum precision the signature records (`ISG1`, `OSG1`).
++    pub precision: MinPrecision,
 +}
 +
  /// Signature-derived semantic rows by register, per direction.
  #[derive(Debug, Clone, Default)]
  pub struct SemanticNames {
-@@ -77,6 +93,10 @@ pub struct SemanticNames {
+@@ -77,6 +96,10 @@ pub struct SemanticNames {
      pub outputs: BTreeMap<u32, SemanticRow>,
      /// Patch-constant rows (tessellation stages).
      pub patch: Vec<PatchRow>,
@@ -2603,7 +2723,42 @@ index 3634ac1..689e386 100644
  }
  
  /// One rendered value: its text, produced interpretation, and whether
-@@ -201,6 +221,11 @@ pub struct Renderer<'a> {
+@@ -126,7 +149,7 @@ impl Rendered {
+         if normalize(self.scalar) == normalize(wanted) {
+             self.wrapped()
+         } else {
+-            format!("{}({})", cast_name(wanted), self.text)
++            format!("{}({})", cast_name(wanted), self.widest())
+         }
+     }
+ 
+@@ -135,7 +158,19 @@ impl Rendered {
+         if normalize(self.scalar) == normalize(wanted) {
+             self.text.clone()
+         } else {
+-            format!("{}({})", cast_name(wanted), self.text)
++            format!("{}({})", cast_name(wanted), self.widest())
++        }
++    }
++
++    /// `asint` and `asuint` take no 16 bit integers: a value converted to
++    /// one is widened before its bits are read.
++    fn widest(&self) -> String {
++        if self.text.starts_with("min16int") {
++            format!("(int){}", self.text)
++        } else if self.text.starts_with("min16uint") {
++            format!("(uint){}", self.text)
++        } else {
++            self.text.clone()
+         }
+     }
+ }
+@@ -197,10 +232,16 @@ pub struct Renderer<'a> {
+     referenced: BTreeSet<MlilVariableId>,
+     placements: VariablePlacements,
+     web_names: Vec<Option<String>>,
++    precisions: BTreeMap<usize, MinPrecision>,
+     name_prefix: String,
      hull_mode: HullMode,
      fork_instance: u32,
      input_preambles: Vec<String>,
@@ -2615,7 +2770,12 @@ index 3634ac1..689e386 100644
      out: String,
      indent: usize,
  }
-@@ -230,6 +255,8 @@ impl<'a> Renderer<'a> {
+@@ -226,10 +267,13 @@ impl<'a> Renderer<'a> {
+             referenced,
+             placements,
+             web_names: Vec::new(),
++            precisions: BTreeMap::new(),
+             name_prefix: String::new(),
              hull_mode: HullMode::None,
              fork_instance: 0,
              input_preambles: Vec::new(),
@@ -2624,7 +2784,7 @@ index 3634ac1..689e386 100644
              out: String::new(),
              indent: 0,
          }
-@@ -280,7 +307,25 @@ impl<'a> Renderer<'a> {
+@@ -280,7 +324,25 @@ impl<'a> Renderer<'a> {
                      Some(row) if row.integral => {
                          elements.push(format!("asfloat(patch[{point}].v{register})"));
                      }
@@ -2651,7 +2811,23 @@ index 3634ac1..689e386 100644
                      None => elements.push("float4(0.0, 0.0, 0.0, 0.0)".to_owned()),
                  }
              }
-@@ -351,6 +396,17 @@ impl<'a> Renderer<'a> {
+@@ -310,6 +372,7 @@ impl<'a> Renderer<'a> {
+     /// Renders one patch-constant phase body.
+     fn constants_body(mut self) -> Result<String, Unsupported> {
+         self.assign_web_names();
++        self.find_precisions();
+         self.entry_web_declarations()?;
+         let body = self.function.body();
+         self.statements(body)?;
+@@ -339,6 +402,7 @@ impl<'a> Renderer<'a> {
+     /// Returns [`Unsupported`] for constructs outside the modeled subset.
+     pub fn render(mut self) -> Result<String, Unsupported> {
+         self.assign_web_names();
++        self.find_precisions();
+         self.header();
+         self.signature();
+         self.line("{");
+@@ -351,6 +415,17 @@ impl<'a> Renderer<'a> {
          self.entry_web_declarations()?;
          let body = self.function.body();
          self.statements(body)?;
@@ -2669,12 +2845,47 @@ index 3634ac1..689e386 100644
          self.indent -= 1;
          self.line("}");
          Ok(self.out)
+@@ -502,7 +577,13 @@ impl<'a> Renderer<'a> {
+             scalar: normalize(web.shape.scalar),
+             lanes: web.shape.lanes,
+         };
+-        let declared = type_name(shape);
++        let minimum = self.web_precision(web, shape.scalar);
++        let declared = minimum.map_or_else(
++            || type_name(shape),
++            |p| precision::type_name(p, shape.lanes),
++        );
++        // fxc refuses `precise` on a minimum precision type.
++        let precise = if minimum.is_some() { "" } else { "precise " };
+         let name = self.web_name(web.variable.index())?;
+         // `precise` pins evaluation to the written expression order: the
+         // source mirrors the original instruction order, and fxc must not
+@@ -511,11 +592,11 @@ impl<'a> Renderer<'a> {
+             // Version zero can reach this web, so retain the reference
+             // interpreter's zero-initialized incoming storage.
+             let zero = zero_value(shape);
+-            Ok(format!("precise {declared} {name} = {zero};"))
++            Ok(format!("{precise}{declared} {name} = {zero};"))
+         } else {
+             // SSA proves every read is reached by a source definition; an
+             // initializer would only add a dead synthetic write.
+-            Ok(format!("precise {declared} {name};"))
++            Ok(format!("{precise}{declared} {name};"))
+         }
+     }
+ 
 diff --git a/crates/decompiler/src/render/interface.rs b/crates/decompiler/src/render/interface.rs
-index 81105c6..5fb2dde 100644
+index 81105c6..00b9d5a 100644
 --- a/crates/decompiler/src/render/interface.rs
 +++ b/crates/decompiler/src/render/interface.rs
-@@ -8,8 +8,8 @@ use cfglib::ir::hlil::ExpressionId;
+@@ -4,17 +4,27 @@ use std::fmt::Write as _;
+ 
+ use crate::dialect::{RegFile, Register, SystemInput};
+ use crate::lift::Unsupported;
++use super::precision::precision_keyword;
+ use cfglib::ir::hlil::ExpressionId;
  use cfglib::ir::rtl::ScalarType;
++use dxbc::shex::MinPrecision;
  
  use super::{
 -    Expr, LANES, PatchRow, Reads, Rendered, Renderer, Web, interpolation_keywords,
@@ -2684,7 +2895,20 @@ index 81105c6..5fb2dde 100644
  };
  
  impl Renderer<'_> {
-@@ -40,9 +40,14 @@ impl Renderer<'_> {
+     pub(super) fn header(&mut self) {
+         self.line("// Decompiled by d3dasm-decompiler.");
++        for ((slot, register, lane), precision) in self.constant_precisions() {
++            if let Some(keyword) = precision_keyword(precision) {
++                let lane = LANES[usize::from(lane)];
++                self.line(&format!(
++                    "// minimum precision: cb{slot}[{register}].{lane} {keyword}"
++                ));
++            }
++        }
+         for (index, size) in &self.declarations.constant_buffers {
+             let naming = self.resources.constant_buffers.get(index).cloned();
+             let block = naming
+@@ -40,9 +50,14 @@ impl Renderer<'_> {
              }
              self.line("};");
          }
@@ -2701,9 +2925,21 @@ index 81105c6..5fb2dde 100644
          }
          for (index, dimension, return_type) in &self.declarations.resources {
              let texture_type = match *dimension {
-@@ -65,9 +70,63 @@ impl Renderer<'_> {
-                 _ => "float4",
+@@ -60,15 +75,73 @@ impl Renderer<'_> {
+             // The element type is semantic: an integer-typed resource
+             // read through a float view reinterprets its bits.
+             let element = match return_type[0] {
+-                dxbc::shex::ReturnType::Uint => "uint4",
+-                dxbc::shex::ReturnType::Sint => "int4",
+-                _ => "float4",
++                dxbc::shex::ReturnType::Uint => "uint4".to_owned(),
++                dxbc::shex::ReturnType::Sint => "int4".to_owned(),
++                _ => "float4".to_owned(),
              };
++            let element = self
++                .texture_precision(*index)
++                .and_then(precision_keyword)
++                .map_or(element, |keyword| format!("{keyword}4"));
              let name = self.texture_name(*index);
 +            // Shader model 4.0 has to know how many samples there are.
 +            let samples = self
@@ -2712,18 +2948,18 @@ index 81105c6..5fb2dde 100644
 +                .iter()
 +                .find(|(slot, _)| slot == index)
 +                .map_or(String::new(), |(_, count)| format!(", {count}"));
-+            self.line(&format!(
+             self.line(&format!(
+-                "{texture_type}<{element}> {name} : register(t{index});"
 +                "{texture_type}<{element}{samples}> {name} : register(t{index});"
-+            ));
-+        }
+             ));
+         }
 +        self.uav_declarations();
 +        for (index, stride) in &self.declarations.structured {
 +            let dwords = stride.div_ceil(4);
 +            let name = self.texture_name(*index);
-             self.line(&format!(
--                "{texture_type}<{element}> {name} : register(t{index});"
++            self.line(&format!(
 +                "struct {name}_element {{ uint value[{dwords}]; }};"
-             ));
++            ));
 +            self.line(&format!(
 +                "StructuredBuffer<{name}_element> {name} : register(t{index});"
 +            ));
@@ -2763,10 +2999,11 @@ index 81105c6..5fb2dde 100644
 +        for index in &self.declarations.raw_uavs {
 +            let name = self.uav_name(*index);
 +            self.line(&format!("RWByteAddressBuffer {name} : register(u{index});"));
-         }
++        }
          for (index, dimension, return_type) in &self.declarations.uavs {
              let uav_type = match *dimension {
-@@ -82,29 +141,30 @@ impl Renderer<'_> {
+                 "buffer" => "RWBuffer",
+@@ -82,29 +155,30 @@ impl Renderer<'_> {
                  dxbc::shex::ReturnType::Sint => "int4",
                  _ => "float4",
              };
@@ -2809,7 +3046,7 @@ index 81105c6..5fb2dde 100644
      }
  
      /// The rendered name of one `t#` binding.
-@@ -123,7 +183,8 @@ impl Renderer<'_> {
+@@ -123,7 +197,8 @@ impl Renderer<'_> {
          self.line("struct HsInput");
          self.line("{");
          for (register, row) in &self.semantics.inputs.clone() {
@@ -2819,7 +3056,7 @@ index 81105c6..5fb2dde 100644
              let text = &row.text;
              self.line(&format!("    {declared} v{register} : {text};"));
          }
-@@ -134,9 +195,11 @@ impl Renderer<'_> {
+@@ -134,9 +209,11 @@ impl Renderer<'_> {
              let semantic = self.semantic(*register, *system_value, true);
              let name = Self::register_name(*register);
              let declared = if self.output_integral(*register) {
@@ -2833,7 +3070,7 @@ index 81105c6..5fb2dde 100644
              };
              self.line(&format!("    {declared} {name} : {semantic};"));
          }
-@@ -181,6 +244,13 @@ impl Renderer<'_> {
+@@ -181,6 +258,13 @@ impl Renderer<'_> {
          }
          self.line("[patchconstantfunc(\"constants\")]");
          let count = tessellation.input_control_points.max(1);
@@ -2847,7 +3084,7 @@ index 81105c6..5fb2dde 100644
          self.line(&format!(
              "HsControlPoint main(InputPatch<HsInput, {count}> patch, \
               uint vOutputControlPointID_raw : SV_OutputControlPointID)"
-@@ -208,7 +278,8 @@ impl Renderer<'_> {
+@@ -208,7 +292,8 @@ impl Renderer<'_> {
          // shader may leave them undeclared (unread), but the patch type
          // must still carry the rows.
          for (register, row) in &self.semantics.inputs.clone() {
@@ -2857,7 +3094,7 @@ index 81105c6..5fb2dde 100644
              let text = &row.text;
              self.line(&format!("    {declared} v{register} : {text};"));
          }
-@@ -234,10 +305,20 @@ impl Renderer<'_> {
+@@ -234,10 +319,20 @@ impl Renderer<'_> {
          };
          self.line(&format!("[domain(\"{domain}\")]"));
          let count = tessellation.input_control_points.max(1);
@@ -2880,7 +3117,7 @@ index 81105c6..5fb2dde 100644
          );
          self.line(&signature);
          let filler = if location == "float3" {
-@@ -251,19 +332,38 @@ impl Renderer<'_> {
+@@ -251,19 +346,38 @@ impl Renderer<'_> {
      /// The `out` parameter list of ordinary output registers.
      pub(super) fn output_parameters(&self) -> String {
          let mut parameters = String::new();
@@ -2928,7 +3165,7 @@ index 81105c6..5fb2dde 100644
      /// Renders one patch-constant read as struct-field accesses.
      pub(super) fn patch_read(
          &self,
-@@ -412,6 +512,20 @@ impl Renderer<'_> {
+@@ -412,6 +526,20 @@ impl Renderer<'_> {
      }
  
      /// Whether one output register's signature row is integer-typed.
@@ -2949,7 +3186,7 @@ index 81105c6..5fb2dde 100644
      pub(super) fn output_integral(&self, register: Register) -> bool {
          register.file == RegFile::Output
              && self
-@@ -430,6 +544,24 @@ impl Renderer<'_> {
+@@ -430,6 +558,24 @@ impl Renderer<'_> {
              .unwrap_or_else(|| format!("u{index}"))
      }
  
@@ -2974,7 +3211,7 @@ index 81105c6..5fb2dde 100644
      /// The rendered name of one `s#` binding.
      pub(super) fn sampler_name(&self, index: u32) -> String {
          self.resources
-@@ -453,11 +585,13 @@ impl Renderer<'_> {
+@@ -453,11 +599,13 @@ impl Renderer<'_> {
              RegFile::Resource => format!("t{}", register.index),
              RegFile::Sampler => format!("s{}", register.index),
              RegFile::Uav => format!("u{}", register.index),
@@ -2988,7 +3225,7 @@ index 81105c6..5fb2dde 100644
                  SystemInput::Coverage => "vCoverage",
                  SystemInput::PrimitiveId => "vPrim",
                  SystemInput::DomainPoint => "vDomain",
-@@ -499,6 +633,7 @@ impl Renderer<'_> {
+@@ -499,6 +647,7 @@ impl Renderer<'_> {
              RegFile::System(SystemInput::ThreadId) => "SV_DispatchThreadID".to_owned(),
              RegFile::System(SystemInput::ThreadGroupId) => "SV_GroupID".to_owned(),
              RegFile::System(SystemInput::ThreadIdInGroup) => "SV_GroupThreadID".to_owned(),
@@ -2996,7 +3233,7 @@ index 81105c6..5fb2dde 100644
              RegFile::System(SystemInput::PrimitiveId) => "SV_PrimitiveID".to_owned(),
              _ if output && self.program.shader_type == "ps" => {
                  format!("SV_Target{}", register.index)
-@@ -516,6 +651,11 @@ impl Renderer<'_> {
+@@ -516,6 +665,11 @@ impl Renderer<'_> {
              return self.hull_signature();
          }
          let geometry = self.declarations.geometry.clone();
@@ -3008,7 +3245,7 @@ index 81105c6..5fb2dde 100644
          if let Some(geometry) = &geometry {
              self.line("struct GsInput");
              self.line("{");
-@@ -582,7 +722,10 @@ impl Renderer<'_> {
+@@ -582,7 +736,10 @@ impl Renderer<'_> {
                      | SystemInput::ThreadIdInGroup,
                  ) => Some(3usize),
                  RegFile::System(
@@ -3020,7 +3257,7 @@ index 81105c6..5fb2dde 100644
                  ) => Some(1),
                  _ => None,
              };
-@@ -625,27 +768,467 @@ impl Renderer<'_> {
+@@ -625,27 +782,477 @@ impl Renderer<'_> {
              }
              parameters.push(format!("{interpolation}float4 {name} : {semantic}"));
          }
@@ -3438,6 +3675,11 @@ index 81105c6..5fb2dde 100644
 +            let below = (element.mask & ((1u8 << lane) - 1)).count_ones();
 +            format!("{name}.{}", LANES[below as usize])
 +        };
++        let value = match element.precision {
++            MinPrecision::Sint16 => format!("(int){value}"),
++            MinPrecision::Uint16 => format!("(uint){value}"),
++            _ => value,
++        };
 +        let same = match convert {
 +            "asfloat" => element.component_type == 3,
 +            _ => element.component_type == 1,
@@ -3463,6 +3705,7 @@ index 81105c6..5fb2dde 100644
 +        2 => "int",
 +        _ => "float",
 +    };
++    let scalar = precision_keyword(element.precision).unwrap_or(scalar);
 +    match element.mask.count_ones() {
 +        0 | 1 => scalar.to_owned(),
 +        width => format!("{scalar}{width}"),
@@ -3488,7 +3731,11 @@ index 81105c6..5fb2dde 100644
 +    register: u32,
 +    integral: bool,
 +) -> String {
-+    let keyword = if integral { "uint" } else { "float" };
++    let precise = elements
++        .iter()
++        .find(|e| e.register == register)
++        .and_then(|e| precision_keyword(e.precision));
++    let keyword = precise.unwrap_or(if integral { "uint" } else { "float" });
 +    let mut rows = elements.iter().filter(|e| e.register == register);
 +    let width = match (rows.next(), rows.next()) {
 +        (Some(only), None) if only.mask & 1 != 0 && (only.mask + 1).is_power_of_two() => {
@@ -3502,6 +3749,236 @@ index 81105c6..5fb2dde 100644
 +        format!("{keyword}{width}")
 +    }
  }
+diff --git a/crates/decompiler/src/render/precision.rs b/crates/decompiler/src/render/precision.rs
+new file mode 100644
+index 0000000..01faa67
+--- /dev/null
++++ b/crates/decompiler/src/render/precision.rs
+@@ -0,0 +1,224 @@
++//! Minimum precision (`min16float` and kin). DXBC records it on operands and
++//! in the signatures; the HLSL has to declare and cast the same values, or
++//! the recompiled program computes them at full precision.
++
++use std::collections::BTreeMap;
++
++use cfglib::ir::hlil::{ExpressionKind, StatementId, StatementKind};
++use cfglib::ir::rtl::{ScalarType, VarExpr};
++use dxbc::shex::{
++    ComponentSelect, InstructionKind, MinPrecision, OperandIndex, RegisterType,
++};
++
++use crate::dialect::RtlOp;
++
++use super::{Expr, Op, Rendered, Renderer};
++
++/// The HLSL scalar type of a minimum precision.
++pub(super) fn precision_keyword(precision: MinPrecision) -> Option<&'static str> {
++    match precision {
++        MinPrecision::Float16 => Some("min16float"),
++        MinPrecision::Float2_8 => Some("min10float"),
++        MinPrecision::Sint16 => Some("min16int"),
++        MinPrecision::Uint16 => Some("min16uint"),
++        MinPrecision::Default | MinPrecision::Reserved(_) => None,
++    }
++}
++
++/// The interpretation a minimum precision holds its bits in.
++pub(super) fn precision_scalar(precision: MinPrecision) -> Option<ScalarType> {
++    match precision {
++        MinPrecision::Float16 | MinPrecision::Float2_8 => Some(ScalarType::F32),
++        MinPrecision::Sint16 => Some(ScalarType::I32),
++        MinPrecision::Uint16 => Some(ScalarType::U32),
++        MinPrecision::Default | MinPrecision::Reserved(_) => None,
++    }
++}
++
++/// Whether a value in `scalar` interpretation can be converted to this
++/// precision without changing what it means (a float never becomes an int).
++fn fits(precision: MinPrecision, scalar: ScalarType) -> bool {
++    match precision_scalar(precision) {
++        Some(ScalarType::F32) => scalar == ScalarType::F32,
++        Some(_) => matches!(scalar, ScalarType::I32 | ScalarType::U32),
++        None => false,
++    }
++}
++
++pub(super) fn type_name(precision: MinPrecision, lanes: u8) -> String {
++    let keyword = precision_keyword(precision).unwrap_or("float");
++    if lanes > 1 {
++        format!("{keyword}{lanes}")
++    } else {
++        keyword.to_owned()
++    }
++}
++
++/// How many components one value has.
++pub(super) fn lanes(value: &Expr) -> u8 {
++    match value {
++        VarExpr::Read { positions, .. } => u8::try_from(positions.len()).unwrap_or(4),
++        VarExpr::Const { shape, .. }
++        | VarExpr::Apply { shape, .. }
++        | VarExpr::Reinterpret { shape, .. }
++        | VarExpr::Compose { shape, .. } => shape.lanes,
++    }
++}
++
++/// `value` converted to its minimum precision, where it has one.
++pub(super) fn narrow(value: Rendered, precision: MinPrecision, lanes: u8) -> Rendered {
++    if !fits(precision, value.scalar) {
++        return value;
++    }
++    let scalar = value.scalar;
++    let narrowed = format!("{}({})", type_name(precision, lanes), value.text);
++    Rendered::atom(narrowed, scalar)
++}
++
++impl<'a> Renderer<'a> {
++    /// The minimum precision every definition of one local agrees on.
++    pub(super) fn web_precision(
++        &self,
++        web: &cfglib::ir::rtl::WebInfo<crate::dialect::ShaderDialect>,
++        scalar: ScalarType,
++    ) -> Option<MinPrecision> {
++        self.precisions
++            .get(&web.variable.index())
++            .copied()
++            .filter(|&precision| fits(precision, scalar))
++    }
++
++    /// Constant lanes read at a minimum precision. Their fields were declared
++    /// with it, which the names put back onto them have to repeat.
++    pub(super) fn constant_precisions(&self) -> BTreeMap<(u32, u32, u8), MinPrecision> {
++        let mut found = BTreeMap::new();
++        for instruction in &self.program.instructions {
++            let InstructionKind::Generic { operands, .. } = &instruction.kind else {
++                continue;
++            };
++            for operand in operands {
++                if operand.reg_type == RegisterType::ConstantBuffer
++                    && operand.min_precision != MinPrecision::Default
++                    && let [
++                        OperandIndex::Imm32(slot),
++                        OperandIndex::Imm32(register),
++                    ] = operand.indices.as_slice()
++                {
++                    let lanes = match operand.components {
++                        ComponentSelect::Swizzle(lanes) => lanes.to_vec(),
++                        ComponentSelect::Scalar(lane) => vec![lane],
++                        _ => Vec::new(),
++                    };
++                    for lane in lanes {
++                        found.insert((*slot, *register, lane), operand.min_precision);
++                    }
++                }
++            }
++        }
++        found
++    }
++
++    /// The precision of what is sampled from one texture. The declaration
++    /// of a resource carries none, the destination of a fetch does.
++    pub(super) fn texture_precision(&self, slot: u32) -> Option<MinPrecision> {
++        self.program.instructions.iter().find_map(|instruction| {
++            let InstructionKind::Generic { operands, .. } = &instruction.kind else {
++                return None;
++            };
++            let fetch = instruction.opcode.name().starts_with("sample")
++                || instruction.opcode.name().starts_with("ld")
++                || instruction.opcode.name().starts_with("gather4");
++            let reads = operands.iter().any(|o| {
++                o.reg_type == RegisterType::Resource
++                    && matches!(o.indices.first(), Some(OperandIndex::Imm32(i)) if *i == slot)
++            });
++            let precision = operands.first()?.min_precision;
++            (fetch && reads && precision != MinPrecision::Default).then_some(precision)
++        })
++    }
++
++    /// Collects, per local, the precision its definitions carry. A local with
++    /// any full-precision definition stays full.
++    pub(super) fn find_precisions(&mut self) {
++        let mut found = BTreeMap::new();
++        let body = self.function.body();
++        self.precisions_of(body, &mut found);
++        self.precisions = found
++            .into_iter()
++            .filter(|(_, p)| *p != MinPrecision::Default)
++            .collect();
++    }
++
++    fn precisions_of(&self, ids: &[StatementId], found: &mut BTreeMap<usize, MinPrecision>) {
++        for &id in ids {
++            let Ok(kind) = self.statement_kind(id) else {
++                continue;
++            };
++            match kind {
++                StatementKind::Assign { target, value } => {
++                    self.precision_of(*target, *value, found);
++                }
++                StatementKind::If {
++                    then_body,
++                    else_body,
++                    ..
++                } => {
++                    self.precisions_of(then_body, found);
++                    self.precisions_of(else_body, found);
++                }
++                StatementKind::While { body, .. }
++                | StatementKind::DoWhile { body, .. }
++                | StatementKind::Loop { body } => self.precisions_of(body, found),
++                StatementKind::For {
++                    initializer,
++                    update,
++                    body,
++                    ..
++                } => {
++                    self.precisions_of(initializer, found);
++                    self.precisions_of(body, found);
++                    self.precisions_of(update, found);
++                }
++                _ => {}
++            }
++        }
++    }
++
++    fn precision_of(
++        &self,
++        target: cfglib::ir::hlil::ExpressionId,
++        value: cfglib::ir::hlil::ExpressionId,
++        found: &mut BTreeMap<usize, MinPrecision>,
++    ) {
++        let (Ok(target), Ok(value)) = (self.expression(target), self.expression(value)) else {
++            return;
++        };
++        let ExpressionKind::Variable(written) = target.kind() else {
++            return;
++        };
++        let Ok((index, _)) = self.hlil_web(*written) else {
++            return;
++        };
++        let precision = match value.kind() {
++            // A literal fits any precision.
++            ExpressionKind::Constant(_) => return,
++            ExpressionKind::Operation {
++                operation:
++                    Op::Assign {
++                        value:
++                            VarExpr::Apply {
++                                operator: RtlOp::Alu(head),
++                                ..
++                            },
++                        ..
++                    },
++                ..
++            } => head.precision,
++            _ => MinPrecision::Default,
++        };
++        let slot = found.entry(index).or_insert(precision);
++        if *slot != precision {
++            *slot = MinPrecision::Default;
++        }
++    }
++}
 diff --git a/crates/decompiler/src/render/statement.rs b/crates/decompiler/src/render/statement.rs
 index 054613d..45cb971 100644
 --- a/crates/decompiler/src/render/statement.rs
@@ -3752,19 +4229,63 @@ index 054613d..45cb971 100644
          }
      }
 diff --git a/crates/decompiler/src/render/value.rs b/crates/decompiler/src/render/value.rs
-index a370bd9..1fafb85 100644
+index a370bd9..3d99bae 100644
 --- a/crates/decompiler/src/render/value.rs
 +++ b/crates/decompiler/src/render/value.rs
-@@ -9,7 +9,7 @@ use crate::lift::Unsupported;
+@@ -1,7 +1,7 @@
+ //! Value rendering: expression trees, operations, and memory places.
+ 
+ use cfglib::ir::rtl::{ResolvedRead, ScalarType, ValueShape, VarExpr};
+-use dxbc::shex::Opcode;
++use dxbc::shex::{MinPrecision, Opcode};
+ 
+ use crate::dialect::{AluHead, MemRef, RegFile, Register, RtlOp, SystemInput};
+ use crate::lift::Unsupported;
+@@ -9,8 +9,9 @@ use crate::lift::Unsupported;
  use super::{
      CB_NAMING_MISS, ComparisonPolarity, Expr, HullMode, Reads, Rendered, Renderer, binary, call1,
      call2, cast_name, literal, scalar_keyword, select_vector_lanes, splat, suffix, texel_offsets,
 -    width_text,
-+    width_text, zero_value,
++    normalize, width_text, zero_value,
  };
++use super::precision::{lanes, narrow, precision_scalar};
  
  impl<'a> Renderer<'a> {
-@@ -217,7 +217,10 @@ impl<'a> Renderer<'a> {
+     pub(super) fn value(
+@@ -164,6 +165,16 @@ impl<'a> Renderer<'a> {
+                 format!("{name}.{}", suffix(positions))
+             }
+         };
++        // Reading the bits of a 16 bit integer local needs its full width.
++        let selected = match self.web_precision(web, holder) {
++            Some(MinPrecision::Sint16 | MinPrecision::Uint16)
++                if normalize(holder) != normalize(wanted) =>
++            {
++                let lanes = width_text(u8::try_from(positions.len()).unwrap_or(4));
++                format!("({}{lanes}){selected}", scalar_keyword(holder))
++            }
++            _ => selected,
++        };
+         let value = Rendered::atom(selected, holder);
+         Ok(Rendered::atom(value.cast(wanted), wanted))
+     }
+@@ -183,6 +194,15 @@ impl<'a> Renderer<'a> {
+             shape.scalar
+         };
+         match operator {
++            RtlOp::Narrow(precision) => {
++                let wanted = if shape.scalar == ScalarType::Bits {
++                    precision_scalar(*precision).unwrap_or(context)
++                } else {
++                    shape.scalar
++                };
++                let value = self.value(&inner[0], reads, wanted)?;
++                Ok(narrow(value, *precision, shape.lanes))
++            }
+             RtlOp::Neg => {
+                 let value = self.value(&inner[0], reads, context)?;
+                 let scalar = value.scalar;
+@@ -217,7 +237,10 @@ impl<'a> Renderer<'a> {
                  } else {
                      ScalarType::F32
                  };
@@ -3776,7 +4297,7 @@ index a370bd9..1fafb85 100644
                      "vertices"
                  } else {
                      "patch"
-@@ -243,6 +246,9 @@ impl<'a> Renderer<'a> {
+@@ -243,6 +266,9 @@ impl<'a> Renderer<'a> {
                  let value = Rendered::atom(selected, ScalarType::F32);
                  Ok(Rendered::atom(value.cast(produced), produced))
              }
@@ -3786,7 +4307,30 @@ index a370bd9..1fafb85 100644
              RtlOp::LoadMem(reference) => {
                  let address = inner.first();
                  let place = self.memory(reference, address, reads)?;
-@@ -312,7 +318,15 @@ impl<'a> Renderer<'a> {
+@@ -254,7 +280,10 @@ impl<'a> Renderer<'a> {
+                 let value = Rendered::atom(selected, holder);
+                 Ok(Rendered::atom(value.cast(produced), produced))
+             }
+-            RtlOp::Alu(head) => self.alu(head, inner, shape, produced, reads),
++            RtlOp::Alu(head) => {
++                let value = self.alu(head, inner, shape, produced, reads)?;
++                Ok(narrow(value, head.precision, shape.lanes))
++            }
+         }
+     }
+ 
+@@ -281,7 +310,10 @@ impl<'a> Renderer<'a> {
+                 let expr = inner
+                     .get($index)
+                     .ok_or_else(|| Unsupported(format!("missing operand {}", $index)))?;
++                // The operation's precision comes from the types it is
++                // written with, so its operands are converted as well.
+                 self.value(expr, reads, operand_context)
++                    .map(|value| narrow(value, head.precision, lanes(expr)))
+             }};
+         }
+         let rendered = match opcode {
+@@ -312,7 +344,15 @@ impl<'a> Renderer<'a> {
              Opcode::Add | Opcode::Iadd => binary(&arg!(0)?, "+", &arg!(1)?, produced),
              Opcode::Mul => binary(&arg!(0)?, "*", &arg!(1)?, produced),
              Opcode::Div => binary(&arg!(0)?, "/", &arg!(1)?, produced),
@@ -3803,7 +4347,7 @@ index a370bd9..1fafb85 100644
                  let a = arg!(0)?.wrapped();
                  let b = arg!(1)?.wrapped();
                  let c = arg!(2)?.wrapped();
-@@ -421,13 +435,115 @@ impl<'a> Renderer<'a> {
+@@ -421,13 +461,115 @@ impl<'a> Renderer<'a> {
                  let symbol = if head.dest_position == 1 { "%" } else { "/" };
                  binary(&arg!(0)?, symbol, &arg!(1)?, produced)
              }
@@ -3816,7 +4360,7 @@ index a370bd9..1fafb85 100644
 +                    return Err(Unsupported("high multiply half".into()));
 +                }
 +                binary(&arg!(0)?, "*", &arg!(1)?, produced)
-+            }
+             }
 +            Opcode::Ubfe | Opcode::Ibfe => {
 +                // Bitfield extract with width w and offset o (both & 31):
 +                // a zero width yields 0; a field reaching bit 31 is the
@@ -3835,7 +4379,7 @@ index a370bd9..1fafb85 100644
 +                    ),
 +                    produced,
 +                )
-             }
++            }
 +            Opcode::Sample
 +            | Opcode::SampleL
 +            | Opcode::SampleB
@@ -3922,7 +4466,7 @@ index a370bd9..1fafb85 100644
              other => {
                  return Err(Unsupported(format!("opcode {}", other.name())));
              }
-@@ -442,6 +558,37 @@ impl<'a> Renderer<'a> {
+@@ -442,6 +584,37 @@ impl<'a> Renderer<'a> {
          }
      }
  
@@ -3960,7 +4504,7 @@ index a370bd9..1fafb85 100644
      pub(super) fn sample(
          &self,
          head: &AluHead,
-@@ -459,25 +606,84 @@ impl<'a> Renderer<'a> {
+@@ -459,25 +632,84 @@ impl<'a> Renderer<'a> {
          let sampler = self.sampler_name(sampler.register.index);
          let dimensions = inner[0].shape().lanes.min(3);
          let offsets = texel_offsets(head, usize::from(dimensions));
@@ -4055,7 +4599,7 @@ index a370bd9..1fafb85 100644
      }
  
      pub(super) fn texel_load(
-@@ -545,15 +751,35 @@ impl<'a> Renderer<'a> {
+@@ -545,15 +777,35 @@ impl<'a> Renderer<'a> {
              .value(&inner[0], reads, ScalarType::F32)?
              .cast_bare(ScalarType::F32);
          let channel = sampler.lanes.first().copied().unwrap_or(0);
@@ -4093,7 +4637,7 @@ index a370bd9..1fafb85 100644
              self.texture_name(resource.register.index),
              self.sampler_name(sampler.register.index)
          );
-@@ -563,6 +789,63 @@ impl<'a> Renderer<'a> {
+@@ -563,6 +815,63 @@ impl<'a> Renderer<'a> {
          ))
      }
  
@@ -4157,7 +4701,7 @@ index a370bd9..1fafb85 100644
      /// Renders one `ld_structured` element read: per result lane, one
      /// dword of the element at the byte offset, selected by the resource
      /// swizzle.
-@@ -579,22 +862,40 @@ impl<'a> Renderer<'a> {
+@@ -579,22 +888,40 @@ impl<'a> Renderer<'a> {
          let element = self
              .value(&inner[0], reads, ScalarType::U32)?
              .cast(ScalarType::U32);
@@ -4208,7 +4752,7 @@ index a370bd9..1fafb85 100644
              })
              .collect();
          Ok(Rendered::atom(
-@@ -620,19 +921,35 @@ impl<'a> Renderer<'a> {
+@@ -620,19 +947,35 @@ impl<'a> Renderer<'a> {
          let [resource] = head.bindings.as_slice() else {
              return Err(Unsupported("resinfo without a resource".into()));
          };
@@ -4248,7 +4792,7 @@ index a370bd9..1fafb85 100644
              "texture3d" | "texture2darray" | "texturecubearray" => {
                  ("rw, rh, rd, rm", [true, true, true, true])
              }
-@@ -675,13 +992,214 @@ impl<'a> Renderer<'a> {
+@@ -675,13 +1018,214 @@ impl<'a> Renderer<'a> {
          self.indent += 1;
          self.line("uint rw, rh, rd, rm;");
          self.line("rd = 0; rw = 0; rh = 0; rm = 0;");

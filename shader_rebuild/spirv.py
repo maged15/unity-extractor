@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import re
 import struct
+from dataclasses import replace
 
 import smolv
 from naming import _sampler_name
-from cross import AXES, COORDS, E, T, Port, Resource, Unsupported, Writer, num
+from cross import AXES, COORDS, E, T, Port, Resource, Unsupported, Writer, lowered, num
 
 SEMANTICS = ['POSITION0', 'NORMAL0', 'TANGENT0', 'COLOR0', *(f'TEXCOORD{i}' for i in range(8)), 'BLENDWEIGHT0', 'BLENDINDICES0']       # UnityEngine.Rendering.VertexAttribute
 VOID = T('void', 1, (), 'void')
@@ -248,7 +249,7 @@ class Vulkan(Writer):
         order = self.order[i] = []
         for k, m in enumerate(self.types[i][1]):
             off = self.fields[i][k][35][0]
-            t = self.typed(m)
+            t = self.relaxed(self.typed(m), i, k)
             p = known.get(off + base)
             name = p['name'] if p else inner[off]['name'] if off in inner else f'_unused_{off}'
             if t.kind == 'struct':
@@ -275,6 +276,7 @@ class Vulkan(Writer):
             if not name:
                 raise Unsupported(f'unnamed texture {where}')
             t.info['plain'] = name
+            t = self.relaxed(t, i)
             self.texture(name, t)
             self.val[i] = E(name, t)
         elif t.kind == 'sampler':
@@ -311,6 +313,7 @@ class Vulkan(Writer):
             self.resources[name] = Resource(name, 'shared', f'groupshared {t.text} {name}{"".join(f"[{x}]" for x in t.dims)};')
             self.val[i] = E(name, t)
         elif place == 6:
+            t = self.relaxed(t, i)
             name = self.fresh(t)
             if len(a) > 3 and self.val[a[3]].special[:1] == ('list',):
                 self.lines.append(f'static const {t.text} {name}{"".join(f"[{x}]" for x in t.dims)} = {self.val[a[3]].text};')
@@ -319,6 +322,11 @@ class Vulkan(Writer):
             self.val[i] = E(name, t)
         else:
             raise Unsupported(f'variable in storage {place}')
+
+    def relaxed(self, t, i, member=None):
+        """`t` at the reduced precision that RelaxedPrecision (decoration 0) asks of `i` or of its member."""
+        marks = self.decor.get(i, {}) if member is None else self.fields.get(i, {}).get(member, {})
+        return lowered(t, ('mediump',)) if 0 in marks else t
 
     def fresh(self, t):
         self.count_names += 1
@@ -371,6 +379,7 @@ class Vulkan(Writer):
         if d.get(31, [0])[0]:
             raise Unsupported('packed varyings')
         at = d[30][0]
+        t = self.relaxed(t, i)
         if self.stage == 'fragment' and out:
             sem = f'SV_Target{at}'
         elif self.stage == 'vertex' and not out:
@@ -406,7 +415,7 @@ class Vulkan(Writer):
         for b, body in self.blocks.items():
             for op, a in body:
                 if op == 245:
-                    t = self.typed(a[0])
+                    t = self.relaxed(self.typed(a[0]), a[1])
                     name = self.fresh(t)
                     self.local.append((name, t))
                     self.val[a[1]] = E(name, t)
@@ -585,9 +594,10 @@ class Vulkan(Writer):
         if e.t.kind != 'num' or e.t.info.get('place') is not None:
             return
         name = self.fresh(e.t)
-        self.local.append((name, T(e.t.base, e.t.n, e.t.dims)))
+        t = self.relaxed(T(e.t.base, e.t.n, e.t.dims), i)
+        self.local.append((name, t))
         self.out(f'{name} = {e.text};')
-        self.val[i] = E(name, e.t)
+        self.val[i] = E(name, replace(e.t, low=t.low))
         self.reads[i] = set()
         self.pending.pop(i, None)
 
@@ -609,19 +619,23 @@ class Vulkan(Writer):
     def swizzle(self, e, idx):
         s = ''.join(AXES[k] for k in idx)
         if e.t.n == 1:
-            return e if len(s) == 1 else E(f'{e.p}.{"x" * len(s)}', num(e.t.base, len(s)))
+            return e if len(s) == 1 else E(f'{e.p}.{"x" * len(s)}', replace(num(e.t.base, len(s)), low=e.t.low))
         if s == AXES[:e.t.n]:
             return e
         m = re.fullmatch(r'(.*\w)\.([xyzw]{2,4})', e.text) if e.atom else None
         if m and len(m[2]) == e.t.n:
-            return E(f'{m[1]}.{"".join(m[2][AXES.index(c)] for c in s)}', num(e.t.base, len(s)))
-        return E(f'{e.p}.{s}', num(e.t.base, len(s)))
+            return E(f'{m[1]}.{"".join(m[2][AXES.index(c)] for c in s)}', replace(num(e.t.base, len(s)), low=e.t.low))
+        return E(f'{e.p}.{s}', replace(num(e.t.base, len(s)), low=e.t.low))
 
     def cast(self, e, base):
         if e.t.base == base:
             return e
         if re.fullmatch(r'\d+u?', e.text):
             return E(e.text.rstrip('u') + ('u' if base == 'uint' else ''), num(base))
+        if e.t.low and e.t.base != 'float':             # `asint` takes no 16 bit integers: widen, which keeps the value
+            wide = num('uint' if e.t.base == 'uint' else 'int', e.t.n)
+            e = E(f'({wide.text}){e.p}', wide, False)
+            return self.cast(e, base)
         return E(f'as{base}({e.text})', num(base, e.t.n))
 
     def pointer(self, i, a):
@@ -659,7 +673,7 @@ class Vulkan(Writer):
         if op in (8, 317, 0):
             return
         if op == 59:
-            t = self.typed(a[0])
+            t = self.relaxed(self.typed(a[0]), a[1])
             st = self.stores.get(a[1], [])
             name = self.fresh(t)
             only = [x for x in st if x[0] == 62]
@@ -692,7 +706,7 @@ class Vulkan(Writer):
                 raise Unsupported('whole struct or array read')
             if e.t.info.get('buffer'):
                 self.seen.add('memory')
-            return self.give(a[1], E(e.text, num(t.base, t.n), e.atom), simple=bool(re.fullmatch(r'[\w.]+(\[\d+\])?(\.[\w.]+)?', e.text)))
+            return self.give(a[1], E(e.text, replace(num(t.base, t.n), low=e.t.low), e.atom), simple=bool(re.fullmatch(r'[\w.]+(\[\d+\])?(\.[\w.]+)?', e.text)))
         if op == 57:
             name, t = self.functions[a[2]]
             args = []

@@ -9,7 +9,8 @@ Anything outside that style raises Unsupported; the shader then keeps its proper
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+import struct
+from dataclasses import dataclass, field, replace
 
 TOKEN = re.compile(r'\s+|//[^\n]*|/\*.*?\*/|(?P<num>0[xX][0-9a-fA-F]+[uU]?|(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?[uUfFhH]?)|(?P<id>[A-Za-z_][\w]*(?:::[A-Za-z_]\w*)*)|(?P<op>\[\[|\]\]|<<=|>>=|\+\+|--|&&|\|\||<<|>>|[-+*/%&|^<>=!]=|[-+*/%&|^<>=!~?:;,.(){}\[\]])', re.S)
 BINARY = [('||',), ('&&',), ('|',), ('^',), ('&',), ('==', '!='), ('<', '>', '<=', '>='), ('<<', '>>'), ('+', '-'), ('*', '/', '%')]
@@ -44,10 +45,11 @@ class T:
     dims: tuple = ()
     kind: str = 'num'               # num, struct, tex, sampler, void
     info: dict = field(default_factory=dict)
+    low: str = field(default='', compare=False)         # `min16float` and kin: what is declared and converted to
 
     @property
     def text(self):
-        return self.base + (str(self.n) if self.n > 1 else '')
+        return (self.low or self.base) + (str(self.n) if self.n > 1 else '')
 
 
 @dataclass
@@ -66,6 +68,57 @@ def num(base, n=1):
     return T(base, n)
 
 
+# What each language calls reduced precision, and the HLSL type that compiles to it again.
+QUALIFIED = {('mediump', 'float'): 'min16float', ('mediump', 'int'): 'min16int', ('mediump', 'uint'): 'min16uint',
+             ('lowp', 'float'): 'min10float', ('lowp', 'int'): 'min16int', ('lowp', 'uint'): 'min16uint'}
+NARROW = {'half': 'min16float', 'short': 'min16int', 'ushort': 'min16uint'}
+
+
+def half_holds(text):
+    """Whether a literal is the same number at 16 bits."""
+    try:
+        v = float(text.rstrip('u'))
+        return struct.unpack('<e', struct.pack('<e', v))[0] == v
+    except (ValueError, OverflowError):
+        return False
+
+
+def inherited(to, args):
+    """A GLSL constructor has the precision of what goes into it: the HLSL one must say so, or it converts up."""
+    named = [a for a in args if not LITERAL.fullmatch(a.text)]
+    low = QUALIFIED.get(('mediump', to.base))
+    if low and named and all(a.t.low for a in named) and all(half_holds(a.text) for a in args if a not in named):
+        return replace(to, low=low)
+    return to
+
+
+def constant(e):
+    """Whether an operand is made of literals that keep their value at 16 bits."""
+    m = re.fullmatch(r'(?:(?:float|int|uint)[234])?\((.*)\)', e.text)
+    return all(LITERAL.fullmatch(x) and half_holds(x) for x in (m[1].split(', ') if m else [e.text]))
+
+
+def matched(a, b):
+    """Two operands and the precision of their operation. A constant takes the other side's: `float3(..)` is full."""
+    low = a.t.low or b.t.low
+    if not low or not all(x.t.low or constant(x) for x in (a, b)):
+        return a, b, ''
+    a, b = (x if x.t.low or LITERAL.fullmatch(x.text) else E(f'min16{x.text}', replace(x.t, low=low), x.atom) for x in (a, b))
+    return a, b, low
+
+
+LITERAL = re.compile(r'-?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?u?')
+
+
+def lowered(t, words):
+    """`t` with the precision that a GLSL declaration's qualifiers give it."""
+    for word in words:
+        low = QUALIFIED.get((word, t.info['base'] if t.kind == 'tex' else t.base))
+        if low:
+            return replace(t, info={**t.info, 'low': low}) if t.kind == 'tex' else replace(t, low=low) if t.kind == 'num' else t
+    return t
+
+
 def number_type(word):
     """T of a scalar, vector or matrix type name in either language, or None."""
     m = re.fullmatch(r'(b|i|u|d)?vec([234])', word)
@@ -73,7 +126,8 @@ def number_type(word):
         return num({None: 'float', 'b': 'bool', 'i': 'int', 'u': 'uint'}.get(m[1], 'float'), int(m[2]))
     m = re.fullmatch(r'(float|int|uint|bool|half|short|ushort)([234])?', word)
     if m:
-        return num({'short': 'int', 'ushort': 'uint'}.get(m[1], m[1]), int(m[2] or 1))
+        t = num({'short': 'int', 'ushort': 'uint'}.get(m[1], m[1]), int(m[2] or 1))
+        return replace(t, low=NARROW[m[1]]) if m[1] in NARROW else t
     return None
 
 
@@ -174,6 +228,8 @@ class Port:
 class Program:
     """One stage's text, translated. `hlsl(entry)` gives the file."""
 
+    inherits = False
+
     def __init__(self, text, stage, defines=None):
         self.stage = stage
         self.tok = tokens(preprocess(text, defines or {}))
@@ -257,7 +313,7 @@ class Program:
         if m:
             rows, cols = int(m[1]), int(m[2])
             count = t.dims[0] // cols if t.dims else 1
-            return f'{t.base}{rows}x{cols} {m[3]}' + (f'[{count}]' if count > 1 else ''), m[3]
+            return f'{t.low or t.base}{rows}x{cols} {m[3]}' + (f'[{count}]' if count > 1 else ''), m[3]
         return f'{t.text} {name}' + ''.join(f'[{d}]' for d in t.dims), name
 
     # ---- expressions
@@ -280,7 +336,8 @@ class Program:
             b = self.binary(level + 1)
             n = max(a.t.n, b.t.n)
             base = 'bool' if op in ('==', '!=', '<', '>', '<=', '>=', '&&', '||') else a.t.base
-            a = E(f'{a.p} {op} {b.p}', num(base, n), False)
+            a, b, low = matched(a, b) if self.inherits else (a, b, '')
+            a = E(f'{a.p} {op} {b.p}', replace(num(base, n), low='' if base == 'bool' else low), False)
         return a
 
     def unary(self):
@@ -323,7 +380,10 @@ class Program:
         if t and (t[0].isdigit() or t[0] == '.'):
             low = t.lower()
             if low.startswith('0x'):
-                return E(low, num('uint' if low.endswith('u') else 'int'))
+                if low.endswith('u'):
+                    return E(low, num('uint'))
+                v = int(low, 16)                        # HLSL reads a hexadecimal literal as unsigned: Metal's `0x3<i` must not
+                return E(str(v), num('int')) if v < 1 << 31 else E(f'int({low})', num('int'))
             if low.endswith('u'):
                 return E(low, num('uint'))
             if re.search(r'[.e]', low) or low[-1] in 'fh':
@@ -360,9 +420,10 @@ class Program:
         return v
 
     def built(self, to, args):
+        to = inherited(to, args) if self.inherits else to
         if len(args) == 1:
             a = args[0]
-            if a.t.base == to.base and a.t.n == to.n:
+            if a.t.base == to.base and a.t.n == to.n and (self.inherits or a.t.low == to.low):    # Metal's `int(short)` widens
                 return a
             return E(f'({to.text}){a.p}', to, False)
         have = 0
@@ -433,7 +494,7 @@ class Program:
             self.need('(')
             return self.method(e, name, self.args())
         if e.t.kind == 'num' and not e.t.dims and re.fullmatch('[xyzw]{1,4}|[rgba]{1,4}', name):
-            return E(f'{e.p}.{name}', num(e.t.base, len(name)))
+            return E(f'{e.p}.{name}', replace(num(e.t.base, len(name)), low=e.t.low))
         raise Unsupported(f'.{name} of {e.text}')
 
     def value(self, text, name, t):
@@ -454,7 +515,8 @@ class Program:
             return E(f'({a[0].p} {COMPARED[name]} {a[1].p})', num('bool', a[0].t.n))
         if name in BITS:
             to, base = BITS[name]
-            return E(f'{to}({a[0].text})', num(base, a[0].t.n))
+            wide = f'(int{a[0].t.n if a[0].t.n > 1 else ""}){a[0].p}' if a[0].t.low and a[0].t.base != 'float' else a[0].text     # `asfloat` takes no 16 bit integers
+            return E(f'{to}({wide})', num(base, a[0].t.n))
         if name in ('dot', 'length', 'distance'):
             return E(f'{name}({", ".join(x.text for x in a)})', num(a[0].t.base))
         if name in ('any', 'all'):
@@ -493,7 +555,7 @@ class Program:
 
     # ---- texture calls shared by both languages
     def cut(self, e, a, b):
-        return E(f'{e.p}.{AXES[a:b]}', num(e.t.base, b - a)) if e.t.n != b - a else e
+        return E(f'{e.p}.{AXES[a:b]}', replace(num(e.t.base, b - a), low=e.t.low)) if e.t.n != b - a else e
 
     def sampler_for(self, tex, compare=False):
         name = f'sampler{tex}'
@@ -502,12 +564,13 @@ class Program:
 
     def tex_call(self, how, e, sampler, uv, extra=(), n=4, method=None):
         args = [x for x in (sampler, uv.text, *(x.text for x in extra)) if x]
-        return E(f'{e.text}.{method or how}({", ".join(args)})', num(e.t.info.get('base', 'float'), 1 if e.t.info.get('single') and not how.startswith('Gather') else n))
+        got = num(e.t.info.get('base', 'float'), 1 if e.t.info.get('single') and not how.startswith('Gather') else n)
+        return E(f'{e.text}.{method or how}({", ".join(args)})', replace(got, low=e.t.info.get('low') or ''))
 
     def size_helper(self, e, lod):
         i = e.t.info
         shape = ('Texture2DMS' if i['ms'] else 'Texture' + i['dim']) + ('Array' if i['array'] else '')
-        kind = f'RW{shape}<{self.item(i)}>' if i['image'] else 'Buffer<float4>' if i['dim'] == 'Buffer' else f'{shape}<{i["base"]}{"" if i.get("single") else 4}>'
+        kind = f'RW{shape}<{self.item(i)}>' if i['image'] else 'Buffer<float4>' if i['dim'] == 'Buffer' else f'{shape}<{i.get("low") or i["base"]}{"" if i.get("single") else 4}>'
         n = (2 if i['dim'] == 'Cube' else COORDS[i['dim']]) + i['array']
         v = ', '.join('whde'[k] for k in range(n))
         levels = not (i['ms'] or i['image'] or i['dim'] == 'Buffer')
@@ -653,14 +716,15 @@ class Program:
             return ''
         if not self.declares():
             return self.assignment()
-        constant = False
+        words = []
         while self.peek() in SKIP:
-            constant |= self.next() == 'const'
-        t = self.type_of(self.next())
+            words.append(self.next())
+        constant = 'const' in words
+        t = lowered(self.type_of(self.next()), words)
         out = []
         while True:
             name = self.next()
-            u = T(t.base, t.n, self.dims(), t.kind, t.info)
+            u = replace(t, dims=self.dims())
             if self.stage_struct(name, u):
                 return ''
             decl = name + ''.join(f'[{d}]' for d in u.dims)
@@ -822,7 +886,7 @@ class Writer(Program):
         if i['image']:
             text = f'RW{"Buffer" if i["dim"] == "Buffer" else shape}<{self.item(i)}> {name};'
         else:
-            text = f'{"Buffer" if i["dim"] == "Buffer" else shape}<{i["base"]}{"" if i.get("single") else 4}> {name};'
+            text = f'{"Buffer" if i["dim"] == "Buffer" else shape}<{i.get("low") or i["base"]}{"" if i.get("single") else 4}> {name};'
         self.resources[name] = Resource(name, 'tex', text, i['image'])
 
     def compared(self, e, tex, how, uv, ref, offset, n):
@@ -833,6 +897,8 @@ class Writer(Program):
 
 class OpenGL(Writer):
     """One stage of an OpenGL, OpenGL ES 3 or ES 2 program."""
+
+    inherits = True                     # an operation or constructor has the precision of what goes into it
 
     def __init__(self, text, stage, defines=None):
         super().__init__(text, stage, defines)
@@ -915,11 +981,12 @@ class OpenGL(Writer):
             if self.peek() == '(':
                 self.function(t, name)
                 continue
-            u = T(t.base, t.n, before + self.dims(), t.kind, dict(t.info))
+            t = lowered(t, lay)
+            u = replace(t, dims=before + self.dims(), info=dict(t.info))
             self.variable(name, u, place, how, lay)
             while self.take(','):
                 name = self.next()
-                self.variable(name, T(t.base, t.n, self.dims(), t.kind, dict(t.info)), place, how, lay)
+                self.variable(name, replace(t, dims=self.dims(), info=dict(t.info)), place, how, lay)
             self.need(';')
         if 'main' not in self.functions:
             raise Unsupported('no main')
@@ -933,14 +1000,16 @@ class OpenGL(Writer):
         self.need('{')
         fields = {}
         while not self.take('}'):
+            words = []
             while self.peek() in SKIP:
-                self.next()
+                words.append(self.next())
             t = self.type_of(self.next())
             if t is None:
                 raise Unsupported(f'struct {name}')
+            t = lowered(t, words)
             d = self.dims()
             n = self.next()
-            fields[n] = T(t.base, t.n, d + self.dims(), t.kind)
+            fields[n] = replace(t, dims=d + self.dims(), info={})
             self.need(';')
         self.structs[name] = fields
         return fields
@@ -1228,7 +1297,7 @@ class Metal(Writer):
             n = self.next()
             d += self.dims()
             marks = self.attributes()
-            fields[n] = T(t.base, t.n, d, t.kind)
+            fields[n] = replace(t, dims=d, info={})
             if any('flat' in m for m in marks):
                 self.how[n] = 'nointerpolation'
             elif any(m.startswith('centroid') for m in marks):
@@ -1291,7 +1360,7 @@ class Metal(Writer):
             if word.startswith(('texture', 'depth')):
                 inside = self.template()
                 t = self.type_of(word)
-                t.info.update(base=inside[0] if inside[0] != 'half' else 'float', image=any('write' in w for w in inside), single=word.startswith('depth'), plain='', shadow=False)
+                t.info.update(base={'half': 'float', 'short': 'int', 'ushort': 'uint'}.get(inside[0], inside[0]), low=NARROW.get(inside[0]), image=any('write' in w for w in inside), single=word.startswith('depth'), plain='', shadow=False)
             else:
                 t = self.type_of(word)
             if t is None:

@@ -15,6 +15,7 @@ Matrices are column-major, so register `base + k` is column k: component j of it
 """
 from __future__ import annotations
 
+import copy
 import re
 from dataclasses import dataclass
 
@@ -38,6 +39,8 @@ def _hlsl_scalar(kind: str) -> str:
     # A bool uniform is one 32-bit dword Unity writes as 0 or 1; declared `uint` it keeps those
     # bits opaque. Declared `bool`, fxc knows the value is 0/1, folds asfloat(1u) -- a denormal
     # -- to zero, and deletes every test of it (seen on _FLIR_Polarity in the FLIR blits).
+    if kind.startswith('min'):          # `min16float` and kin, set by `_minimum_precision`
+        return kind
     return {'float': 'float', 'half': 'float', 'int': 'int', 'short': 'int', 'uint': 'uint',
             'bool': 'uint'}[kind]
 
@@ -138,8 +141,11 @@ class BufferMap:
 
 def _view(expr: str, p) -> str:
     """`expr`, a field access, reinterpreted as the float bits d3dasm's code reads."""
-    if p is None or _hlsl_scalar(p.kind) == 'float':
+    scalar = 'float' if p is None else _hlsl_scalar(p.kind)
+    if scalar.endswith('float'):
         return expr
+    if scalar.startswith('min'):        # `asfloat` takes no 16 bit integers
+        return f'asfloat(({scalar[5:]}){expr})'
     return f'asfloat({expr})'
 
 
@@ -415,6 +421,37 @@ def _sampler_name(bits: int) -> str:
     return f'sampler_{filt}_{wrap}{compare}{aniso}'
 
 
+_PRECISION = re.compile(r'^// minimum precision: cb(\d+)\[(\d+)\]\.([xyzw]) (min\w+)\n', re.M)
+
+
+def _minimum_precision(maps: dict, hlsl: str) -> str:
+    """Declare the fields a program reads at a minimum precision with that type, so that it compiles to the same
+    reads. Unity records such a field as a plain float; only the program's operands tell. Returns `hlsl` without
+    d3dasm's notes."""
+    import unity_shader as us
+    notes = {}
+    for slot, register, lane, keyword in _PRECISION.findall(hlsl):
+        notes.setdefault(int(slot), {})[int(register), LANES.index(lane)] = keyword
+    for slot in notes.keys() & maps.keys():
+        buffer = copy.copy(maps[slot].buffer)
+        buffer.params = dict(buffer.params)
+        for name, p in buffer.params.items():
+            first, offset = divmod(p.offset, 16)
+            read = {keyword for (register, lane), keyword in notes[slot].items()
+                    if first <= register < first + p.registers and (p.matrix or p.array or offset // 4 <= lane < offset // 4 + p.cols)}
+            read = {k for k in read if k.endswith('float') == (_hlsl_scalar(p.kind) == 'float')}
+            if read:
+                buffer.params[name] = copy.copy(p)
+                buffer.params[name].kind = min(read)          # `min10float` where both widths are read
+        covered = BufferMap(buffer).lanes
+        for (register, lane), keyword in sorted(notes[slot].items()):
+            if (register, lane) not in covered:               # a field Unity does not record, such as a `min16int`
+                name = _unnamed_name(buffer.name, register, lane)
+                buffer.params[name] = us.Param(name=name, offset=register * 16 + lane * 4, kind=keyword, rows=1, cols=1, array=0, matrix=False)
+        maps[slot] = BufferMap(buffer)
+    return _PRECISION.sub('', hlsl)
+
+
 def buffer_declarations(buffer, slot: int, unnamed: set) -> list[str]:
     params = sorted(buffer.params.values(), key=lambda p: p.offset)
     extra = [(r * 16 + lane * 4, _unnamed_name(buffer.name, r, lane)) for r, lane in sorted(unnamed)]
@@ -456,6 +493,10 @@ def _globals(params, extra) -> list[str]:
     """
     fields = [(p.offset, _field_decl(p) + ';', _size(p), bool(p.array or p.matrix)) for p in params]
     fields += [(offset, f'float {name};', 4, False) for offset, name in extra]
+    # fxc does not put full and minimum precision into one register: the padding there is narrow as well
+    narrow = {p.offset // 16 for p in params if p.kind.startswith('min')}
+    def pad(at):
+        return f'{"min16float" if at // 16 in narrow else "float"} _pad{at};'
     fields.sort()
     lines, pos = [], 0
     for offset, decl, size, aligned in fields:
@@ -465,14 +506,14 @@ def _globals(params, extra) -> list[str]:
             if offset % 16:
                 raise NamingError('$Globals: array or matrix off a register boundary')
             while pos % 16 and pos < offset:
-                lines.append(f'float _pad{pos};')
+                lines.append(pad(pos))
                 pos += 4
             while pos < offset:
                 lines.append(f'float4 _pad{pos}x4;')           # another name than the scalar: the programs of a pass share their globals
                 pos += 16
         else:
             while pos < offset:
-                lines.append(f'float _pad{pos};')
+                lines.append(pad(pos))
                 pos += 4
         lines.append(decl)
         pos = offset + size
@@ -506,6 +547,7 @@ def name_program(hlsl: str, params) -> tuple[str, dict]:
         first = False
         return keep
 
+    hlsl = _minimum_precision(maps, hlsl)
     text = _DECL_CB.sub(hold, hlsl)
     unnamed: dict[int, set] = {}
     text = rewrite_reads(text, maps, unnamed)
