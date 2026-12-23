@@ -6,7 +6,6 @@ and [not there yet](README.md#not-there-yet).
 
 ## Being worked on
 
-- The first release: archives for Windows and Linux that need no Python.
 - Il2Cpp (experimental): more methods come back.
 
 ## Next

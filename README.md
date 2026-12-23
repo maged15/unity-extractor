@@ -2,6 +2,7 @@
 
 [![tests](https://github.com/maged15/unity-extractor/actions/workflows/tests.yml/badge.svg)](https://github.com/maged15/unity-extractor/actions/workflows/tests.yml)
 [![licence: MIT](https://img.shields.io/badge/licence-MIT-blue)](LICENSE)
+[![download](https://img.shields.io/github/v/release/maged15/unity-extractor?label=download)](https://github.com/maged15/unity-extractor/releases/latest)
 ![Python 3.11 or newer](https://img.shields.io/badge/python-3.11%2B-blue)
 
 **Turns a built Unity game back into a Unity project you can open, edit and build.** Free, and written in Python.
@@ -17,7 +18,27 @@ again since the fixes that followed, and nobody has played that build. Games bui
 machine code) are experimental. See
 [what has been tested](#what-has-been-tested) and [what is not there yet](#not-there-yet).
 
-## Install and run
+## Download
+
+The archives on the [releases page](https://github.com/maged15/unity-extractor/releases) need no Python. Each is for
+64-bit x86 computers.
+
+- **Windows:** unpack the `.zip` and double-click `unity-extractor.bat`.
+- **Linux:** unpack the `.tar.gz` and run `./unity-extractor.sh`.
+
+Python, ILSpy, the shader decompiler and the Python packages except `fmod_toolkit` are inside. Not inside:
+
+- Recovering the game's code as source still needs a Unity editor or the [.NET SDK](https://dotnet.microsoft.com/download).
+- Most Vorbis sounds need [ffmpeg](https://ffmpeg.org) with libvorbis on your `PATH`.
+- Vorbis sounds that ffmpeg cannot make again need the Python package `fmod_toolkit`. It holds FMOD, which has a licence
+  of its own. `START-HERE.txt` has the command that adds it.
+
+Without one of these the rest still works.
+
+The programs are not signed, so your system may warn you before it runs them. Each archive has a `.sha256` file beside it
+to check the download with. `START-HERE.txt` inside says the rest.
+
+## Run from source
 
 Python 3.11 or newer:
 
@@ -147,7 +168,7 @@ Android and web packages are not supported.
 
 ## Setup
 
-Beside Python and the packages in `requirements.txt` (see [Install and run](#install-and-run)):
+Beside Python and the packages in `requirements.txt` (see [Run from source](#run-from-source)):
 
 | Also needed | For |
 |---|---|
