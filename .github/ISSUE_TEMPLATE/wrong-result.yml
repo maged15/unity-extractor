@@ -1,0 +1,58 @@
+name: Wrong result
+description: The run finishes, but something in the project is not what the game has.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not attach or paste game files or anything taken out of them (pictures of the game's content included), and
+        do not name the game.
+        [What to remove from the report and the output](https://github.com/maged15/unity-extractor/blob/main/CONTRIBUTING.md#report-a-game-that-does-not-recover-without-sending-its-files)
+  - type: input
+    id: unity
+    attributes:
+      label: Unity version of the game
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Mono or Il2Cpp
+      options: [Mono, Il2Cpp, I do not know]
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Your system
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version of the tool
+      description: '"tool" in recovery-report.json, the name of the release archive, or the git commit.'
+    validations:
+      required: true
+  - type: textarea
+    id: wrong
+    attributes:
+      label: What is wrong
+      description: Which kind of thing (scene, prefab, shader, code, ...), what it should be, what it is, and how you checked. Use made-up names.
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Related lines of the report or the output
+      description: With names and paths removed.
+      render: text
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Before you send
+      options:
+        - label: I attached and pasted no game files or extracted content.
+          required: true
+        - label: I own this game.
+          required: true
