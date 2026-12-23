@@ -10,7 +10,7 @@ from pathlib import Path, PurePosixPath
 import project_files as pf
 from package_table import SPACE, TYPE
 from package_versions import order
-from scripts import language
+from scripts import find_editor, hubs, language
 
 # what compilers add by themselves: never part of the comparison, their methods belong to whoever uses them
 MADE = re.compile(r'(^|[./+])\'?<|^<|__JobReflectionRegistrationOutput|^UnitySourceGenerated|\$BurstDirectCall|^Microsoft\.CodeAnalysis\.|'
@@ -586,6 +586,12 @@ def in_player(data):
     return not ('WindowsStandalone64' in exc or inc and 'WindowsStandalone64' not in inc)
 
 
+def installed_editor():
+    """The Data folder of the newest installed editor, for its reference assemblies, or None."""
+    found = [p for root in hubs() if root.is_dir() for p in root.iterdir() if p.is_dir()]
+    return next(filter(None, (find_editor(p.name) for p in sorted(found, key=lambda p: order(p.name), reverse=True))), None)
+
+
 # ---- the whole -----------------------------------------------------------------------------------
 
 class Originals:
@@ -595,6 +601,7 @@ class Originals:
         """code: the scripts.Scripts of the game."""
         self.code, self.result, self.built, self.shipped = code, {}, {}, {}
         self.releases = {Path(s).name: read(s) for s in sources}
+        self.editor = code.editor or installed_editor()
         self.definitions = [d for name, files in self.releases.items() for d in definitions(name, files)]
         self.il2cpp = any(UNREAD.encode('utf-16-le') in p.read_bytes() for p in code.managed.glob('*.dll'))
         self.weavers = {d: d.data.get('references', []) for d in self.definitions if any(re.search(r':\s*ILPostProcessor\b', decode(d.files[p])) for p in d.scripts if p.endswith('.cs'))}
@@ -611,7 +618,7 @@ class Originals:
     def framework_refs(self):
         """The DLLs to compile a release against. A build is cut down to what it uses, the sources are not: an editor's full ones are needed."""
         game = {p.stem: p for p in sorted(self.code.managed.glob('*.dll'))}
-        e = self.code.editor
+        e = self.editor
         if not e:
             return game, False
         standard = not self.code.framework()
@@ -654,7 +661,7 @@ class Originals:
         r = subprocess.run([*code.compiler, '-noconfig', f'@{rsp}'], capture_output=True, text=True, env={**os.environ, 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'})
         if r.returncode or not out.is_file():
             errors = re.findall(r'^.*?error (CS\d+: .*)$', r.stdout, re.M)
-            hint = '' if code.editor else ' (no Unity editor found: compiled against the game\'s cut-down DLLs)'
+            hint = '' if self.editor else ' (no Unity editor found: compiled against the game\'s cut-down DLLs)'
             raise RuntimeError(f'the release does not compile against this game{hint}, {len(errors)} errors, first: {(errors or [(r.stdout + r.stderr).strip()[-200:]])[0][:200]}')
         return out
 
@@ -713,6 +720,8 @@ class Originals:
             woven = generators.get(w)
             wrong, open_, count = differences(self.shipped[a], originals[a], bodies, not self.il2cpp, woven)
             notes = [f'{count["bodies compared"]} method bodies compared']
+            if self.editor and self.editor != code.editor:
+                notes.append(f'the editor of this Unity version is not installed: compiled against the assemblies of {self.editor.parent.parent.name}')
             if count['bodies not recovered']:
                 notes.append(f'{count["bodies not recovered"]} could not be, as the game\'s were not recovered')
             if count['missing methods']:
