@@ -50,8 +50,13 @@ game's code and hierarchies, and are used only when the hash matches.
 
 ## Status
 
-Work in progress. It was developed on **one game**: Unity 2022.3, Mono, Built-in Render Pipeline, Windows x64,
-Addressables. Only there was the recovered project opened, built and compared in Unity itself.
+Work in progress, and not everything below is proven yet:
+
+- **A small game made for testing** (Unity 2022.3) was recovered from nothing, opened and built in Unity, and the result
+  compared with the original.
+- **One large released game** (Unity 2022.3, Mono, Built-in Render Pipeline, Windows x64, Addressables, 166 scenes) is
+  recovered completely, without a reference that leads nowhere. Samples of its scenes and all of its shaders were
+  compared with the shipped ones. **The complete recovered project has not been imported and built in Unity yet.**
 
 The three-way update was tried on a small game made for it, in two versions and with edits of every kind in between; the
 result was opened and built in Unity and compared with the real newer version. Editing in place was used to bring the
