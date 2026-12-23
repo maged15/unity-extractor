@@ -481,7 +481,7 @@ class ThreeWay:
             rel = f.removesuffix('_programs~/') + '.shader'
             p = self.out / rel if (self.out / rel).exists() else self.o.get(rel)
             if p and rel not in self.removed:
-                out.update(str(Path(rel).parent / x) for x in re.findall(r'#include "([^"]*_programs~/[^"]+)"', p.read_text(encoding='utf-8', errors='replace')))
+                out.update((Path(rel).parent / x).as_posix() for x in re.findall(r'#include "([^"]*_programs~/[^"]+)"', p.read_text(encoding='utf-8', errors='replace')))
         return out
 
     def check(self):

@@ -1,0 +1,110 @@
+"""More checks that need no game. Everything here is made up on the spot. Belongs in tests/."""
+import struct, sys, tempfile, unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(ROOT), str(ROOT / 'shader_rebuild'), str(ROOT / 'il2cpp')]
+import animation_clips, project_text, restore_burst, smolv, unpack  # noqa: E401,E402
+import assembly  # noqa: E402
+
+
+def unity_fs(files):
+    """An uncompressed UnityFS archive (format 6) of {name: bytes}, all in one block."""
+    body = b''.join(files.values())
+    table = bytes(16) + struct.pack('>I', 1) + struct.pack('>IIH', len(body), len(body), 0) + struct.pack('>I', len(files))
+    at = 0
+    for name, data in files.items():
+        table += struct.pack('>qqI', at, len(data), 4) + name.encode() + b'\0'
+        at += len(data)
+    head = b'UnityFS\0' + struct.pack('>I', 6) + b'5.x.x\0' + b'2022.3.0f1\0'
+    size = len(head) + 20 + len(table) + len(body)
+    return head + struct.pack('>qIII', size, len(table), len(table), 0) + table + body
+
+
+class GameFolders(unittest.TestCase):
+    def test_a_packed_build_is_unpacked_beside_its_other_files(self):
+        files = {'globalgamemanagers': b'G' * 40, 'Resources/unity_builtin_extra': b'R' * 7}
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d, 'game', 'Invented_Data')
+            data.mkdir(parents=True)
+            (data / 'data.unity3d').write_bytes(unity_fs(files))
+            (data / 'app.info').write_bytes(b'nobody\nInvented')
+            self.assertEqual(unpack.data_dir(Path(d, 'game')), data)
+            got = unpack.loose(Path(d, 'game'), Path(d, 'work')) / 'Invented_Data'
+            self.assertEqual({n: (got / n).read_bytes() for n in files}, files)
+            self.assertEqual((got / 'app.info').read_bytes(), b'nobody\nInvented')
+
+    def test_an_archive_cannot_write_outside_its_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            a, to = Path(d, 'data.unity3d'), Path(d, 'to')
+            to.mkdir()
+            a.write_bytes(unity_fs({'../outside': b'x'}))
+            with self.assertRaisesRegex(ValueError, 'unsafe name'):
+                unpack.archive(a, to)
+            self.assertFalse(Path(d, 'outside').exists())
+
+
+class TextAssets(unittest.TestCase):
+    def test_objects_are_read_and_written_back_byte_for_byte(self):
+        data = (b'%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n'
+                b'--- !u!1 &5\nGameObject:\n  m_Name: \'It\'\'s: here\'\n  m_Component:\n  - component: {fileID: 6}\n  m_Layer: 0\n'
+                b'--- !u!4 &-7 stripped\nTransform:\n  m_Children: []\n')
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d, 'a.prefab')
+            p.write_bytes(data)
+            a = project_text.Asset(p)
+        self.assertEqual((a.order, a.kind, a.bytes()), ([5, -7], {5: 1, -7: 4}, data))
+        self.assertEqual(a.tree(5), {'m_Name': "It's: here", 'm_Component': [{'component': {'fileID': '6'}}], 'm_Layer': '0'})
+
+
+class Curves(unittest.TestCase):
+    def clip(self, constants):
+        muscle = {'m_StopTime': 1.0, 'm_Clip': {'data': {
+            'm_StreamedClip': {'data': [], 'curveCount': 0},
+            'm_DenseClip': {'m_CurveCount': 1, 'm_FrameCount': 3, 'm_SampleRate': 2.0, 'm_BeginTime': 0.0, 'm_SampleArray': [0.0, 1.0, 3.0]},
+            'm_ConstantClip': {'data': constants}}}}
+        bound = [{'typeID': 95, 'attribute': 7}, {'typeID': 4, 'attribute': 1}]
+        return {'m_MuscleClip': muscle, 'm_ClipBindingConstant': {'genericBindings': bound}}
+
+    def test_sampled_and_constant_curves_become_keys(self):
+        got = animation_clips.curves(self.clip([4.0, 5.0, 6.0]))
+        self.assertEqual([axis for _, axis, _ in got], [None, 0, 1, 2])
+        self.assertEqual(got[0][2], [(0.0, 0.0, 2.0, 2.0), (0.5, 1.0, 2.0, 4.0), (1.0, 3.0, 4.0, 4.0)])
+        self.assertEqual(got[2][2], [(0.0, 5.0, 0.0, 0.0), (1.0, 5.0, 0.0, 0.0)])
+
+    def test_curves_left_over_are_refused(self):
+        with self.assertRaisesRegex(ValueError, '4 curves bound, 5 stored'):
+            animation_clips.curves(self.clip([4.0, 5.0, 6.0, 7.0]))
+
+
+class Burst(unittest.TestCase):
+    def test_the_body_goes_back_into_its_method(self):
+        source = ('class Sum\n{\n'
+                  '\tpublic static int Add(int a, int b)\n\t{\n\t\treturn Add_0AF_0024BurstDirectCall.Invoke(a, b);\n\t}\n'
+                  '\t[BurstCompile]\n\tinternal static int Add_0024BurstManaged(int a, int b)\n\t{\n\t\treturn a + b;\n\t}\n'
+                  '\tinternal static class Add_0AF_0024BurstDirectCall\n\t{\n\t}\n}\n')
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d, 'Sum.cs')
+            p.write_text(source, encoding='utf-8')
+            self.assertEqual(restore_burst.restore(d), ['Sum.cs: Add'])
+            self.assertEqual(p.read_text(encoding='utf-8'), 'class Sum\n{\n\tpublic static int Add(int a, int b)\n\t{\n\t\treturn a + b;\n\t}\n}\n')
+
+
+class VulkanPrograms(unittest.TestCase):
+    def test_a_packed_program_of_one_instruction(self):
+        words = [0x07230203, 0x10000, 8, 1, 0, 2 << 16 | 17, 1]                  # OpCapability Shader
+        packed = struct.pack('<6I', smolv.MAGIC, 0x10000, 8, 1, 0, 4 * len(words)) + b'\x91\x02\x01'
+        self.assertEqual(smolv.programs(b'junk' + packed), [words])
+        with self.assertRaisesRegex(ValueError, 'another length'):
+            smolv.decode(packed[:20] + struct.pack('<I', 4 * len(words) - 4) + packed[24:])
+
+
+class CompressedNumbers(unittest.TestCase):
+    def test_sizes_and_values_at_every_border(self):
+        for n, size in (0, 1), (0x7f, 1), (0x80, 2), (0x3fff, 2), (0x4000, 4), (0x1fffffff, 4):
+            b = assembly.packed(n)
+            self.assertEqual((len(b), assembly.unpack(b, 0)), (size, (n, size)), hex(n))
+
+
+if __name__ == '__main__':
+    unittest.main()

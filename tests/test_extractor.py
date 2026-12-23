@@ -100,13 +100,16 @@ def bank(packets, channels, rate, samples, setup):
     return struct.pack('<4s6I', b'FSB5', 1, 1, len(head), 0, len(body), 15) + bytes(60 - 28) + head + body
 
 
-@unittest.skipUnless(shutil.which('ffmpeg'), 'ffmpeg is not installed')
+needs_ffmpeg = unittest.skipUnless(shutil.which('ffmpeg'), 'ffmpeg is not installed')
+
+
 class Sound(unittest.TestCase):
     def sound(self, path):
         r = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(path), '-f', 's16le', '-'], capture_output=True)
         self.assertEqual(r.stderr, b'')
         return r.stdout
 
+    @needs_ffmpeg
     def test_vorbis_goes_back_unchanged(self):
         with tempfile.TemporaryDirectory() as d:
             for channels, seconds in ((2, 7), (1, 0.3)):
@@ -120,6 +123,7 @@ class Sound(unittest.TestCase):
                 self.assertEqual(self.sound(b), self.sound(a))
                 self.assertGreaterEqual(b.stat().st_size, audio_clips.ROOM * channels * seconds * 0.99)          # or Unity lowers the quality
 
+    @needs_ffmpeg
     def test_checksum_is_the_one_ogg_uses(self):
         with tempfile.TemporaryDirectory() as d:
             a = Path(d, 'a.ogg')

@@ -6,7 +6,7 @@
 Patterns are matched against project paths: "Assets/Units/**", "*.mat", "Assets/Prefab/T72.prefab". Everything the
 chosen assets refer to comes along, to any depth, unless --alone is given. Scripts from Unity packages cannot be part of
 a .unitypackage; the packages needed are listed instead."""
-import argparse, fnmatch, gzip, io, os, re, sys, tarfile, time
+import argparse, fnmatch, gzip, io, os, posixpath, re, sys, tarfile, time
 from pathlib import Path
 
 import project_files
@@ -45,7 +45,7 @@ def references(project, path):
                         found.update(x.decode() for x in re.findall(rb'GUID:([0-9a-f]{32})', f.read()))
     if path.endswith(('.shader', '.compute')):                   # a decompiled shader includes files beside it
         text = (project / path).read_text(errors='replace')
-        found.update(f'path:{os.path.normpath(os.path.join(os.path.dirname(path), i))}' for i in re.findall(r'#include "([^"]+)"', text))
+        found.update(f'path:{posixpath.normpath(posixpath.join(posixpath.dirname(path), i))}' for i in re.findall(r'#include "([^"]+)"', text))
     return found
 
 
