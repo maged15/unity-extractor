@@ -29,13 +29,15 @@ def scene(r, i):
     """Every batched renderer of a scene, with its geometry in the world."""
     side = r.b.side
     sf = side.file(f'level{i}')
-    todo, filters = [], {}
+    todo, filters, unread = [], {}, []
     for pid, o in sf.objects.items():
         t = o.type.name
         if t == 'MeshFilter' and (v := broken.tree(o)):
             filters[v['m_GameObject']['m_PathID']] = (pid, v['m_Mesh'])
-        elif t == 'MeshRenderer' and (v := broken.tree(o)):
-            if v['m_StaticBatchInfo']['subMeshCount']:
+        elif t == 'MeshRenderer':
+            if not (v := broken.tree(o)):
+                unread.append(pid)
+            elif v['m_StaticBatchInfo']['subMeshCount']:
                 todo.append((pid, v['m_GameObject']['m_PathID'], v['m_StaticBatchInfo'], v['m_StaticBatchRoot']['m_PathID']))
     rows, stats, cache = [], collections.Counter(), {}
     sc = sm.Scene(sf) if todo else None
@@ -44,9 +46,8 @@ def scene(r, i):
         t = r.b.target(sf, ptr) if ptr['m_PathID'] else None
         key = (t[1].name, t[2]) if t and t[1] is not None and t[2] in t[1].objects else None
         if key and key not in cache:
-            whole = (t[1].objects[t[2]].peek_name() or '').startswith('Combined Mesh')
-            v = broken.tree(t[1].objects[t[2]]) if whole else None
-            cache[key] = mesh_data(r, t[1], v) if v else None
+            v = broken.tree(t[1].objects[t[2]])
+            cache[key] = mesh_data(r, t[1], v) if v and v['m_Name'].startswith('Combined Mesh') else None
         cm = cache.get(key)
         subs = cm.subs[info['firstSubMesh']:info['firstSubMesh'] + info['subMeshCount']] if cm else ()
         m = sc.matrix(sc.of[go]) if go in sc.of else None
@@ -59,6 +60,15 @@ def scene(r, i):
         lo, hi = sm.span(subs)
         rows.append((i, pid, mf, go, key, None, (info['firstSubMesh'], info['subMeshCount'], lo, hi), (sm.shape_key(subs, lo), len(subs), hi - lo), sm.uv_hash(cm.attr, lo, hi),
                      cm.attr[sm.POSITION][lo:hi, :3].astype('f4'), m, sf.objects[go].read_typetree()['m_Name']))
+    for pid in unread:                       # whether it was batched is not known: what its object draws from stays as it is
+        try:
+            go = sf.objects[pid].parse_monobehaviour_head().m_GameObject.m_PathID            # the head of any component says where it is
+        except Exception:  # noqa: BLE001
+            continue
+        mf, ptr = filters.get(go, (0, {'m_FileID': 0, 'm_PathID': 0}))
+        t = r.b.target(sf, ptr) if ptr['m_PathID'] else None
+        if t and t[1] is not None:
+            rows.append((i, pid, mf, go, (t[1].name, t[2]), 'not readable'))
     side.unload(f'level{i}')
     return rows
 
