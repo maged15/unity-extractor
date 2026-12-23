@@ -102,6 +102,44 @@ class Finally(unittest.TestCase):
         self.assertEqual(b[1].term, ('jump', b[5]))                    # the way out goes on behind the finally block
         self.assertEqual((b[3].term, b[4].term), (('jump', b[4]), ('endfinally',)))
 
+    def merge(self, b, *rows):
+        v = E('phi', {'args': [(q, x) for q, x in rows]}, 64)
+        v.block = b
+        return v
+
+    def test_a_value_the_block_reads_that_differs_by_the_way_there(self):
+        """`x = 1; try { ...; x = 2; } finally { x += 100; }` with the block shared by both ways."""
+        w, t, b = self.method(6)
+        self.call(b[1], 1)
+        b[1].term = b[2].term = ('jump', b[3])
+        saved = self.merge(b[3], (b[1], const(0, 64)), (b[2], self.caught))
+        x = self.merge(b[3], (b[1], const(2, 64)), (b[2], const(1, 64)))
+        self.call(b[3]).a = (0, None, (), (E('add', (x, const(100, 64)), 64),), False)
+        b[3].term = ('if', E('cmp', ('ne', saved, const(0, 64)), 1), b[4], b[5])
+        self.pass_on(w, b[4], saved)
+        b[5].term = ('return', None)
+        self.assertEqual(finals.Finals(w).run(), {})
+        self.assertEqual(b[1].term, ('jump', b[3]))
+
+    def test_ways_that_meet_before_the_block_keep_apart_behind_it(self):
+        """`continue` and the end of a loop body: which way it was is asked after the finally block."""
+        w, t, b = self.method(11)
+        self.call(b[1], 1)
+        b[1].term = ('if', E('param', 1, 1), b[6], b[7])
+        b[6].term = b[7].term = ('jump', b[3])
+        b[3].term = b[2].term = ('jump', b[4])
+        which = self.merge(b[3], (b[6], const(5, 64)), (b[7], const(7, 64)))
+        saved = self.merge(b[4], (b[2], self.caught), (b[3], const(0, 64)))
+        after = self.merge(b[4], (b[2], const(0, 64)), (b[3], which))
+        self.call(b[4])
+        b[4].term = ('if', E('cmp', ('ne', saved, const(0, 64)), 1), b[5], b[8])
+        self.pass_on(w, b[5], saved)
+        b[8].term = ('if', E('cmp', ('eq', after, const(5, 64)), 1), b[9], b[10])
+        b[9].term = b[10].term = ('return', None)
+        self.assertEqual(list(finals.Finals(w).run()), [t])
+        self.assertIs(after.block, b[8])
+        self.assertEqual(after.a['args'], [(b[3], which)])
+
     def test_a_handler_that_only_passes_on_is_dropped(self):
         w, t, b = self.method(4)
         self.call(b[1])

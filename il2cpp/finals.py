@@ -212,20 +212,24 @@ class Finally:
                 todo += [x for _, x in q.a['args']]
         return (got.pop() != 0) == other if len(got) == 1 and None not in got else None
 
-    def same(self, a, b, ca, cb, made):
+    def same(self, a, b, ca, cb, made, seen=None):
         """True when two values, one on the handler's way and one on another, are provably one."""
+        seen = set() if seen is None else seen
         if not isinstance(a, E) or not isinstance(b, E):
             if isinstance(a, (tuple, list)):
-                return isinstance(b, (tuple, list)) and len(a) == len(b) and all(self.same(x, y, ca, cb, made) for x, y in zip(a, b))
+                return isinstance(b, (tuple, list)) and len(a) == len(b) and all(self.same(x, y, ca, cb, made, seen) for x, y in zip(a, b))
             return not isinstance(b, E) and a == b
         a, b = value(a, ca), value(b, cb)
-        if a is b:
-            return True
+        if a is b:                  # one expression of code both ways run still differs where a merge inside it does
+            if a.op in DONE or a.op in ('phi', 'caught') or id(a) in seen:
+                return True
+            seen.add(id(a))
+            return all(self.same(v, v, ca, cb, made, seen) for v in self.w.parts(a))
         if a in made:
             return made[a] is b
         if a.op != b.op or a.w != b.w or a.f != b.f or a.op in DONE or a.op in ('phi', 'caught'):
             return False
-        return a.t == b.t and self.same(a.a, b.a, ca, cb, made)
+        return a.t == b.t and self.same(a.a, b.a, ca, cb, made, seen)
 
     def certain(self, v, at):
         """True when a value cannot be null at a place: it was just made, or something was already done with it."""
@@ -257,7 +261,7 @@ class Finally:
             budget[0] -= 1
             if budget[0] < 0:
                 raise No
-            key = (e.b, e.i, o.b, o.i)
+            key = (e.b, e.i, o.b, o.i, *(frozenset(a.came.items()) for a in (e, o)))     # merges differ by the way there
             if key in seen:
                 return
             seen.add(key)
@@ -348,19 +352,19 @@ class Finally:
         if len({(a.b, a.i) for a in ends}) != 1:
             raise No
         end = ends[0]
-        if len(ends) > 1 and any(not self.agree(end.b, a.came.get(end.b), end.came.get(end.b)) for a in ends):
+        if any(not self.agree(end.b, a.came.get(end.b), end.came.get(end.b)) for a in ends):
             raise No
         # the way is its own up to the first thing it does for the finally block, or up to where it runs into the handler's code
         for a in [*path, None]:
             if a is not None and a.b in self.body:                    # it runs into the handler's code
-                return ('edge', At(a.came[a.b], 0, a.came), a.b), path[:path.index(a)], end
+                return ('edge', At(a.came[a.b], 0, a.came), a.b), path[:path.index(a)], ends
             if cut and a is not None and a.b is cut[0][1].b:
-                return cut[0], path[:path.index(a) + 1], end
+                return cut[0], path[:path.index(a) + 1], ends
         if cut:
-            return cut[0], path, end
+            return cut[0], path, ends
         if self.acts:
             raise No
-        return None, [], end
+        return None, [], ends
 
     def alike(self, s, t, e, o, made):
         return s.op == t.op and s.w == t.w and s.t == t.t and self.same(s.a, t.a, e.came, o.came, made)
@@ -386,7 +390,7 @@ class Finally:
                 continue
             done.add((p, n))
             try:
-                cut, path, end = self.walk(n, p)
+                cut, path, ends = self.walk(n, p)
             except No:
                 if n in self.body or n.kind or any(q.op in DONE and q.op != 'store' for q in n.stmts) or n.term[0] not in ('jump', 'if'):
                     raise
@@ -394,19 +398,19 @@ class Finally:
                 stay.add(n)
                 todo += [(n, m) for m in self.x.targets(n)]
                 continue
-            stay.update(a.b for a in path if a.b not in self.body and a.b is not end.b)
+            stay.update(a.b for a in path if a.b not in self.body and a.b is not ends[0].b)
             if cut:
                 if cut[0] == 'stmt' and cut[1].b not in self.body:
                     stay.add(cut[1].b)
-                ways.append((cut, end))
+                ways.append((cut, ends))
         inside |= stay
         once = {}
-        for c, a in ways:                                                   # two ways that meet where they are cut go on in one place
+        for c, (a, *_) in ways:                                             # two ways that meet where they are cut go on in one place
             where = (c[1].b, c[1].i) if c[0] == 'stmt' else (c[1].b, c[2])
             if once.setdefault(where[0] if c[0] == 'stmt' else where, (where[1], a.b, a.i)) != (where[1], a.b, a.i):
                 raise No
         cut = {c[1].b for c, _ in ways if c[0] == 'stmt'}
-        if self.acts and any(b.term[0] == 'return' for b in inside - cut) or any(a.b in self.body or a.b in inside and not (c[0] == 'stmt' and c[1].b is a.b) for c, a in ways):
+        if self.acts and any(b.term[0] == 'return' for b in inside - cut) or any(a.b in self.body or a.b in inside and not (c[0] == 'stmt' and c[1].b is a.b) for c, (a, *_) in ways):
             raise No                                                        # a way that leaves without it, or goes back into it
         if any(q not in inside for b in stay for q in self.preds[b]):
             raise No                                                        # other code comes this way too
@@ -526,7 +530,7 @@ class Finals:
     def nothing_lost(self, before):
         """What a removed copy made is not there any more: nothing may still ask for it."""
         up, _ = self.look()
-        there = {q for b in up for q in b.stmts}
+        there, gone = {q for b in up for q in b.stmts}, set(self.up) - set(up)
         todo = [q for q in there if q.op in DONE] + [e for b in up for e in b.term[1:2] if isinstance(e, E)]
         seen = set()
         while todo:
@@ -534,7 +538,7 @@ class Finals:
             if id(e) in seen:
                 continue
             seen.add(id(e))
-            if e in before and e not in there:
+            if e in before and e not in there or e.op == 'phi' and e.block in gone:
                 raise Unknown('a value of a finally block that is used after it')
             if e.op == 'phi':
                 todo += [v for q, v in e.a['args'] if q in up and e.block in self.x.targets(q)]
@@ -548,17 +552,19 @@ class Finals:
             for u in x.trys:
                 if u is t or t.begin in u.body:
                     u.body.add(b)
-        cuts = {a.b.index: set() for c, a in ways if a.i}
-        for c, a in ways:
+        cuts = {a.b.index: set() for c, (a, *_) in ways if a.i}
+        for c, (a, *_) in ways:
             if a.i:
                 cuts[a.b.index].add(a.i)
         later = self.carried(f, ways)
         halves = {}
-        for c, a in ways:                                                   # where a way goes on in the middle of a block, that block is split
+        for c, (a, *_) in ways:                                             # where a way goes on in the middle of a block, that block is split
             if a.i and (a.b, a.i) not in halves:
                 for i in sorted(cuts[a.b.index], reverse=True):
                     halves[a.b, i] = self.split(a.b, i)
-        for c, a in ways:
+        merged = {}
+        for c, ends in ways:
+            a = ends[0]
             to = halves[a.b, a.i] if a.i else a.b
             if c[0] == 'edge':
                 p, old = c[1].b, c[2]
@@ -570,17 +576,20 @@ class Finals:
                 p.term = ('jump', to)
             if not a.i:
                 for v in self.w.merges.get(to, ()):                          # what the block after the finally block merges comes from here now
-                    got = value(dict(v.a['args']).get(a.came.get(to), v), a.came)
-                    if got is v or got.block in f.body:
+                    got = self.left(f, c, ends, dict(v.a['args']).get(a.came.get(to), v))
+                    if got is v or got.block in f.body or merged.setdefault((v, p), got) is not got:
                         raise Unknown('a value that a finally block leaves behind')
                     v.a['args'] = [*((q, y) for q, y in v.a['args'] if q is not p), (p, got)]
         for v, got in later:                                               # the finally block does not change them: now merged where the ways go on
-            to = {halves[a.b, a.i] if a.i else a.b for _, a in ways}
+            to = {halves[a.b, a.i] if a.i else a.b for _, (a, *_) in ways}
             if len(to) != 1:
                 raise Unknown('a value that a finally block leaves behind')
             (to,) = to
             self.w.merges[v.block].remove(v)
-            v.block, v.a['args'] = to, list(dict.fromkeys((c[1].b, x) for (c, _), x in zip(ways, got)))
+            rows = list(dict.fromkeys((c[1].b, x) for (c, _), x in zip(ways, got)))
+            if len(dict(rows)) != len(rows):
+                raise Unknown('a value that a finally block leaves behind')
+            v.block, v.a['args'] = to, rows
             self.w.merges.setdefault(to, []).append(v)
         t.body -= f.passed
         for b in f.body:
@@ -595,6 +604,14 @@ class Finals:
             t.hand.term = ('jump', t.hand.term[1][0])
         if not f.acts:
             t.begin.term = ('jump', t.first)
+
+    @staticmethod
+    def left(f, c, ends, v):
+        """What a value is where a way is cut: only merges in what the way does not run any more are looked through."""
+        got = [value(v, {b: q for b, q in a.came.items() if (b in f.body if c[0] == 'edge' else c[1].came.get(b) is not q)}) for a in ends]
+        if any(x is not got[0] for x in got):
+            raise Unknown('a value that a finally block leaves behind')
+        return got[0]
 
     def carried(self, f, ways):
         """[(merge, its value on each way out)] for what is merged in the handler's code but used only after it."""
@@ -612,7 +629,7 @@ class Finals:
             if e.op != 'phi':
                 todo += self.w.parts(e)
             elif e.block in f.body:
-                got = [value(e, a.came) for _, a in ways]
+                got = [self.left(f, c, ends, e) for c, ends in ways]
                 if any(x is e or x.op == 'phi' and x.block in f.body for x in got):
                     raise Unknown('a value that a finally block leaves behind')
                 out.append((e, got))
