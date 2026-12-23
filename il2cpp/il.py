@@ -41,7 +41,7 @@ class Writer:
         self.asm, self.x, self.p, self.m, self.s, self.rec = asm, lifted, lifted.p, lifted.m, lifted.s, recovery
         self.items, self.locals, self.home, self.labels = [], [], {}, 0
         self.temps, self.numbers, self.held = {}, set(), []
-        self.finals, self.seek_finals = {}, True
+        self.finals, self.seek_finals, self.rewritten = {}, True, False
 
     # ---- output --------------------------------------------------------------------------------
     def op(self, code, operand=b''):
@@ -2163,7 +2163,7 @@ class Recovery:
                 got, x.numbers = w.write(), w.numbers
                 return got
             except Unknown:
-                if not getattr(w, 'finals', None):
+                if not w.rewritten:
                     raise
 
     def give_up(self, asm, k, reason):

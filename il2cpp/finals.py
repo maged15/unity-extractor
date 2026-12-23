@@ -499,6 +499,7 @@ class Finals:
 
     def rewrite(self, f, ways, stay):
         x, t = self.x, f.t
+        self.w.rewritten = True
         for b in stay:
             for u in x.trys:
                 if u is t or t.begin in u.body:
