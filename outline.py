@@ -72,7 +72,14 @@ class Tree:
             return o.type.name
         s = o.parse_monobehaviour_head().m_Script
         t = r.b.target(sf, {'m_FileID': s.m_FileID, 'm_PathID': s.m_PathID})
-        return f'{t[1].name if t and t[1] else ""}:{s.m_PathID}'
+        if not (t and t[1] and s.m_PathID in t[1].objects):
+            return f'{t[1].name if t and t[1] else ""}:{s.m_PathID}'
+        known = r.__dict__.setdefault('script_classes', {})        # each bundle has its own copy of a script: the class counts
+        k = t[1].name, t[2]
+        if k not in known:
+            x = t[1].objects[t[2]].read_typetree()
+            known[k] = '/'.join((x['m_AssemblyName'].removesuffix('.dll'), x['m_Namespace'], x['m_ClassName']))
+        return known[k]
 
 
 class Source:
@@ -127,13 +134,13 @@ def own_id(pid):
 
 
 def sources(r):
-    """shape -> prefabs with that shape."""
+    """shape -> prefabs with that shape. A prefab the game holds several times counts once, as the copy it is written from."""
     out = collections.defaultdict(list)
     for sf in r.shared:
         tree = Tree(r, sf)
         for p in tree.roots:
             at = r.at.get((sf.name, tree.tr[p][0]))
-            if at and r.files[at[1]].kind == 'prefab':
+            if at and r.files[at[1]].kind == 'prefab' and r.files[at[1]].source == sf.name:
                 out[tree.shape[p]].append(Source(sf, at[1], p, tree))
     return out
 
@@ -358,12 +365,14 @@ def adds(r):
     return tuple(int(x) for x in re.findall(r'\d+', r.version)[:2]) >= ADDING
 
 
-def try_copy(r, sf, tree, p, s, read, loose=False):
+def try_copy(r, sf, tree, p, s, read, loose=False, count=True):
+    """compare(), with a refusal counted unless it was only a question about a variant."""
     before = collections.Counter(r.missing)
     try:
         return compare(r, sf, tree, p, s, read, loose)
     except Unlike as e:
-        r.stats[f'prefab copies left as objects: {str(e).split(" only")[0] if " only" in str(e) else e}'] += 1
+        if count:
+            r.stats[f'prefab copies left as objects: {str(e).split(" only")[0] if " only" in str(e) else e}'] += 1
     finally:
         r.missing = before
 
@@ -428,7 +437,7 @@ def variant(r, outer, index, fits):
         same = s.tree.shape[s.root] == tree.shape[p]
         if not fits(s) or s.size > 2 * outer.size or not same and not adds(r):
             continue
-        c = try_copy(r, sf, tree, p, s, read, not same)
+        c = try_copy(r, sf, tree, p, s, read, not same, False)
         if c and (s in named or not (c.removed or c.removed_objects or any(x[1] == 'm_Name' and x[0] != s.tree.tr[s.root][0] for x in c.changes))):
             found.append(c)
     # the fewest changes, then the nearest name: that is what makes a chain of variants
@@ -508,7 +517,7 @@ def nest(r, claimed=None):
             stack += reversed(tree.tr[p][1])
         if found:
             copies[outer.guid] = sf, found
-    done = set()
+    done, moved = set(), {}
 
     def give(guid):
         if guid in done or guid not in copies:
@@ -519,14 +528,18 @@ def nest(r, claimed=None):
             give(c.source.guid)
             for p, q in c.pairs.items():
                 if (sf.name, p) in r.at:
-                    r.unnested[1].setdefault((sf.name, p), r.at[(sf.name, p)])
-                    r.at[(sf.name, p)] = (object_id(c, c.source.file_id(r, q)), guid, 3)
+                    old = r.unnested[1].setdefault((sf.name, p), r.at[(sf.name, p)])
+                    r.at[(sf.name, p)] = moved[old] = (object_id(c, c.source.file_id(r, q)), guid, 3)
         f = r.files[guid]
         f.copies = found
         gone = {p for c in found for p in c.pairs}
         f.objects = [x for x in f.objects if x[1] not in gone]
     for guid in list(copies):
         give(guid)
+    for k, v in list(r.at.items()):                          # references to the other copies of a prefab follow
+        if v in moved:
+            r.unnested[1].setdefault(k, v)
+            r.at[k] = moved[v]
     for s in todo:
         s.cache.clear()
     n = sum(len(x) for _, x in copies.values()) - len(variants)
@@ -753,7 +766,9 @@ def nest_again(r):
     r.at.update(at)
     for guid, x in objects.items():
         r.files[guid].objects, r.files[guid].copies = list(x), []
+    stats = collections.Counter(r.stats)
     nest(r, r.claimed)
+    r.stats = stats                                           # refusals were counted the first time
     text = '{fileID: %d, guid: %s, type: %d}'
     new = {text % v: text % r.at[k] for k, v in before.items() if r.at[k] != v}
     if new:

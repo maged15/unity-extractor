@@ -51,13 +51,11 @@ class Game:
     def prefab(self, guid, name, parts=(), kids=()):
         tr, own = self.make(name, parts, kids)
         self.roots[guid] = tr
-        self.files[guid] = types.SimpleNamespace(guid=guid, kind='prefab', objects=[(self.sf.name, p, p) for p in own], copies=[])
+        self.files[guid] = types.SimpleNamespace(guid=guid, kind='prefab', source=self.sf.name, objects=[(self.sf.name, p, p) for p in own], copies=[])
         self.at.update({(self.sf.name, p): (p, guid, 3) for p in own})
 
     def nest(self):
-        tree = outline.Tree(self, self.sf)
-        for guid, root in self.roots.items():
-            self.prefabs[tree.shape[root]].append(outline.Source(self.sf, guid, root, tree))
+        self.prefabs = outline.sources(self)
         outline.nest(self)
         return {g: sorted(c.source.guid for c in f.copies) for g, f in self.files.items() if f.copies}
 
@@ -97,6 +95,18 @@ class Names(unittest.TestCase):
         self.assertEqual(outline.renumbered(value, new), {'a': [{'raw': '{fileID: 7, guid: ab, type: 3}'}], 'b': value['b'], 'c': b'\x01'})
 
 
+class Kinds(unittest.TestCase):
+    def test_copies_of_one_script_in_two_files_are_the_same_component(self):
+        def file(name, targets):
+            script = types.SimpleNamespace(m_Script=types.SimpleNamespace(m_FileID=1, m_PathID=targets))
+            behaviour = types.SimpleNamespace(type=types.SimpleNamespace(name='MonoBehaviour'), parse_monobehaviour_head=lambda: script)
+            code = Obj('MonoScript', {'m_AssemblyName': 'Code.dll', 'm_Namespace': 'Game', 'm_ClassName': 'Radar'})
+            return types.SimpleNamespace(name=name, objects={5: behaviour, targets: code})
+        one, two = file('one', 7), file('two', 9)
+        r = types.SimpleNamespace(b=types.SimpleNamespace(target=lambda sf, v: (0, sf, v['m_PathID'])))
+        self.assertEqual(outline.Tree.kind(r, one, 5), outline.Tree.kind(r, two, 5))
+
+
 class Variants(unittest.TestCase):
     def test_variants_and_variants_of_variants(self):
         g = Game()
@@ -134,6 +144,17 @@ class Variants(unittest.TestCase):
         g.prefab('b', 'Wagon', *CART)
         g.prefab('c', 'Cart', *CART)
         self.assertEqual(g.nest(), {})
+
+    def test_a_second_copy_of_a_prefab_follows_the_first(self):
+        g = Game()
+        g.prefab('a', 'Cart', *CART)
+        g.prefab('b', 'Cart Red', [('Light', 2)], CART[1])
+        other = types.SimpleNamespace(name='bundle', objects=dict(g.sf.objects))
+        g.shared.append(other)
+        g.at.update({('bundle', p): v for (_, p), v in list(g.at.items())})
+        self.assertEqual(g.nest(), {'b': ['a']})
+        for (name, p), v in g.at.items():
+            self.assertEqual(v, g.at[('resources.assets', p)])
 
     def test_older_versions_cannot_list_what_was_added(self):
         g = Game('2021.3.1f1')
