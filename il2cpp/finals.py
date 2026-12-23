@@ -104,7 +104,9 @@ class Finally:
                 if id(e) in done:
                     continue
                 done.add(id(e))
-                if e.op in ('load', 'addr') and e.a[0] == 'local':
+                if e.op == 'local':
+                    read.add(e.a)
+                elif e.op in ('load', 'addr') and e.a[0] == 'local':
                     read.add(e.a[1])
                 values += [v for q, v in e.a['args'] if q in later] if e.op == 'phi' else self.w.parts(e)
         self.dead = {q for q in stores if q.a[1] not in read}
@@ -515,9 +517,29 @@ class Finals:
             except No:
                 continue
             self.up = up
+            before = [q for b in up for q in b.stmts]
             self.rewrite(f, ways, stay)
+            self.nothing_lost({q for q in before if q not in f.dead and q not in f.ends.values()})
             out[t] = f.body if f.acts else None
         return out
+
+    def nothing_lost(self, before):
+        """What a removed copy made is not there any more: nothing may still ask for it."""
+        up, _ = self.look()
+        there = {q for b in up for q in b.stmts}
+        todo = [q for q in there if q.op in DONE] + [e for b in up for e in b.term[1:2] if isinstance(e, E)]
+        seen = set()
+        while todo:
+            e = real(todo.pop())
+            if id(e) in seen:
+                continue
+            seen.add(id(e))
+            if e in before and e not in there:
+                raise Unknown('a value of a finally block that is used after it')
+            if e.op == 'phi':
+                todo += [v for q, v in e.a['args'] if q in up and e.block in self.x.targets(q)]
+            else:
+                todo += self.w.parts(e)
 
     def rewrite(self, f, ways, stay):
         x, t = self.x, f.t
