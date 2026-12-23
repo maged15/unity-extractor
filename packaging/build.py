@@ -297,7 +297,7 @@ def main():
     lic.write(stage / 'THIRD-PARTY-LICENSES.txt')
 
     trim(stage, site)
-    run(exe, '-I', '-B', '-m', 'compileall', '-f', '-q', '-j', '0', '--invalidation-mode', 'checked-hash', '-s', stage, '-p', name, stage / 'python', stage / 'app', stdout=subprocess.DEVNULL)
+    run(exe, '-I', '-B', '-m', 'compileall', '-f', '-q', '-j', '0', '--invalidation-mode', 'checked-hash', '-s', stage, '-p', name, site.parent, stage / 'app')      # not all of python/: Tix on Windows brings a script for Python 2
     archive = out / (name + ('.zip' if WINDOWS else '.tar.gz'))
     archive.unlink(missing_ok=True)
     pack(stage, archive)
