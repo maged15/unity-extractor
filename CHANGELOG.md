@@ -1,9 +1,11 @@
 # Changelog
 
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). There is no release yet, so everything is
-under "Unreleased". What is proven and what is not is in the [README](README.md#what-has-been-tested).
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). What is proven and what is not is in the
+[README](README.md#what-has-been-tested).
 
-## Unreleased
+## 0.1.0 - 2026-12-23
+
+The first release.
 
 ### Added
 
@@ -35,7 +37,7 @@ under "Unreleased". What is proven and what is not is in the [README](README.md#
 **Unity versions and packaging**
 
 - Unity 2020.3, 2023.2 and 6000.6 files, and builds packed into `data.unity3d`.
-- Build of release archives for Windows and Linux that need no Python (no release has been made from it yet).
+- Release archives for Windows and Linux that need no Python.
 - Tests on invented data, run on every push on Linux and Windows.
 
 ### Changed
