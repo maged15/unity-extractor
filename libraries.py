@@ -39,7 +39,7 @@ class Method:
     __slots__ = ('name', 'sig', 'flags', 'atoms', 'calls', 'unread', 'body', 'returns')
 
     def __init__(self, name, sig, flags):
-        self.name, self.sig, self.flags, self.atoms, self.calls, self.unread, self.body = name, sig, flags, set(), set(), False, False, False
+        self.name, self.sig, self.flags, self.atoms, self.calls, self.unread, self.body, self.returns = name, sig, flags, set(), set(), False, False, False
 
 
 class Type:
