@@ -1,0 +1,124 @@
+name: release
+
+# The downloads that need no Python: built from packaging/, tried on runners where nothing is installed for them.
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}          # the oldest images: what is built on them runs on that system and newer ones
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2022]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-dotnet@v6.1.0
+        with:
+          dotnet-version: '10.0.405'
+      - name: Install Rust
+        run: rustup toolchain install 1.98.1 --profile minimal
+      - name: Build the archive
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: 1.98.1
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('dev-{0}', github.run_number) }}
+        run: python packaging/build.py --version "$TAG" --work "$RUNNER_TEMP/release"
+      - name: Build the assembly the smoke test reads
+        shell: bash
+        run: dotnet build packaging/fixture/Game.csproj -c Release -o "$RUNNER_TEMP/fixture" && rm -f "$RUNNER_TEMP"/fixture/*.json "$RUNNER_TEMP"/fixture/*.pdb
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: archive-${{ runner.os }}
+          path: ${{ runner.temp }}/release/out/*
+          if-no-files-found: error
+          compression-level: 0
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: fixture-${{ runner.os }}
+          path: ${{ runner.temp }}/fixture/Game.dll
+          if-no-files-found: error
+
+  test:
+    name: try on a fresh ${{ matrix.os }}
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: packaging
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: archive-${{ runner.os }}
+          path: download
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: fixture-${{ runner.os }}
+          path: fixture
+      # Into a folder with a space and a letter outside ASCII, then with no Python, .NET or Rust on PATH.
+      - name: Unpack and try (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir "$RUNNER_TEMP/try öut" && cd "$RUNNER_TEMP/try öut"
+          (cd "$GITHUB_WORKSPACE/download" && sha256sum -c ./*.sha256)
+          tar -xzf "$GITHUB_WORKSPACE"/download/*.tar.gz
+          release=$(echo "$PWD"/unity-extractor-*)
+          # only the two programs the start file itself calls
+          mkdir bin && ln -s /usr/bin/dirname /usr/bin/readlink bin/
+          xvfb-run -a env -u PYTHONHOME -u PYTHONPATH HOME="$RUNNER_TEMP/empty home" PATH="$PWD/bin" \
+            "$release/python/bin/python3" "$GITHUB_WORKSPACE/packaging/smoke.py" "$release" "$GITHUB_WORKSPACE/fixture" "$PWD/work"
+      - name: Unpack and try (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $to = New-Item -ItemType Directory "$env:RUNNER_TEMP\try öut"
+          Expand-Archive (Get-Item download\*.zip) $to
+          $release = (Get-Item "$to\unity-extractor-*").FullName
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          & "$release\python\python.exe" packaging\smoke.py $release fixture "$to\work"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # the double click: the window must come up and stay
+          Start-Process "$release\unity-extractor.bat"
+          Start-Sleep 20
+          $window = Get-Process pythonw -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$release*" }
+          if (-not $window -or -not $window.MainWindowHandle) { throw 'the start file did not open a window' }
+          $window | Stop-Process
+
+  draft:
+    name: draft release
+    needs: test
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: download
+      - name: Make a draft release with the archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" download/* --draft --verify-tag --title "$TAG" --generate-notes

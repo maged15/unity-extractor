@@ -1,0 +1,219 @@
+{
+ "python": {
+  "linux": {
+   "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+   "sha256": "ff74eb4cbfedf13968cb04545b4626bbcd1c05bf976f7dbaa625cb5143ef44b7"
+  },
+  "windows": {
+   "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
+   "sha256": "8eeb270d51cc9cd544cb6c314719f170b251859b61016ec7915494d016ef5932"
+  }
+ },
+ "typetreegenerator": {
+  "repo": "https://github.com/UnityPy-Org/TypeTreeGeneratorAPI",
+  "commit": "df79bd6a786d4ba52ed4a7b3d40047ecf578256b",
+  "runtime": "9.0.23"
+ },
+ "d3dasm": {
+  "repo": "https://github.com/coconutbird/d3dasm",
+  "commit": "a292206a15daf0723d945a475c6254413eda8551"
+ },
+ "cfglib": {
+  "repo": "https://github.com/napbat/cfglib",
+  "commit": "1a81fbeafc2e64c42134416ff6ece2b8e5926bcc"
+ },
+ "ilspycmd": {
+  "url": "https://api.nuget.org/v3-flatcontainer/ilspycmd/10.1.0.8386/ilspycmd.10.1.0.8386.nupkg",
+  "sha256": "1228152d5466d35c09069f4e7cde20ab765e7f66505df234e125036d6b1f1410",
+  "runtime": "10.0.16",
+  "packages": {
+   "k4os.compression.lz4/1.3.8": "3a64f72703b8aa99190cbed7aa216a642cb1c928fae2cf6dfa65dc3754fe2320",
+   "mcmaster.extensions.commandlineutils/5.1.0": "4377271da1b2dea67bfa50a43359d0825a46322af72affadd557f7f834b469e1",
+   "mcmaster.extensions.hosting.commandline/5.1.0": "5e04f6c4e0aa1efaee9256908a2ad324a02f6929f7aabde665eb0b4249bdc2ec",
+   "microsoft.extensions.configuration.abstractions/10.0.8": "33472836ab08a256b377c1348d4f2e7f8dd7ed8c3935fdfeb176505d7ff186af",
+   "microsoft.extensions.configuration.binder/10.0.8": "1a25e79a4b7c83d047f229f195be194773a4479c77f7d5244dcc38d279bb5b1e",
+   "microsoft.extensions.configuration.commandline/10.0.8": "d65e6ecf5cb3ad6d13c5d7462062331245e05f91b163f389212978bbc2e2d755",
+   "microsoft.extensions.configuration.environmentvariables/10.0.8": "cfc71ae1979ee7dbf0afef89eedac256429afc74647fefdb217ac8ac5ca8c4c2",
+   "microsoft.extensions.configuration.fileextensions/10.0.8": "80e3e1f0a5a3fb3444c7a9e76115375dad01874b5a22429dd4379cce8deed137",
+   "microsoft.extensions.configuration.json/10.0.8": "a2b27bc2ba0c487a46749172da9b99226f35bbb7b3477fe882c1ea524359dcba",
+   "microsoft.extensions.configuration.usersecrets/10.0.8": "60c33634d3b0b059e0439e4589e926f807447cccd2b7fc8b78e47b5c956ef617",
+   "microsoft.extensions.configuration/10.0.8": "04494b38d9e4baed3c74d6b1b89e97b235bb8b42ae67e10e0052be8253c40ac1",
+   "microsoft.extensions.dependencyinjection.abstractions/10.0.8": "1d5df47eefa517f19891e54ff98abf114d45ce074cab0aa57a90a9bf1520ba01",
+   "microsoft.extensions.dependencyinjection/10.0.8": "78a7b1fefa66e40e28d9657ab09ca3a8a3f275685e90914eeb0ac7d15ed1c816",
+   "microsoft.extensions.diagnostics.abstractions/10.0.8": "e8c3e1d0cdb98e75c96ca010eab920b99dbfa2690df8484611456d979d4f5689",
+   "microsoft.extensions.diagnostics/10.0.8": "f52b96ab3d664ab5a516667f37cd27ae22f27c387f6ae95e22874a1ed5ed4897",
+   "microsoft.extensions.fileproviders.abstractions/10.0.8": "96b4eb59dd9a1341858f24819bc8a4614c656e179143786abb81d7a3e1ad2a91",
+   "microsoft.extensions.fileproviders.physical/10.0.8": "9eaacabf743d14c2d0ff554d44390884bd0b91e9a71b25d57a04f339df0aa247",
+   "microsoft.extensions.filesystemglobbing/10.0.8": "74c83fe1b1179f1e1f4614908c11f5172c89db5b62420f1181fc6f8c26e74cc5",
+   "microsoft.extensions.hosting.abstractions/10.0.8": "18a578db9d608ce06f2a270997b01c64592342928e894421e2e2207834282c36",
+   "microsoft.extensions.hosting/10.0.8": "9970184180e19b7d3f9261690c3f721c5339974dd86ae8ba1ba1c46cdb2ee165",
+   "microsoft.extensions.logging.abstractions/10.0.8": "56bb963611b2723c54dbe071884fbe030d93cefe7494045cb250e9eba2260831",
+   "microsoft.extensions.logging.configuration/10.0.8": "a0dd7f83c01b436bf70dec2adc3511416668704bab18962c692b712e5f8f0a14",
+   "microsoft.extensions.logging.console/10.0.8": "92ca52b44431b68ef60b619bcf3bde1e1113dadbffdd2867bcebc0128e5b0110",
+   "microsoft.extensions.logging.debug/10.0.8": "ff5c26a3a969a1b92366a0b935d8ee74013e8cedd2c31163c632cb677150522d",
+   "microsoft.extensions.logging.eventlog/10.0.8": "cfe4156d4c10dd2c9fcc76e54c94f8be5914037ab1aac271558bd852639fdab5",
+   "microsoft.extensions.logging.eventsource/10.0.8": "e79d1fcbd4a59ada483904bcc4e18e126beffe841052f3ee31a4d422c9612aa5",
+   "microsoft.extensions.logging/10.0.8": "c1c9d95890d019eea24dded222f71bc992cef8bc9cdf308a5a56183fca2f038e",
+   "microsoft.extensions.options.configurationextensions/10.0.8": "0912ea4f2adc37321f8fa58ab9a4b51894c76b9ed7443e69dca90899e8c38997",
+   "microsoft.extensions.options/10.0.8": "28772000cb0e3e08cad25cb7e2602ddffd613c0e170d296d5d436b12348d9e1f",
+   "microsoft.extensions.primitives/10.0.8": "2c91732359ce0df6a4bcfde8c109fcc7054a962471218b3a9e5d7dc406f128e7",
+   "mono.cecil/0.11.6": "d2a23832aaa948ba9a01acc42b5726e34c5f995958f1b30d45c0e7c70b3a72d5",
+   "newtonsoft.json/13.0.3": "872fc189e638ab1056555b03aaa38f68bcb54286e221aa646eb1129babf63c77",
+   "nuget.common/7.6.0": "6a63224471302a9999d2d5e3b0b0463b3f694da81bb81626ccdda85251608d60",
+   "nuget.configuration/7.6.0": "ca0eb4591b8eb0078ee75031d3a15d79a8088ef0352b8398aa7574ca847a50c0",
+   "nuget.frameworks/7.6.0": "04d8305f234b6616be44e9eacc391eecbd8d46048755f87a5c87356e406b84ff",
+   "nuget.packaging/7.6.0": "8842a3316222c3e7bdfb6a5625e81a328f2dacf08797fcb6900e0614c0617c46",
+   "nuget.protocol/7.6.0": "0977664d58525ad6c2489247425e1ca9703304c111e87c121b425c2b117da2af",
+   "nuget.versioning/7.6.0": "1e640143cd3c1798c6350d567ba472d7a1bdf243e7055a32a19f284f2386a224",
+   "system.composition.attributedmodel/10.0.8": "ea2505772920323eb2386d74a91dd33b3ea6ad09df0c6b2be10f163fae610455",
+   "system.diagnostics.eventlog/10.0.8": "6ce4aa2b31da66c273fa00db5856da27363c3ea2cacb010407195e149814cedc",
+   "system.reflection.metadata/10.0.8": "de93058f9bd59c2d39c87e8478090dea0e7c832c139e971791e9a3f432a92355",
+   "system.security.cryptography.pkcs/10.0.8": "5968401a9c2cc678c70348d908c460361ab6263064c7ec354ce25f221250a86a",
+   "system.security.cryptography.protecteddata/8.0.0": "7dbd296bdb10c4dfa6af4be75e0d4881bc78f4268ea92f860e44df58d6e852fb"
+  }
+ },
+ "licences": {
+  "Python: bdb": [
+   "https://raw.githubusercontent.com/astral-sh/python-build-standalone/20261215/LICENSE.bdb.txt",
+   "3bdff06e69991c94664f2ef5c5f8096f60b7dbec071756ea6cc26b445e06ec5b"
+  ],
+  "Python: bzip2": [
+   "https://raw.githubusercontent.com/astral-sh/python-build-standalone/20261215/LICENSE.bzip2.txt",
+   "1f38bbc7caacafd65169276d759c0d88c991b753b643ce35d0e45ea1971dd441"
+  ],
+  "Python: cpython": [
+   "https://raw.githubusercontent.com/astral-sh/python-build-standalone/20261215/LICENSE.cpython.txt",
+   "86e61415828a8b5b06ec8d024e6f086ce155a8b85fd0c419c0ba4dc004e74fdd"
+  ],
+  "Python: expat": [
+   "https://raw.githubusercontent.com/astral-sh/python-build-standalone/20261215/LICENSE.expat.txt",
+   "122f2c27000472a201d337b9b31f7eb2b52d091b02857061a8880371612d9534"
+  ],
+  "Python: fontconfig": [
+   "https://raw.githubusercontent.com/astral-sh/python-build-standalone/20261215/LICENSE.fontconfig.txt",
+   "51a51aa9823704fd90bccc616cdd17ebabb5b2b3e9cbde886ca02c7002288067"
+  ],
+  "Python: freetype": [
+   "https://raw.githubusercontent.com/astral-sh/python-build-standalone/20261215/LICENSE.freetype.txt",
+   "5a5ee54c5001bbad1cdc1a57cc3dd4c42199b2da09d39c7ee41fab002d02967f"
+  ],
+  "Python: libX11": [
+   "https://raw.githubusercontent.com/astral-sh/python-build-standalone/20261215/LICENSE.libX11.txt",
+   "2daec087a88e7c9b8082557cdeebad5bbb8155a4137472f0b22e269cd99d0c1e"
+  ],
+  "Python: libXau": [
+   "https://raw.githubusercontent.com/astral-sh/python-build-standalone/20261215/LICENSE.libXau.txt",
+   "56abe29bb1d9806a9e04fa9f80fed2c0f18027594df3f098148d814aef6bddfa"
+  ],
+  "Python: libXft": [
+   "https://raw.githubusercontent.com/astral-sh/python-build-standalone/20261215/LICENSE.libXft.txt",
+   "7cda22286b1379b9b73df695f72cbad36595e65b039a5fbc5c89b69ecc44438c"
+  ],
+  "Python: libXrender": [
+   "https://raw.githubusercontent.com/astral-sh/python-build-standalone/20261215/LICENSE.libXrender.txt",
+   "bbe1db89c48816c48248796adac91defd8fbde1141b145f01511781ab87f29a1"
+  ],
+  "Python: libedit": [
+   "https://raw.githubusercontent.com/astral-sh/python-build-standalone/20261215/LICENSE.libedit.txt",
+   "29cea33c32bbc9785142386377915612a2fa786482c46843383384aded2e09b1"
+  ],
+  "Python: libffi": [
+   "https://raw.githubusercontent.com/astral-sh/python-build-standalone/20261215/LICENSE.libffi.txt",
+   "deaf3a42effb551a5b140fa9afefed183a27f1341c6d1bf430d106a5e6931fc0"
+  ],
+  "Python: liblzma": [
+   "https://raw.githubusercontent.com/astral-sh/python-build-standalone/20261215/LICENSE.liblzma.txt",
+   "9a4062de0a2c388a98cf35a35d348b62fa97c838a71c3c28ee1a2d7d0a565b02"
+  ],
+  "Python: libuuid": [
+   "https://raw.githubusercontent.com/astral-sh/python-build-standalone/20261215/LICENSE.libuuid.txt",
+   "122ee1f7e258f2c3c0e538a75c037684f420454bf3850ddc74ce750bbf5fe86b"
+  ],
+  "Python: libxcb": [
+   "https://raw.githubusercontent.com/astral-sh/python-build-standalone/20261215/LICENSE.libxcb.txt",
+   "c5ffbfeaa501071ceeb97b7de2c0d703fdaa35de01c0fb6cbac1c28453a3e9fd"
+  ],
+  "Python: mpdecimal": [
+   "https://raw.githubusercontent.com/astral-sh/python-build-standalone/20261215/LICENSE.mpdecimal.txt",
+   "669512af7219f58be03a398766d7c9da11a3b3df9d3f05cb74c5ceca25c8da3b"
+  ],
+  "Python: ncurses": [
+   "https://raw.githubusercontent.com/astral-sh/python-build-standalone/20261215/LICENSE.ncurses.txt",
+   "87a4c4442337b8968ef956031c406b74f9cb7149b7ba87311bdaba534816201c"
+  ],
+  "Python: openssl-3": [
+   "https://raw.githubusercontent.com/astral-sh/python-build-standalone/20261215/LICENSE.openssl-3.txt",
+   "7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a"
+  ],
+  "Python: sqlite": [
+   "https://raw.githubusercontent.com/astral-sh/python-build-standalone/20261215/LICENSE.sqlite.txt",
+   "38bef3d28b24f145ea293bd3b6eb4b20396982abc8303128fb493986ea5bc719"
+  ],
+  "Python: tcl": [
+   "https://raw.githubusercontent.com/astral-sh/python-build-standalone/20261215/LICENSE.tcl.txt",
+   "c0a69a2bfd757361ec7e6143973b103c90409316b49e9c88db26ad6388e79f16"
+  ],
+  "Python: tix": [
+   "https://raw.githubusercontent.com/astral-sh/python-build-standalone/20261215/LICENSE.tix.txt",
+   "3ac5cdd0bef6c43ce34c6a7ced452081d9e5a0bf94082b9f9147d23ec9e214f5"
+  ],
+  "Python: zlib-ng": [
+   "https://raw.githubusercontent.com/astral-sh/python-build-standalone/20261215/LICENSE.zlib-ng.txt",
+   "6c9f0d975b41afaa34d22f55bb8986ce69e5cb7ad327cb2b28820cd425edf5ee"
+  ],
+  "Python: zlib": [
+   "https://raw.githubusercontent.com/astral-sh/python-build-standalone/20261215/LICENSE.zlib.txt",
+   "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2"
+  ],
+  "Python: zstd": [
+   "https://raw.githubusercontent.com/astral-sh/python-build-standalone/20261215/LICENSE.zstd.txt",
+   "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8"
+  ],
+  "Rust standard library (MIT)": [
+   "https://raw.githubusercontent.com/rust-lang/rust/1.98.1/LICENSE-MIT",
+   "b71bd43a069ca0641a9ecfe585ca7b3c53b5cc1608f8b68321168698e28b5ea1"
+  ],
+  "Rust standard library (Apache-2.0)": [
+   "https://raw.githubusercontent.com/rust-lang/rust/1.98.1/LICENSE-APACHE",
+   "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+  ],
+  "ARM astc-encoder (in astc-encoder-py)": [
+   "https://raw.githubusercontent.com/ARM-software/astc-encoder/506714d329c53eeb0904fa1cfb41910e184f4a99/LICENSE.txt",
+   "494accc32e50eb523a0e384d0ae6d4b702db867a89d6971216760e92b240ee12"
+  ],
+  "etcpak by wolfpld (in etcpak)": [
+   "https://raw.githubusercontent.com/wolfpld/etcpak/c1339e71a19687ea02536c491ec6fc8493c58e80/LICENSE.txt",
+   "1de8a55cc43c86e8d58e3272f4e2b4e24107a4a571bbd1ee2ec00c4dbd4245e2"
+  ],
+  "LZ4 library (in lz4)": [
+   "https://raw.githubusercontent.com/lz4/lz4/085ae19ef0cf48e0e8a25688482cef69e849acda/lib/LICENSE",
+   "8b58c446121a109ccf32edc094bba3010a3d85e4ee3702950db55e4d3e87736c"
+  ],
+  "Tpk type tree database (in UnityPy)": [
+   "https://raw.githubusercontent.com/AssetRipper/Tpk/e5bfcfd666a25ec028ba0cd2fc44153a2e220dff/License.md",
+   "2e4b4c1be7e38d4c2dce751139eb038c173e783fb993b6930b78e7450dab047d"
+  ]
+ },
+ "nuget_licences": {
+  "asmresolver": [
+   "https://raw.githubusercontent.com/Washi1337/AsmResolver/f70da7936c203b4ecfb19c9ad71d08c6eb4b5bd3/LICENSE.md",
+   "2e1387c6998db3a2adab1cb1f86e33326ae950d0487d6151fed0776b7ac392c3"
+  ],
+  "asmresolver.dotnet": [
+   "https://raw.githubusercontent.com/Washi1337/AsmResolver/f70da7936c203b4ecfb19c9ad71d08c6eb4b5bd3/LICENSE.md",
+   "2e1387c6998db3a2adab1cb1f86e33326ae950d0487d6151fed0776b7ac392c3"
+  ],
+  "asmresolver.pe": [
+   "https://raw.githubusercontent.com/Washi1337/AsmResolver/f70da7936c203b4ecfb19c9ad71d08c6eb4b5bd3/LICENSE.md",
+   "2e1387c6998db3a2adab1cb1f86e33326ae950d0487d6151fed0776b7ac392c3"
+  ],
+  "asmresolver.pe.file": [
+   "https://raw.githubusercontent.com/Washi1337/AsmResolver/f70da7936c203b4ecfb19c9ad71d08c6eb4b5bd3/LICENSE.md",
+   "2e1387c6998db3a2adab1cb1f86e33326ae950d0487d6151fed0776b7ac392c3"
+  ],
+  "k4os.compression.lz4": [
+   "https://raw.githubusercontent.com/MiloszKrajewski/K4os.Compression.LZ4/a1cea9ce498cc38fd95944421ef6aa778c57595f/LICENSE",
+   "ef5a021fc2ae3658f4ad8d2526c87fb2cf394285f47abfb784cf73a27ffd9522"
+  ]
+ }
+}
