@@ -9,7 +9,8 @@ from pathlib import Path, PurePosixPath
 
 import project_files as pf
 from package_table import SPACE, TYPE
-from package_versions import order, unity
+from package_versions import order
+from scripts import language
 
 # what compilers add by themselves: never part of the comparison, their methods belong to whoever uses them
 MADE = re.compile(r'(^|[./+])\'?<|^<|__JobReflectionRegistrationOutput|^UnitySourceGenerated|\$BurstDirectCall|^Microsoft\.CodeAnalysis\.|'
@@ -647,8 +648,7 @@ class Originals:
             to.write_bytes(d.files[p])
             sources.append(to)
         out, rsp = folder / f'{d.name}.dll', folder / 'args.rsp'
-        rows = ['-nologo -target:library -langversion:' + ('9.0' if unity(code.version) >= (2021, 2) else '8.0' if unity(code.version) >= (2020, 2) else '7.3') +
-                ' -optimize+ -deterministic -nostdlib -noconfig -warn:0' + (' -unsafe' if d.data.get('allowUnsafeCode') else ''), f'-out:"{out}"', '-define:' + ';'.join(sorted(have))]
+        rows = ['-nologo -target:library -langversion:' + language(code.version) + ' -optimize+ -deterministic -nostdlib -noconfig -warn:0' + (' -unsafe' if d.data.get('allowUnsafeCode') else ''), f'-out:"{out}"', '-define:' + ';'.join(sorted(have))]
         rows += [f'-r:"{p}"' for p in refs.values()] + [f'"{p}"' for p in sources]
         rsp.write_text('\n'.join(rows), encoding='utf-8')
         r = subprocess.run([*code.compiler, '-noconfig', f'@{rsp}'], capture_output=True, text=True, env={**os.environ, 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'})
@@ -695,8 +695,8 @@ class Originals:
                 originals[a] = self.disassemble(out)
                 self.shipped[a] = self.disassemble(self.code.managed / f'{a}.dll')
                 self.built[a] = out                                  # later ones compile against it, as they will in the project
-            except RuntimeError as e:
-                self.result[a] = None, str(e), []
+            except Exception as e:  # noqa: BLE001 -- whatever goes wrong, the shipped assembly stays and the report says why
+                self.result[a] = None, str(e) if isinstance(e, RuntimeError) else f'{type(e).__name__}: {str(e)[:200]}', []
         bodies = Bodies(originals.values())
         generators = {}
         for a in originals:
