@@ -535,7 +535,8 @@ class Program:
             return E(f'({a[0].p} {COMPARED[name]} {a[1].p})', num('bool', a[0].t.n))
         if name in BITS:
             to, base = BITS[name]
-            wide = f'(int{a[0].t.n if a[0].t.n > 1 else ""}){a[0].p}' if a[0].t.low and a[0].t.base != 'float' else a[0].text     # `asfloat` takes no 16 bit integers
+            # `asfloat` takes no 16 bit integers, and `asuint` no 16 bit floats
+            wide = f'({num("float" if a[0].t.base == "float" else "int", a[0].t.n).text}){a[0].p}' if a[0].t.low else a[0].text
             return E(f'{to}({wide})', num(base, a[0].t.n))
         if name in ('dot', 'length', 'distance'):
             return E(f'{name}({", ".join(x.text for x in a)})', num(a[0].t.base))
@@ -646,10 +647,15 @@ class Program:
             self.need('(')
             e = self.expression()
             self.need(')')
-            if e.text == 'false' and t == 'if':
-                keep, self.lines = self.lines, []
-                self.body_of()
-                self.lines = keep
+            if e.text in ('true', 'false') and t == 'if':
+                # Only the side taken: Unity's compilers miscompile a loop whose body is `if (true) { .. continue; } else break;`.
+                for side in ('true', 'false'):
+                    if side == 'false' and not self.take('else'):
+                        break
+                    keep = len(self.lines)
+                    self.body_of()
+                    if side != e.text:
+                        del self.lines[keep:]
                 return None
             self.out(f'{t} ({e.text})')
             if t == 'switch':

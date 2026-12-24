@@ -682,6 +682,80 @@ class IntegerBits(unittest.TestCase):
         self.assertEqual(spirv.Vulkan.real(None, 0x3f800000).text, '1.0')
 
 
+# nointerpolation uint2 and float that share a register, out of a vertex program and into a fragment program:
+# compiled by fxc from a test shader, names stripped
+SHARED_REGISTER_VERTEX = (b'c-nPRJx{`55WZ3nsYbBMVvHfUI5-gp7YIT{n<yoeR7_0JfykthI4~HavmfyXI2srJf}<n;6$b|6q(0ZaZz&BDE_e6b^WHsoU^GkR`<LwR+vmx7{O;`e`upKWA)+gl2wz%<y~8#Dn)Xih32_uQ4eQY8'
+                          b'qY9sl6J3OG?gyB9Aw0r-*sZ{(1lN6opk~=-!?dbYwd(s@d(_x&mMyDpknOabcK5Q~GY#tZ`xbO{#5>ki6aAE+F4$3Ez9Q?h9<GG+MrVk}_!9itm}l=A^&-R<!Q^`!f?j#d`0r(|h+D~=_f5lEpmkFz'
+                          b'mw$|!j#w4@pCTV-QohDExH;r9E{PcXM!4T5Rvwbacha7hv)OV)nygFQy|tKMne+T49`}D;8s|}9p2Q?y4d~(AiH+*qOApLZ0{FbU`>3b#4{w3>XcKsu@i~jIujDvyl_;T$+iBw7N|9(yc+Qt0Ll-)<'
+                          b'8}Ikzek=I<X60L17d;%Jm>$BQDNzdXc}8A4D6sz+4Dtm)e<Yt%)&')
+SHARED_REGISTER_FRAGMENT = (b'c-nJ`aB_ZnNuFh|X`#=KyE%*j3mOkIGB7Zd010Lwtpmh!fcOFsdj`AvWiUX*Ie<8T0RkAIVj#c|#4!vAzzCCPhKMsl#hIaO78VAE;IQ}r|6tD$Pk%p#5Z4H2fBzsChSjTA`vdLMfvN-9r+{QGvVB1P'
+                            b'A&EulsU<*7!5%I_Aon@|u{sbZaWF6&2?&7A0I{8*>{Or;pA-bZW&r)f1QH8lU|=<3fQY$4)mbnwa2Y|>xk2TafQC0VG*~k*G}yx2V+Pdg1XZU6)e919f{HPM9K_IIZwF)o0O$%Sr2')
+
+
+class SharedRegister(unittest.TestCase):
+    def test_a_float_behind_integers_in_one_register_keeps_its_lane(self):
+        if not rebuild.D3DASM.is_file():
+            self.skipTest('d3dasm is not there')
+        with tempfile.TemporaryDirectory() as out:
+            keep, rebuild.CACHE = rebuild.CACHE, Path(out)
+            try:
+                vertex, fragment = (rebuild.decompile(zlib.decompress(base64.b85decode(x)), 'test') for x in (SHARED_REGISTER_VERTEX, SHARED_REGISTER_FRAGMENT))
+            finally:
+                rebuild.CACHE = keep
+        self.assertIn('precise uint3 o1 = (uint3)0;', vertex)
+        self.assertIn('asuint(_i1z)', fragment)
+
+
+class ConstantBranch(unittest.TestCase):
+    def test_a_loop_wrapped_in_if_true_loses_the_wrapper(self):
+        text = cross.opengl("""#ifdef FRAGMENT
+#version 410
+layout(location = 0) out vec4 SV_Target0;
+int u_xlati0;
+void main()
+{
+    u_xlati0 = 0;
+    while(true){
+        if(true){
+            u_xlati0 = u_xlati0 + 1;
+            if(u_xlati0 < 4){continue;}
+            break;
+        } else {
+            break;
+        }
+    }
+    SV_Target0 = vec4(float(u_xlati0));
+    return;
+}
+#endif
+""")['fragment'].finish()
+        self.assertNotIn('if (true)', text)
+        self.assertEqual(text.count('break;'), 1)
+
+    def test_spirv_takes_the_side_of_a_constant_condition(self):
+        # label 11 is a loop whose first block branches on `true`: the body continues, the other side leaves
+        module = assembled((15, 4, 1, *string('main')), (19, 2), (33, 3, 2), (20, 4), (41, 4, 5),
+                           (54, 2, 1, 0, 3), (248, 10), (249, 11), (248, 11), (246, 14, 13, 0), (250, 5, 12, 14),
+                           (248, 12), (249, 13), (248, 13), (249, 11), (248, 14), (253,), (56,))
+        text = spirv.Vulkan(module, types.SimpleNamespace()).finish()
+        self.assertIn('while (true)', text)
+        self.assertNotIn('if (true)', text)
+
+
+class SampledPrecision(unittest.TestCase):
+    def test_a_texture_is_reduced_only_where_what_it_returns_is(self):
+        code = [(61, [1, 10, 20]), (87, [2, 11, 10, 9])]        # load the texture 20, sample it
+        sampled = lambda decor: spirv.Vulkan.sampled_low(types.SimpleNamespace(code=code, decor=decor))
+        self.assertEqual(sampled({20: {0: []}, 10: {0: []}}), set())        # the mark of a plain `sampler2D`
+        self.assertEqual(sampled({11: {0: []}}), {20})
+
+    def test_bits_of_a_reduced_value_are_taken_after_widening(self):
+        low = cross.E('a', cross.replace(cross.num('float', 2), low='min16float'))
+        self.assertEqual(spirv.Vulkan.cast(types.SimpleNamespace(), low, 'uint').text, 'asuint((float2)a)')
+        self.assertEqual(spirv.Vulkan.fit(None, low, cross.num('float', 2)), '(float2)a')
+        self.assertEqual(spirv.Vulkan.fit(None, low, low.t), 'a')
+
+
 class TextureDirection(unittest.TestCase):
     def test_a_folded_grab_position_is_named_from_either_side(self):
         direct3d = 'void vert(out float4 _o0xyzw : SV_POSITION0)\n{\n    o0 = r0_2;\n    r1 = r0_2.xwy * float3(0.5, 0.5, -0.5);\n}'

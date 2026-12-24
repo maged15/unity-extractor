@@ -125,6 +125,7 @@ class Vulkan(Writer):
         for f in functions:
             for op, a in f:
                 self.count(op, a)
+        self.low_textures = self.sampled_low()
         late = []
         for op, a in self.code:
             if op == 54:
@@ -143,6 +144,19 @@ class Vulkan(Writer):
             self.outside(a)
         for f in sorted(functions, key=lambda f: f[0][1][1] == entry):
             self.function(f, f[0][1][1] == entry)
+
+    def sampled_low(self):
+        """The texture variables that are read only at reduced precision. The mark on the results says so: a `sampler2D`
+        carries one on the variable and none on what it returns, and declared `min16float` it would sample at 16 bits."""
+        origin, results = {}, {}
+        for op, a in self.code:
+            if op in (61, 65, 66, 83, 86, 100):
+                origin[a[1]] = origin.get(a[2], a[2])
+            elif 87 <= op <= 97:
+                results.setdefault(origin.get(a[2]), []).append(0 in self.decor.get(a[1], {}))
+        if None in results:                 # an image that cannot be traced to its variable
+            return set()
+        return {v for v, marks in results.items() if all(marks)}
 
     OPERANDS = {12: 4, 61: 2, 65: 2, 66: 2, 79: 2, 80: 2, 81: 2, 82: 2}
 
@@ -300,7 +314,8 @@ class Vulkan(Writer):
             if not name:
                 raise Unsupported(f'unnamed texture {where}')
             t.info['plain'] = name
-            t = self.relaxed(t, i)
+            if i in self.low_textures:
+                t = lowered(t, ('mediump',))
             self.texture(name, t)
             self.val[i] = E(name, t)
         elif t.kind == 'sampler':
@@ -543,7 +558,7 @@ class Vulkan(Writer):
             cond = self.use(a[0]) if op in (250, 251) else self.use(a[0]) if op == 254 else None
             self.settle()
             for name, v in self.phi.get(at, ()):
-                self.out(f'{name} = {self.use(v).text};')
+                self.out(f'{name} = {self.fit(self.use(v), dict(self.local)[name])};')
             if loop:
                 self.out('[loop]')
                 self.out('while (true)')
@@ -599,6 +614,10 @@ class Vulkan(Writer):
 
     def branch(self, cond, a, merge, around):
         inner = [*around, ('end', merge)] if merge is not None else around
+        if cond.text in ('true', 'false'):
+            # Only the side taken: Unity's compilers miscompile a loop whose body is `if (true) { .. continue; } else break;`.
+            self.flow(a[1 if cond.text == 'true' else 2], inner)
+            return
         yes, no = [], []
         for target, into in ((a[1], yes), (a[2], no)):
             keep, self.lines = self.lines, []
@@ -656,12 +675,19 @@ class Vulkan(Writer):
         name = self.fresh(e.t)
         t = self.relaxed(T(e.t.base, e.t.n, e.t.dims), i)
         self.local.append((name, t))
-        self.out(f'{name} = {e.text};')
+        self.out(f'{name} = {self.fit(e, t)};')
         self.val[i] = E(name, replace(e.t, low=t.low))
         self.reads[i] = set()
         self.pending.pop(i, None)
         if not t.low:
             self.narrow.discard(i)
+
+    def fit(self, e, to):
+        """`e` as what is assigned to a `to`. A reduced value says that it widens: where `to` is one of the registers that
+        hold integer bits, `asuint` is put around it, and that takes no 16 bit floats."""
+        if e.t.low and e.t.base == 'float' and not to.low:
+            return f'({num("float", e.t.n).text}){e.p}'
+        return e.text
 
     def changing(self, name):
         """`name` is about to change: write out what still waits to read it."""
@@ -698,6 +724,8 @@ class Vulkan(Writer):
             wide = num('uint' if e.t.base == 'uint' else 'int', e.t.n)
             e = E(f'({wide.text}){e.p}', wide, False)
             return self.cast(e, base)
+        if e.t.low and e.t.base == 'float':             # nor 16 bit floats
+            return E(f'as{base}(({num("float", e.t.n).text}){e.p})', num(base, e.t.n))
         return E(f'as{base}({e.text})', num(base, e.t.n))
 
     def pointer(self, i, a):
@@ -980,7 +1008,7 @@ class Vulkan(Writer):
         if p.special[:1] == ('rawitem',):
             self.out(f'{p.special[1]}.Store({p.special[2]}, {self.cast(v, "uint").text});')
         elif p.text != v.text:
-            self.out(f'{p.text} = {v.text};')
+            self.out(f'{p.text} = {self.fit(v, p.t)};')
 
     def atomic_op(self, op, a):
         p = self.val[a[2]]
