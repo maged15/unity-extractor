@@ -13,7 +13,7 @@ import native  # noqa: E402
 import program  # noqa: E402
 import x64  # noqa: E402
 from machine import E, Block, binary, const  # noqa: E402
-from shapes import Shapes, Type, Unknown  # noqa: E402
+from shapes import BYTES, Shapes, Type, Unknown  # noqa: E402
 
 BASE = 0x10000
 
@@ -744,3 +744,45 @@ prim_bool = program.prim('bool')
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class Addresses(unittest.TestCase):
+    """The address of a struct is also that of its first field: what is meant says the type that is wanted."""
+    STRING = program.prim('string')
+    INNER = Type('def', 'Inner', 1, value=True)
+    OUTER = Type('def', 'Outer', 2, value=True)
+
+    def lifter(self):
+        rows = {1: [(0, 10, program.prim('int')), (8, 11, self.STRING)], 2: [(0, 20, self.INNER), (16, 21, program.prim('long'))]}
+
+        class Fake(Shapes):
+            def fields(self, t):
+                return rows.get(t.index, [])
+
+            def measure(self, t):
+                return ({1: 16, 2: 24}.get(t.index) or BYTES.get(self.simple(t)) or 8), 8
+
+        x = lift.Lifter.__new__(lift.Lifter)
+        x.s = Fake(SimpleNamespace(enum_type=lambda i: None, w=8, m=None))
+        x.p = SimpleNamespace(w=8)
+        return x
+
+    def test_the_first_field_is_not_the_struct(self):
+        x = self.lifter()
+        for v in (E('local', (0,), 64, False, self.OUTER.ref()), E('param', 0, 64, False, self.OUTER.ref())):
+            got = x.pointed(v, program.prim('int').ref())
+            self.assertEqual((got.op, [f for f, _ in got.a[3]]), ('addr', [20, 10]))
+        got = x.pointed(E('unbox', (E('param', 0, 64), self.OUTER), 64), self.INNER.ref())
+        self.assertEqual((got.op, [f for f, _ in got.a[3]]), ('addr', [20]))
+
+    def test_the_wanted_type_is_taken_as_it_is(self):
+        x = self.lifter()
+        for t in (self.OUTER, self.STRING):
+            v = E('local', (0,), 64, False, t.ref())
+            self.assertIs(x.pointed(v, t.ref()), v)
+        v = E('local', (0,), 64, False, self.STRING.ref())
+        self.assertIs(x.pointed(v, program.prim('object').ref()), v)
+
+    def test_no_field_of_the_type_is_refused(self):
+        with self.assertRaises(Unknown):
+            self.lifter().pointed(E('local', (0,), 64, False, self.OUTER.ref()), program.prim('float').ref())

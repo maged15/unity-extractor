@@ -3046,10 +3046,14 @@ class Lifter:
         return None
 
     def pointed(self, v, t):
-        """The address of a variable, field or array element that is passed on."""
+        """The address of a variable, field or array element that is passed on. An address says nothing about
+        what is meant: that of a struct is also that of its first field, so it is taken as it is only when
+        what lies there is of the wanted type."""
         v = real(v)
         if v.op in ('local', 'unbox') or v.t is not None and self.s.pointer(v.t):
-            return v
+            u = self.pointee(v)
+            if u is None or self.alike(u, t.plain()):
+                return v
         got = self.chosen(v, self.s.measure(t.plain())[0])
         if got and not got[1] and self.s.regular(got[0].t) == self.s.regular(t):
             return got[0]
@@ -3072,6 +3076,23 @@ class Lifter:
             if o == off and self.s.regular(u) == self.s.regular(t):
                 return E('addr', (kind, x, y, path), 64, False, t)
         raise Unknown(f'the address of something that is no {t.name}')
+
+    def pointee(self, v):
+        """What a variable, a box or a typed address leads to; None when its type does not tell."""
+        if v.op == 'unbox':
+            return v.a[1]
+        if v.t.byref:
+            return v.t.plain()
+        return v.t.of if v.t.kind == 'ptr' and v.t.of.name != 'void' else None
+
+    def alike(self, a, b):
+        """True when a place of one type can stand for a place of the other: the same type, an enum for its
+        number, or references, which shared code cannot tell apart."""
+        if self.s.regular(a) == self.s.regular(b) or self.s.simple(a) is not None and self.s.simple(a) == self.s.simple(b):
+            return True
+        if a.kind == b.kind == 'inst' and a.index == b.index:
+            return all(map(self.alike, a.args, b.args))
+        return 'var' not in (a.kind, b.kind) and self.s.reference(a) and self.s.reference(b)
 
     def around(self, addr, n):
         """[(type, offset in it)] of what lies around n bytes at an address, the smallest first."""
@@ -3535,7 +3556,8 @@ class Lifter:
             parts = [(o, n, self.half(self.read(w)) if n == 4 else self.read(w)) for o, n, w in self.conv.results(t)]
             self.b.term = ('return', self.build(t, self.scatter(t, lambda o, n: self.gather_wide(parts, o, n))))
         else:
-            self.b.term = ('return', self.argument(t, self.conv.results(t)))
+            v = self.argument(t, self.conv.results(t))
+            self.b.term = ('return', self.pointed(v, t) if t.byref and not isc(v) else v)
 
     def returned(self, e):
         """A call in place of the end: its result is the method's."""
