@@ -1,13 +1,14 @@
 """Correct MonoBehaviour layouts for shipped player data.
 
-TypeTreeGeneratorAPI builds a class's layout from the game's assemblies, with four mistakes that make
-UnityPy misread real objects, or nothing at all:
+TypeTreeGeneratorAPI builds a class's layout from the game's assemblies, with mistakes that make
+UnityPy misread real objects, or nothing at all, or name values as Unity does not:
   - its wrapper sends and reads names as ASCII, so a class or field in another script fails;
   - a float[,] field is laid out as a float and an IntPtr as a type of its own, though Unity saves neither, and a
     RectInt or a fixed size buffer is left out, though Unity saves both (signatures.py settles that in the assemblies
     before the library reads them);
   - RectInt, SphericalHarmonicsL2 and Hash128 then come without their contents, and a fixed size buffer in the form of
     the C# compiler rather than as the array Unity writes;
+  - the values of a Matrix4x4 get names of the other order, which Unity does not find;
   - a string[] / List<string> field is typed "string" instead of a vector, so the reader takes the
     array for one string and loses everything after it (WeaponAudio, Rewired joystick maps, ...);
   - m_Enabled is not marked aligned, though the data pads it to 4 bytes, so m_Script reads three
@@ -33,7 +34,7 @@ BUFFER = re.compile(r'<.*>e__FixedBuffer')
 
 def completed(rows):
     """[(level, type, name, flag)] of a layout, with what the library leaves empty or in the compiler's form made as Unity saves it."""
-    out, i = [], 0
+    out, i, rows = [], 0, list(rows)
     while i < len(rows):
         level, kind, name, flag = rows[i]
         leaf = i + 1 == len(rows) or rows[i + 1][0] <= level
@@ -42,6 +43,10 @@ def completed(rows):
             i += 2
             continue
         out.append(rows[i])
+        if kind == 'Matrix4x4' and not leaf and rows[i + 1][2] == 'm00':        # the values come row by row: e01 is what it calls m10
+            for j in range(i + 1, i + 17):
+                under, k, n, f = rows[j]
+                rows[j] = under, k, f'e{n[2]}{n[1]}', f
         if leaf and kind in CONTENTS:
             out += [(level + 1, t, n, 0) for t, n in CONTENTS[kind]]
         i += 1

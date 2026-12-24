@@ -125,6 +125,13 @@ class Completed(unittest.TestCase):
         self.assertEqual([r[0] for r in got[-8:]], [1, 2, 3, 3, 4, 4, 4, 4])          # the elements of a list are filled, not the list
 
 
+    def test_the_values_of_a_matrix_get_the_names_unity_reads(self):
+        library = [f'm{row}{column}' for column in range(4) for row in range(4)]                # the order the library names them in
+        rows = [(1, 'Matrix4x4', 'm', 0)] + [(2, 'float', n, 0) for n in library] + [(1, 'int', 'm00', 0)]
+        got = [r[2] for r in layouts.completed(rows)]
+        self.assertEqual(got, ['m'] + [f'e{a}{b}' for a in range(4) for b in range(4)] + ['m00'])
+
+
 class Names(unittest.TestCase):
     def test_names_of_any_script_go_to_the_library_and_come_back(self):
         class Native(ctypes.Structure):
