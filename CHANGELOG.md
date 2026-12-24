@@ -67,7 +67,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   FMOD library that UnityPy brings, where it has it.
 - A name in the game's code that is not valid text ended the run while the report was written.
 - Scripts that derive from a class with `[SerializeReference]` fields could not be read.
-- The contents of the game's own asset bundles under `StreamingAssets` were left out without a word.
+- The contents of the game's own asset bundles under `StreamingAssets` were left out without a word. A bundle that is cut
+  short, damaged, or holds files with the names of the game's own is named in the report and does not stand in for them.
 
 ## 0.1.0 - 2026-12-23
 

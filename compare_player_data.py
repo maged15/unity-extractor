@@ -33,6 +33,7 @@ from pathlib import Path
 
 import UnityPy
 import newer_unity  # noqa: F401
+import unpack
 from unpack import data_dir  # noqa: F401
 from UnityPy.helpers import TypeTreeHelper
 from layouts import ShippedLayouts as TypeTreeGenerator
@@ -49,6 +50,16 @@ BOOST = TypeTreeHelper.read_typetree_boost
 def starts_like_a_bundle(path):
     with open(path, 'rb') as f:
         return f.read(8) == b'UnityFS\0'
+
+
+def whole(path):
+    """Refuse a bundle shorter than its header says: the library reads what is there and reports nothing."""
+    with open(path, 'rb') as f:
+        r = unpack.Reader(f)
+        r.text(), r.get('I'), r.text(), r.text()
+        size, = r.get('q')
+    if path.stat().st_size < size:
+        raise ValueError(f'cut short: {path.stat().st_size} of {size} bytes')
 
 
 def settings_tree(obj):
@@ -90,20 +101,35 @@ class Side:
         root = self.data / 'StreamingAssets'
         addressed = sorted((root / 'aa').rglob('*.bundle'))
         own = [p for p in sorted(root.rglob('*')) if p not in set(addressed) and p.is_file() and starts_like_a_bundle(p)]
-        seen = set()
+        game = {p.name.lower() for d in (self.data, self.data / 'Resources') if d.is_dir() for p in d.iterdir() if p.is_file()}
         for p in addressed + own:
             rel = p.relative_to(root).as_posix()
+            before = dict(self.env.cabs)
             try:
+                whole(p)
                 files = self.env.load_file(str(p)).files
-                inside = [n.lower() for n in files]
+                objects = [o for f in files.values() for o in getattr(f, 'objects', {}).values()]
             except Exception as e:  # noqa: BLE001 -- encrypted or damaged: named, and the others are read
                 self.bundles_left.append((rel, f'{type(e).__name__} {str(e)[:120]}'))
                 continue
-            if seen.intersection(inside):
-                self.bundles_left.append((rel, 'another bundle has a file of the same name, and only one of the two is read'))
-            seen.update(inside)
-            objects = (o for f in files.values() for o in getattr(f, 'objects', {}).values())
-            if p in own and any(o.type.name not in ('AssetBundle', 'AssetBundleManifest') for o in objects):
+            names = {UnityPy.environment.simplify_name(n) for n in files}
+            why = None
+            if names & game:                        # a build of its own: its files must not stand in for the game's
+                why = 'it has files with the names of files of the game itself'
+                drop = names
+            else:
+                drop = names & before.keys()
+                if drop:
+                    why = 'another bundle has a file of the same name, and only the first of the two is read'
+                elif any(not hasattr(f, 'objects') and not n.lower().endswith(('.ress', '.resource')) for n, f in files.items()):
+                    why = 'a file in it is not one Unity\'s format can be read from (damaged or encrypted)'
+            for n in drop:                          # the first of a name stays
+                self.env.cabs.pop(n, None)
+                if n in before:
+                    self.env.cabs[n] = before[n]
+            if why:
+                self.bundles_left.append((rel, why))
+            elif p in own and any(o.type.name not in ('AssetBundle', 'AssetBundleManifest') for o in objects):
                 self.own_bundles.append(rel)
 
     def file(self, name: str):

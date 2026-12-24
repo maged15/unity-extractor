@@ -64,8 +64,12 @@ class OwnAssetBundles(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d, 'StreamingAssets')
             (root / 'more').mkdir(parents=True)
-            (root / 'sounds').write_bytes(unity_fs({'CAB-one': b'x' * 8}))
-            (root / 'more/pictures.pack').write_bytes(unity_fs({'CAB-one': b'y' * 8}))
+            (root / 'sounds').write_bytes(unity_fs({'CAB-one.resS': b'x' * 8}))
+            (root / 'more/pictures.pack').write_bytes(unity_fs({'CAB-one.resS': b'y' * 8}))
+            (root / 'half').write_bytes(unity_fs({'CAB-two.resS': b'z' * 800})[:200])
+            (root / 'odd').write_bytes(unity_fs({'CAB-three': b'?' * 8}))
+            (root / 'old_build').write_bytes(unity_fs({'sharedassets0.assets': b'o' * 8}))
+            Path(d, 'sharedassets0.assets').write_bytes(b'the game')
             (root / 'broken').write_bytes(b'UnityFS\0' + b'\xff' * 20)
             (root / 'notes.txt').write_bytes(b'not a bundle')
             side = object.__new__(cpd.Side)
@@ -73,7 +77,9 @@ class OwnAssetBundles(unittest.TestCase):
             side.own_bundles, side.bundles_left = [], []
             side.load_bundles()
             self.assertEqual(side.own_bundles, [])                  # nothing in them is an asset
-            self.assertEqual([n for n, _ in side.bundles_left], ['broken', 'sounds'])
+            self.assertEqual([n for n, _ in side.bundles_left], ['broken', 'half', 'odd', 'old_build', 'sounds'])
+            self.assertNotIn('sharedassets0.assets', side.env.cabs)      # the game's own file is still to be read
+            self.assertEqual(side.env.cabs['cab-one.ress'].bytes, b'y' * 8)
 
 
 class UnreadableCode(unittest.TestCase):
