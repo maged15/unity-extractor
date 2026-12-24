@@ -100,20 +100,24 @@ def why_not(data):
     """Why a sprite's source texture cannot be cut out of its page, or None. data: the sprite's entry in the atlas."""
     if data['settingsRaw'] >> 2 & 15 not in FLIPS:
         return 'packed turned by 90 degrees'
-    if data['alphaTexture']['m_PathID']:
-        return 'its alpha is in a second texture'
     if abs(data.get('downscaleMultiplier', 1) - 1) > 1e-6:
         return 'packed scaled down (variant atlas)'
     return None
 
 
-def cut_out(page, sprite, data):
+def cut_out(page, sprite, data, alpha=None):
     """(source texture of a packed sprite as RGBA bytes, bottom row first, width, height).
-    page: the atlas page as a PIL image; data: the sprite's entry in the atlas. Raises ValueError for what is not understood."""
+    page: the atlas page as a PIL image; data: the sprite's entry in the atlas; alpha: the page of the entry's alphaTexture,
+    which Unity's sprite shaders read the alpha from, in its red channel. Raises ValueError for what is not understood."""
     from PIL import Image, ImageChops, ImageDraw, ImageFilter
     rect, raw = sprite['m_Rect'], data['settingsRaw']
     if why := why_not(data):
         raise ValueError(why)
+    if data['alphaTexture']['m_PathID']:
+        if alpha is None or alpha.size != page.size:
+            raise ValueError('its alpha is in a second texture that does not fit its page')
+        page = page.convert('RGBA')
+        page.putalpha(alpha.convert('RGBA').getchannel('R'))
     mirrored, upside = FLIPS[raw >> 2 & 15]
     w, h = rect['width'], rect['height']
     tight, offset = data['textureRect'], data['textureRectOffset']
@@ -144,6 +148,18 @@ def cut_out(page, sprite, data):
     return whole.transpose(Image.FLIP_TOP_BOTTOM).tobytes(), whole.width, whole.height
 
 
+def second_page(r, sf, data):
+    """Why the alpha page of an atlas entry cannot be used, or None: it has to be in the build and as large as its page."""
+    if not data['alphaTexture']['m_PathID']:
+        return None
+    sizes = []
+    for t in (r.b.target(sf, data['texture']), r.b.target(sf, data['alphaTexture'])):
+        if t and t[1] is not None and t[2] in t[1].objects:
+            tree = t[1].objects[t[2]].read_typetree()
+            sizes.append((tree['m_Width'], tree['m_Height']))
+    return None if len(sizes) == 2 and sizes[0] == sizes[1] else 'its alpha is in a second texture that does not fit its page'
+
+
 def plan_cutouts(r, file):
     """A file for the source texture of every packed sprite that has none. file: recover.File."""
     r.cutouts, taken, pages, kept, lost = {}, set(), set(), set(), {}
@@ -156,9 +172,9 @@ def plan_cutouts(r, file):
                 continue
             entries = {render_key(k): v for k, v in pairs(tree['m_RenderDataMap'])}
             for v in entries.values():                                  # a page stays only where a sprite could not be cut out of it
-                t = r.b.target(sf, v['texture'])
-                if t and t[1] is not None:
-                    (kept if why_not(v) else pages).add((t[1].name, t[2]))
+                for t in (r.b.target(sf, v['texture']), r.b.target(sf, v['alphaTexture'])):
+                    if t and t[1] is not None:
+                        (kept if why_not(v) or second_page(r, sf, v) else pages).add((t[1].name, t[2]))
             for p in tree['m_PackedSprites']:
                 t = r.b.target(sf, p)
                 if not t or t[1] is None or t[2] not in t[1].objects:
@@ -174,7 +190,7 @@ def plan_cutouts(r, file):
                 data = entries.get(render_key(sprite['m_RenderDataKey']))
                 if sprite['m_RD']['texture']['m_PathID'] or data is None:
                     continue
-                if why := why_not(data):                                # another atlas may hold a usable copy
+                if why := why_not(data) or second_page(r, sf, data):    # another atlas may hold a usable copy
                     lost[k] = f"{sprite['m_Name']}: {why}"
                     continue
                 taken.add(k)
@@ -210,11 +226,13 @@ def write_cutout(r, f):
     sf = r.b.side.env.get_cab(name) or r.b.side.file(name)
     home = r.b.side.env.get_cab(k[0]) or r.b.side.file(k[0])
     sprite = home.objects[k[1]].read_typetree()
-    t = r.b.target(sf, data['texture'])
+    t, a = r.b.target(sf, data['texture']), r.b.target(sf, data['alphaTexture'])
     page = t[1].objects[t[2]]
-    if getattr(r, 'page', (None,))[0] != (t[1].name, t[2]):
-        r.page = ((t[1].name, t[2]), page.read().image, page.read_typetree())
-    pixels, width, height = cut_out(r.page[1], sprite, data)
+    at = tuple((x[1].name, x[2]) for x in (t, a) if x and x[1] is not None)
+    if getattr(r, 'page', (None,))[0] != at:
+        second = a[1].objects[a[2]].read().image if len(at) > 1 else None
+        r.page = (at, page.read().image, page.read_typetree(), second)
+    pixels, width, height = cut_out(r.page[1], sprite, data, r.page[3])
     old = r.page[2]
     tree = {**old, 'm_Name': sprite['m_Name'], 'm_Width': width, 'm_Height': height, 'm_CompleteImageSize': len(pixels), 'm_TextureFormat': 4, 'm_MipCount': 1, 'm_IsReadable': False,
             'm_ImageCount': 1, 'image data': pixels, 'm_StreamData': {'offset': 0, 'size': 0, 'path': ''}}

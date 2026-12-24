@@ -91,9 +91,20 @@ class Atlases(unittest.TestCase):
 
     def test_what_is_not_understood_is_said_and_not_guessed(self):
         page = Image.new('RGBA', (8, 8))
-        for data, why in ((entry(0, 0, 4, 4, turn=4), '90 degrees'), ({**entry(0, 0, 4, 4), 'alphaTexture': {'m_PathID': 9}}, 'second texture'), ({**entry(0, 0, 4, 4), 'downscaleMultiplier': .5}, 'scaled down')):
+        for data, why in ((entry(0, 0, 4, 4, turn=4), '90 degrees'), ({**entry(0, 0, 4, 4), 'alphaTexture': {'m_PathID': 9}}, 'does not fit'), ({**entry(0, 0, 4, 4), 'downscaleMultiplier': .5}, 'scaled down')):
             with self.assertRaisesRegex(ValueError, why):
                 ef.cut_out(page, sprite(4.0, 4.0, ((0, 0), (4, 0), (4, 4), (0, 4))), data)
+
+    def test_alpha_in_a_second_texture_is_taken_from_its_red_channel(self):
+        page = Image.new('RGB', (8, 8), (1, 2, 3))
+        alpha = Image.new('RGB', (8, 8), (0, 90, 90))
+        alpha.putpixel((1, 7), (200, 0, 0))                             # the pixel at (1, 0), counted from the bottom
+        data = {**entry(0, 0, 4, 4), 'alphaTexture': {'m_PathID': 9}}
+        pixels, w, h = ef.cut_out(page, sprite(4.0, 4.0, ((0, 0), (4, 0), (4, 4), (0, 4))), data, alpha)
+        self.assertEqual(tuple(pixels[4:8]), (1, 2, 3, 200))
+        self.assertEqual(tuple(pixels[:4]), (1, 2, 3, 0))
+        with self.assertRaisesRegex(ValueError, 'does not fit'):
+            ef.cut_out(page, sprite(4.0, 4.0, ((0, 0), (4, 0), (4, 4), (0, 4))), data, alpha.resize((4, 4)))
 
     def test_a_sprite_that_cannot_be_cut_out_gets_no_texture_file(self):
         """A reference to a file that is never written would be worse than the empty one the build has."""
