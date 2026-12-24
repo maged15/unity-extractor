@@ -37,7 +37,7 @@ Unpack and start. Python and the shader decompiler are inside; nothing has to be
 
 | | Get | Start |
 |---|---|---|
-| **Windows** (64-bit x86) | the `.zip` from the [latest release](https://github.com/maged15/unity-extractor/releases/latest) | double-click `unity-extractor.bat`, or drop the game's folder on it |
+| **Windows** (64-bit x86) | the `.zip` from the [latest release](https://github.com/maged15/unity-extractor/releases/latest) | double-click `unity-extractor.bat` |
 | **Linux** (64-bit x86) | the `.tar.gz` from the [latest release](https://github.com/maged15/unity-extractor/releases/latest) | run `./unity-extractor.sh` |
 | **Anything else, or the newest state** | [run from source](#run-from-source) | `python unity_extractor.py` |
 
