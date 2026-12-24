@@ -28,6 +28,7 @@ HELPERS = {
     'gl_extract': 'uint gl_extract(uint v, int at, int n) { return n == 0 ? 0u : (v << (32 - n - at)) >> (32 - n); }\nint gl_extract(int v, int at, int n) { return n == 0 ? 0 : (v << (32 - n - at)) >> (32 - n); }',
     'gl_pack_half': 'uint gl_pack_half(float2 v) { return f32tof16(v.x) | f32tof16(v.y) << 16; }',
     'gl_unpack_half': 'float2 gl_unpack_half(uint v) { return float2(f16tof32(v), f16tof32(v >> 16)); }',
+    'gl_mul_high': 'uint gl_mul_high(uint a, uint b) { uint l = (a & 0xffffu) * (b & 0xffffu), m = (a >> 16) * (b & 0xffffu) + (l >> 16), n = (a & 0xffffu) * (b >> 16) + (m & 0xffffu); return (a >> 16) * (b >> 16) + (m >> 16) + (n >> 16); }\nint gl_mul_high(int a, int b) { return asint(gl_mul_high(asuint(a), asuint(b))) - (a < 0 ? b : 0) - (b < 0 ? a : 0); }',
     'gl_mod': 'float4 gl_mod(float4 a, float4 b) { return a - b * floor(a / b); }',
     'gl_column': 'float4 gl_column(float4x4 m, uint i) { return float4(m[0][i], m[1][i], m[2][i], m[3][i]); }',
 }

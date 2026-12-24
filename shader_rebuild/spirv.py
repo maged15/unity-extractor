@@ -61,6 +61,8 @@ class Names:
 
 
 class Vulkan(Writer):
+    turned = True                       # Unity's Vulkan programs draw upside down
+
     def __init__(self, words, names, flips=True, located=False):
         super().__init__('', '')
         self.located = located              # whether varyings are named by their location alone
@@ -492,7 +494,7 @@ class Vulkan(Writer):
         self.flow(first, [])
         self.depth = 0
         lines = self.lines[head:]
-        if main and self.stage == 'geometry':
+        if main and self.stage == 'geometry' and self.turned:
             lines = self.unflipped(lines)
         if main and self.stage in ('vertex', 'domain') and self.flips:
             if lines[-1].strip() == 'return;':
