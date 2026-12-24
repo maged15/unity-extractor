@@ -50,6 +50,11 @@ CUBE_SHADOWS = '''#if !defined(SHADER_API_D3D11) && defined(SHADER_STAGE_FRAGMEN
 #endif
 '''
 
+
+def cube_shadows(text: str) -> str:
+    return CUBE_SHADOWS + text if re.search(r'^TextureCube\w*<[^;]*> (\w+)[^;]*;(?=[\s\S]*\b\1\.SampleCmpLevelZero\()', text, re.M) else text
+
+
 PLAIN_BUFFERS = '''#if defined(SHADER_API_D3D11)
 #define BUFFER(name, slot) cbuffer name : register(slot) {
 #define AT(place) : packoffset(place)
@@ -340,9 +345,7 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
                     readers = [decompile(v.dxbc, stamp) for v in plan.stages.get('progFragment', ())] if feeds else []
                     for v in variants if not translated else ():
                         named, report = naming.name_program(decompile(v.dxbc, stamp), v.params)
-                        named = plain_buffers(interpolated(named, readers))
-                        if re.search(r'^TextureCube\w*<[^;]*> (\w+)[^;]*;(?=[\s\S]*\b\1\.SampleCmpLevelZero\()', named, re.M):
-                            named = CUBE_SHADOWS + named
+                        named = cube_shadows(plain_buffers(interpolated(named, readers)))
                         chosen.setdefault((v.keywords, frozenset(plan.relevant[stage])), store(v, named))
                     for i, ((kws, relevant), fname) in enumerate(sorted(chosen.items(), key=lambda kv: sorted(kv[0][0]))):
                         inner.append(f'\t#{"if" if i == 0 else "elif"} {planning.condition(kws, relevant)}')

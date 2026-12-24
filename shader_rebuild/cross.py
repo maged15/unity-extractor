@@ -851,17 +851,35 @@ def fitted(text, t, to):
     return f'({text}).{AXES[:to.n]}' if t.n > to.n else text if t.n == to.n else f'{to.text}({text}, {", ".join(["0"] * (to.n - t.n))})'
 
 
+def spread(ports):
+    """The ports with every array taken apart: Unity's compiler for OpenGL, Vulkan and Metal cannot index one that is an input."""
+    out = []
+    for p in ports:
+        if p.t.dims:
+            m = re.fullmatch(r'(.*?)(\d*)', p.semantic)
+            out += [Port(f'{p.name}[{k}]' if p.name else '', f'{m[1]}{int(m[2] or 0) + k}', replace(p.t, dims=()), p.how, p.order) for k in range(p.t.dims[0])]
+        else:
+            out.append(p)
+    return out
+
+
+def of_point(name, k):
+    """A port of control point or corner `k`: the point comes before the place in an array."""
+    m = re.fullmatch(r'(\w+)(\[\d+\])?', name)
+    return f'{m[1]}[{k}]{m[2] or ""}'
+
+
 def link(first, then):
     """One list of varyings for every program of two adjoining stages: Direct3D matches them by position, so all must declare the same."""
     wanted = {p.semantic for p in (i for s in then for i in s.inputs) if p.name == 'gl_in_Position'}       # a geometry program reads positions
     out = {}
     for p in first:
-        for o in p.outputs:
+        for o in spread(p.outputs):
             if between(o) or o.semantic in wanted:
                 have = out.get(o.semantic)
                 out[o.semantic] = Port('', o.semantic, o.t if have is None or o.t.n > have.t.n else have.t, have.how if have else o.how)
     for p in then:
-        for i in p.inputs:
+        for i in spread(p.inputs):
             if between(i) or i.name == 'gl_in_Position':
                 have = out.get(i.semantic)
                 out[i.semantic] = Port('', i.semantic, i.t if have is None or i.t.n > have.t.n else have.t, i.how or (have.how if have else ''))
@@ -891,11 +909,12 @@ def tessellated(stages):
         copies_points(p)
     patches = {}
     for p in [*hulls, *domains]:
-        for port in p.patches:
+        for port in spread(p.patches):
             have = patches.get(port.semantic)
             patches[port.semantic] = Port('', port.semantic, port.t if have is None or port.t.n > have.t.n else have.t)
     for p in [*hulls, *domains]:
-        p.tess, p.points, p.agreed = domains[0].tess, hulls[0].points, [patches[k] for k in sorted(patches)]
+        p.tess = {**(p if p.stage == 'hull' else hulls[0]).tess, **domains[0].tess}               # Direct3D 12 says it in the hull program, the others in the domain program
+        p.points, p.agreed = hulls[0].points, [patches[k] for k in sorted(patches)]
 
 
 def copies_points(hull):
@@ -909,7 +928,7 @@ def copies_points(hull):
 
 
 FACTORS = {'triangles': ('tri', 3, 1), 'quads': ('quad', 4, 2), 'isolines': ('isoline', 2, 0)}       # domain, edge factors, inside factors
-SPACING = {'equal_spacing': 'integer', 'fractional_even_spacing': 'fractional_even', 'fractional_odd_spacing': 'fractional_odd'}
+SPACING = {'equal_spacing': 'integer', 'pow2': 'pow2', 'fractional_even_spacing': 'fractional_even', 'fractional_odd_spacing': 'fractional_odd'}
 
 
 SM5 = re.compile(r'\b(StructuredBuffer|ByteAddressBuffer|RW\w+<|firstbit(?:low|high)|countbits|reversebits|f16tof32|f32tof16|mad|ddx_(?:fine|coarse)|ddy_(?:fine|coarse)|Gather\w*|CalculateLevelOfDetail\w*|SV_SampleIndex|SV_Coverage|InterlockedAdd)\b')
@@ -941,7 +960,7 @@ class Writer(Program):
         if self.stage == 'hull' and 'barrier();' in body:       # from Vulkan: still one function for both parts
             body = split_at_barrier(body)
         body, head = self.kept_bits(body, head)
-        ins, outs = list(self.inputs), list(self.outputs)
+        ins, outs = spread(self.inputs), spread(self.outputs)
         own, made = {}, {}                  # this program's own ports, by semantic: inputs and outputs
         for side, agreed, mine_all in ((ins, before, own), (outs, after, made)):
             if agreed is None:
@@ -992,9 +1011,9 @@ class Writer(Program):
 
     def corners(self, name, sem, t, how, order=0):
         """An input with one value for each vertex of the primitive."""
-        self.inputs.append(Port(name, sem, replace(t, dims=()), how, order))
+        self.inputs.append(Port(name, sem, replace(t, dims=t.dims[1:]), how, order))
         self.incoming.add(name)
-        t = replace(t, dims=(CORNERS[self.input_shape][1] if self.stage == 'geometry' else 0,))
+        t = replace(t, dims=(CORNERS[self.input_shape][1] if self.stage == 'geometry' else 0, *t.dims[1:]))
         self.private[name] = t
         self.scope[0][name] = E(name, t)
 
@@ -1009,7 +1028,7 @@ class Writer(Program):
         stream = f'inout {STREAMS[self.output_shape]}<StageOut> gs_stream'
         body = body.replace('void gl_main()', f'void gl_main({stream})')
         params = [f'{primitive} StageIn i[{count}]']
-        setup = [f'\t\t{p.name}[k] = {fitted(f"i[k].m{i}", p.t, own.get(p.semantic, p).t)};' for i, p in enumerate(corner) if p.name]
+        setup = [f'\t\t{of_point(p.name, "k")} = {fitted(f"i[k].m{i}", p.t, own.get(p.semantic, p).t)};' for i, p in enumerate(corner) if p.name]
         setup = [f'\tfor (int k = 0; k < {count}; k++)', '\t{', *setup, '\t}'] if setup else []
         for name, p in counted.items():
             params.append(f'uint {name}_in : {p.semantic}')
@@ -1025,11 +1044,11 @@ class Writer(Program):
         record = lambda name, ports: [f'struct {name}', '{'] + [member(p, i) for i, p in enumerate(ports)] + ['};']
         constants = [f'\tfloat outer[{edges}] : SV_TessFactor;'] + ([f'\tfloat inner[{inside}] : SV_InsideTessFactor;'] if inside else [])
         constants = ['struct PatchOut', '{', *constants, *(f'\t{p.t.text} c{i} : {p.semantic};' for i, p in enumerate(self.agreed)), '};']
-        names = {p.semantic: p for p in self.patches}
+        names = {p.semantic: p for p in spread(self.patches)}
         corners = [p for p in ins if p.semantic not in ('SV_PrimitiveID', 'SV_DomainLocation')]
         primitive = 'gl_PrimitiveID' in self.builtins
-        copy = lambda source, size: [f'\tfor (int k = 0; k < {size}; k++)', '\t{', *(f'\t\t{p.name}[k] = {fitted(f"{source}[k].m{i}", p.t, own.get(p.semantic, p).t)};' for i, p in enumerate(corners) if p.name), '\t}']
-        head = [re.sub(r'^(static \S+ (\w+))\[0\];$', lambda m: f'{m[1]}[{self.input_points() if m[2] in self.incoming else count}];', line) for line in head]
+        copy = lambda source, size: [f'\tfor (int k = 0; k < {size}; k++)', '\t{', *(f'\t\t{of_point(p.name, "k")} = {fitted(f"{source}[k].m{i}", p.t, own.get(p.semantic, p).t)};' for i, p in enumerate(corners) if p.name), '\t}']
+        head = [re.sub(r'^(static \S+ (\w+))\[0\]((?:\[\d+\])*;)$', lambda m: f'{m[1]}[{self.input_points() if m[2] in self.incoming else count}]{m[3]}', line) for line in head]
         if self.stage == 'domain':
             points = [*record('StageIn', corners), *constants, *record('StageOut', outs)]
             setup = copy('patch', count) + [f'\t{names[p.semantic].name} = {fitted(f"f.c{i}", p.t, names[p.semantic].t)};' for i, p in enumerate(self.agreed) if p.semantic in names]
@@ -1049,14 +1068,14 @@ class Writer(Program):
         size = self.input_points()
         given = f'InputPatch<StageIn, {size}> patch'
         identity = ['\tgl_PrimitiveID = int(primitive);'] if primitive else []
-        fill = [f'\to.m{i} = {fitted(p.name + "[id]", made[p.semantic].t if p.semantic in made else p.t, p.t)};' if p.name else f'\to.m{i} = ({p.t.text})0;' for i, p in enumerate(outs)]
-        back = [f'\t\t{p.name}[k] = {fitted(f"made[k].m{i}", p.t, made.get(p.semantic, p).t)};' for i, p in enumerate(outs) if p.name]
+        fill = [f'\to.m{i} = {fitted(of_point(p.name, "id"), made[p.semantic].t if p.semantic in made else p.t, p.t)};' if p.name else f'\to.m{i} = ({p.t.text})0;' for i, p in enumerate(outs)]
+        back = [f'\t\t{of_point(p.name, "k")} = {fitted(f"made[k].m{i}", p.t, made.get(p.semantic, p).t)};' for i, p in enumerate(outs) if p.name]
         constant = [f'\to.c{i} = {fitted(names[p.semantic].name, names[p.semantic].t, p.t) if p.semantic in names else f"({p.t.text})0"};' for i, p in enumerate(self.agreed)]
         factors = [f'\to.{level.lower()}[{k}] = gl_TessLevel{level}[{k}];' if f'gl_TessLevel{level}' in self.builtins else f'\to.{level.lower()}[{k}] = 0.0;'
                    for level, n in (('Outer', edges), ('Inner', inside)) for k in range(n)]
         topology = 'point' if self.tess.get('point_mode') else 'line' if edges == 2 else 'triangle_ccw' if self.tess.get('winding') == 'cw' else 'triangle_cw'       # OpenGL turns the other way
         attributes = [f'[domain("{domain}")]', f'[partitioning("{SPACING[self.tess.get("spacing", "equal_spacing")]}")]', f'[outputtopology("{topology}")]',
-                      f'[outputcontrolpoints({count})]', '[patchconstantfunc("patch_constants")]']
+                      f'[outputcontrolpoints({count})]', '[patchconstantfunc("patch_constants")]', *([f'[maxtessfactor({self.tess["most"]})]'] if 'most' in self.tess else [])]
         points = ['PatchOut patch_constants(' + f'{given}, const OutputPatch<StageOut, {count}> made, uint primitive : SV_PrimitiveID)', '{', *copy('patch', size),
                   *([f'\tfor (int k = 0; k < {count}; k++)', '\t{', *back, '\t}'] if back else []), *identity, '\tgl_patch();', '\tPatchOut o;', *factors, *constant, '\treturn o;', '}']
         main = [*attributes, f'StageOut {ENTRY["hull"]}({given}, uint id : SV_OutputControlPointID, uint primitive : SV_PrimitiveID)', '{', *copy('patch', size),
@@ -1074,11 +1093,11 @@ class Writer(Program):
             self.patches.append(Port(name, sem, t, how, order))
             self.private[name] = t
             self.scope[0][name] = E(name, t)
-        elif len(t.dims) == 1 and not out:
+        elif t.dims and not out:
             self.corners(name, sem, t, how, order)
-        elif len(t.dims) == 1 and self.stage == 'hull':
-            self.outputs.append(Port(name, sem, replace(t, dims=()), how, order))
-            t = replace(t, dims=(self.points,))
+        elif t.dims and self.stage == 'hull':
+            self.outputs.append(Port(name, sem, replace(t, dims=t.dims[1:]), how, order))
+            t = replace(t, dims=(self.points, *t.dims[1:]))
             self.private[name] = t
             self.scope[0][name] = E(name, t)
         elif self.stage == 'domain' and out:

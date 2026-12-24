@@ -146,8 +146,17 @@ def resources(ir: str) -> dict:
     return out
 
 
-def convert(container: bytes) -> tuple[list, dict]:
-    """(the words of the SPIR-V module, {(kind of binding, register): Bound})."""
+def hull_settings(ir: str) -> dict:
+    """What the library leaves out of a hull program: factors rounded to powers of two, and the largest factor."""
+    m = re.search(r'^!\d+ = !\{@[^\n]*, i32 \d+, i32 \d+, i32 [0-3], i32 ([0-4]), i32 [0-4], ([\d.e+-]+)\}$', ir, re.M)
+    if not m:
+        raise Unsupported('a hull program without its settings')
+    most = float(m[2])
+    return ({'spacing': 'pow2'} if m[1] == '2' else {}) | ({'most': repr(most)} if 0 < most < 64 else {})
+
+
+def convert(container: bytes) -> tuple[list, dict, str]:
+    """(the words of the SPIR-V module, {(kind of binding, register): Bound}, the program's records as text)."""
     lib = library()
     said = []
 
@@ -183,7 +192,8 @@ def convert(container: bytes) -> tuple[list, dict]:
         ir = ct.c_char_p()
         if lib.dxil_spv_parsed_blob_get_disassembled_ir(blob, ct.byref(ir)):
             raise Unsupported('DXIL without readable records')
-        found = resources(ir.value.decode('latin1'))
+        records = ir.value.decode('latin1')
+        found = resources(records)
         if lib.dxil_spv_create_converter(blob, ct.byref(converter)):
             raise Unsupported('DXIL that cannot be converted: ' + '; '.join(said)[:200])
         for kind, name, f in zip((CBV, SRV, UAV, SAMPLER), ('cbv', 'srv', 'uav', 'sampler'), calls):
@@ -204,7 +214,7 @@ def convert(container: bytes) -> tuple[list, dict]:
             lib.dxil_spv_parsed_blob_free(blob)
         lib.dxil_spv_set_thread_log_callback(LOG(), None)
         lib.dxil_spv_end_thread_allocator_context()
-    return list(struct.unpack(f'<{len(code) // 4}I', code)), found
+    return list(struct.unpack(f'<{len(code) // 4}I', code)), found, records
 
 
 # ---- the container
@@ -254,13 +264,15 @@ class Dxil(Vulkan):
     plain_samples = True                # only programs with gradients hold a lookup that wants them
 
     def __init__(self, container, params):
-        words, self.found = convert(container)
+        words, self.found, records = convert(container)
         parts = chunks(container)
         self.container, self.params = container, params
         self.ins, self.outs, self.constants = (signature(parts.get(k, b'')) for k in (b'ISG1', b'OSG1', b'PSG1'))
         self.sampler_kind = {}
         self.native = bool(int.from_bytes(parts.get(b'SFI0', b'')[:8], 'little') & 0x40000)          # 16-bit numbers as such, not min16
         super().__init__(words, None, flips=False)
+        if self.stage == 'hull':
+            self.tess.update(hull_settings(records))
 
     # ---- resources
     def outside(self, a):
@@ -780,6 +792,11 @@ class Dxil(Vulkan):
                     return v, 1, f, c // f, 0
         return i, 1, 1, None, 0
 
+    def taken_away(self, i):
+        """(x, c) when `i` = c - x. The library's LLVM folds the start of an array into such a constant."""
+        op, a = self.made.get(i, (0, ()))
+        return self.taken_away(a[0]) if op == 124 else (a[1], self.number(a[0])) if op == 130 and self.number(a[0]) is not None and self.number(a[1]) is None else (None, 0)
+
     def leaf(self, i, mask):
         e = self.val[i]
         if i in self.copies:
@@ -811,7 +828,10 @@ class Dxil(Vulkan):
         if 'cb' in info:
             if d != 1:
                 v, d, f, m, o = a[2], 1, 1, None, 0
-            if v is None:
+            x, start = self.taken_away(a[2])
+            if x is not None:
+                at = f'(0u - {self.leaf(x, None).p}) + {start}'
+            elif v is None:
                 at = str(o)
             else:
                 e = self.leaf(v, m)
@@ -1078,7 +1098,7 @@ class Dxil(Vulkan):
         text = super().finish(links)
         text = re.sub(r'gl_FragCoord = float4\((i\.m\d+)\.xyz, 1\.0 / \1\.w\);', r'gl_FragCoord = \1;', text)
         named, _ = naming.name_program(rebuild.plain_loops(text), self.params)
-        return rebuild.plain_buffers(named)
+        return rebuild.cube_shadows(rebuild.plain_buffers(named))
 
     @property
     def needs(self):
