@@ -19,10 +19,10 @@ class Release(unittest.TestCase):
             if '==' in line:
                 self.assertEqual(locked[name(line)].split()[0], line.strip())
 
-    def test_same_decompiler_sources_as_readme(self):
-        pins, readme = json.loads((PACKAGING / 'pins.json').read_text()), (ROOT / 'README.md').read_text(encoding='utf-8')
+    def test_same_decompiler_sources_as_docs(self):
+        pins, page = json.loads((PACKAGING / 'pins.json').read_text()), (ROOT / 'docs/d3dasm.md').read_text(encoding='utf-8')
         for name in ('d3dasm', 'cfglib'):
-            self.assertIn(pins[name]['commit'], readme)
+            self.assertIn(pins[name]['commit'], page)
 
     def test_stand_in_for_fmod_imports(self):
         sys.path.append(str(PACKAGING / 'stubs'))

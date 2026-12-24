@@ -96,12 +96,15 @@ jobs:
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           & "$release\python\python.exe" packaging\smoke.py $release fixture "$to\work"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          # the double click: the window must come up and stay
-          Start-Process "$release\unity-extractor.bat"
-          Start-Sleep 20
-          $window = Get-Process pythonw -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$release*" }
-          if (-not $window -or -not $window.MainWindowHandle) { throw 'the start file did not open a window' }
-          $window | Stop-Process
+          # the double click, then a folder dropped on the file: the window must come up and stay
+          foreach ($dropped in $null, "`"$to`"") {
+            if ($dropped) { Start-Process "$release\unity-extractor.bat" -ArgumentList $dropped } else { Start-Process "$release\unity-extractor.bat" }
+            Start-Sleep 20
+            $window = Get-Process pythonw -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$release*" }
+            if (-not $window -or -not $window.MainWindowHandle) { throw "the start file did not open a window (dropped: $dropped)" }
+            $window | Stop-Process
+            Start-Sleep 2
+          }
 
   draft:
     name: draft release

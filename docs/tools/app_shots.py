@@ -20,9 +20,12 @@ import app
 
 
 def window(dark):
+    app.KEEP.unlink(missing_ok=True)
     app.dark = lambda: dark
     root = tk.Tk(className='unity-extractor')
-    return root, app.App(root)
+    a = app.App(root)
+    root.geometry('1140x750+0+0')
+    return root, a
 
 
 def wait(root, done, seconds=60):
@@ -46,18 +49,20 @@ def shot(root, name):
     subprocess.run(['import', '-window', str(root.winfo_id()), str(out / f'{name}.png')], check=True)
 
 
-for dark, name in ((False, 'app-ready'), (True, 'app-options')):
+for dark, theme in ((False, 'light'), (True, 'dark')):
     root, a = window(dark)
     wait(root, lambda: a.ready is not None)
     a.vars['game'].set('games/Mini')
-    a.vars['out'].set('projects/Mini options' if dark else 'projects/Mini')
-    wait(root, lambda: any(a.sizes.values()) and a.start_recover.state() == ())
+    a.vars['out'].set(f'projects/Mini {theme}')
+    wait(root, lambda: any(a.sizes.values()) and 'disabled' not in a.start_recover.state())
     pause(root, 2)
-    if dark:
-        a.unfold()
-    shot(root, name)
-    if not dark:
-        a.start_recover.invoke()
-        wait(root, lambda: a.run is None, 120)
-        shot(root, 'app-done')
+    shot(root, f'app-{theme}')
+    a.start_recover.invoke()
+    wait(root, lambda: a.run is None, 120)
+    shot(root, f'app-done-{theme}')
+    if '--all' in sys.argv:             # the other pages too, to look at while working on the window
+        for page in ('update', 'package', 'about'):
+            a.mode.set(page)
+            a.turn()
+            shot(root, f'app-{page}-{theme}')
     root.destroy()

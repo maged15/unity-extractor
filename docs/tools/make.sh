@@ -4,8 +4,8 @@
 #   GAME=<the small test game> UNITY=<Unity editor program> WORK=<empty scratch folder> bash docs/tools/make.sh
 #
 # Only use a game made for testing: its names and files show in the pictures. Needs the tool's own requirements and
-# helpers (see README, "Setup"; D3DASM as for the tool), Pillow, gamescope, ImageMagick, DejaVu fonts, and a Unity
-# editor of the version the game was made with. PY is the Python with the requirements, TKPY one with tkinter.
+# helpers (see README, "Setup"; D3DASM as for the tool), Pillow, fontTools, Inkscape, gamescope, ImageMagick, the fonts Lato
+# and DejaVu, and a Unity editor of the version the game was made with. PY is the Python with the requirements, TKPY one with tkinter.
 set -eu
 : "${GAME:?the built test game}" "${UNITY:?the Unity editor program}" "${WORK:?a scratch folder}"
 PY=${PY:-python3}; TKPY=${TKPY:-$PY}
@@ -30,9 +30,10 @@ test -s "$WORK/scene.png"        # gamescope's own exit status says nothing abou
 
 # 3. The window, during a second recovery.
 rm -f "$images"/app-*.png
-UNITY_EXTRACTOR_PYTHON=$(command -v "$PY") offscreen 900 800 timeout -s KILL 200 "$TKPY" "$repo/docs/tools/app_shots.py" "$repo" "$WORK/app" "$GAME" "$images" || true
-test -s "$images/app-ready.png" -a -s "$images/app-done.png" -a -s "$images/app-options.png"
+UNITY_EXTRACTOR_PYTHON=$(command -v "$PY") offscreen 1140 750 timeout -s KILL 200 "$TKPY" "$repo/docs/tools/app_shots.py" "$repo" "$WORK/app" "$GAME" "$images" || true
+for theme in light dark; do test -s "$images/app-$theme.png" -a -s "$images/app-done-$theme.png"; done
 
-# 4. The GIF and the social preview.
+# 4. The logo and the banner, the GIF and the social preview.
+"$PY" "$repo/docs/tools/brand.py" "$repo"
 "$PY" "$repo/docs/tools/make_pictures.py" "$GAME" "$WORK/recover.log" "$WORK/project" "$WORK/scene.png" "$images"
 ls -l "$images"

@@ -1,7 +1,7 @@
 unity-extractor, ready to run. Python is inside; nothing has to be installed to open it.
 
 Start
-  Windows: double-click unity-extractor.bat
+  Windows: double-click unity-extractor.bat, or drop the game's folder on it
   Linux:   run ./unity-extractor.sh (in a file manager: right-click, "Run as a program")
 With arguments it is the command line:  unity-extractor.bat recover "<game folder>" "<new project folder>"
 

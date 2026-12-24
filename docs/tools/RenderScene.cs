@@ -18,8 +18,8 @@ public static class RenderScene
         var box = seen[0].bounds;
         foreach (var r in seen) box.Encapsulate(r.bounds);
         camera.fieldOfView = 32;
-        camera.transform.position = box.center + new Vector3(-0.6f, 0.55f, -1f).normalized * box.extents.magnitude * 2.3f;
-        camera.transform.LookAt(box.center + Vector3.down * 2f);
+        camera.transform.position = box.center + new Vector3(-0.7f, 0.42f, -1f).normalized * box.extents.magnitude * 1.65f;
+        camera.transform.LookAt(box.center + new Vector3(0, -1.5f, -4f));
 
         var target = new RenderTexture(2560, 1440, 24, RenderTextureFormat.ARGB32) { antiAliasing = 8 };
         camera.targetTexture = target;

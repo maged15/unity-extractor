@@ -5,19 +5,34 @@
 
 Every name, size, count and log line is read from the folders and the log given; the scene is the picture that
 RenderScene.cs made. Nothing is typed in by hand but the headings."""
-import json, sys, textwrap
+import io, json, sys, textwrap
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
+import brand
+
 game, log, project, scene, out = (Path(p) for p in sys.argv[1:6])
-FONTS = Path('/usr/share/fonts/truetype/dejavu')
-BACK, CARD, TEXT, SOFT, ACCENT, GOOD = '#15171c', '#1e2229', '#e9ebf1', '#9ba4b5', '#7ea2ff', '#5ecb95'
+FONTS = Path('/usr/share/fonts/truetype')
+BACK, CARD, LINE, TEXT, SOFT, ACCENT, GOOD = '#12151d', '#1b202b', '#2b3242', '#e9edf6', '#9aa6bd', '#7a9dff', '#5ecb95'
 W, H = 800, 500
 
 
 def font(size, bold=False, mono=False):
-    return ImageFont.truetype(str(FONTS / f"DejaVuSans{'Mono' if mono else ''}{'-Bold' if bold else ''}.ttf"), size)
+    return ImageFont.truetype(str(FONTS / ('dejavu/DejaVuSansMono.ttf' if mono else f"lato/Lato-{'Heavy' if bold else 'Medium'}.ttf")), size)
+
+
+def drawn(svg, width):
+    return Image.open(io.BytesIO(brand.png(svg, width))).convert('RGBA')
+
+
+def rounded(im, r):
+    """The picture with round corners, cut four times as fine as it is shown."""
+    mask = Image.new('L', (im.width * 4, im.height * 4))
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, im.width * 4 - 1, im.height * 4 - 1), r * 4, fill=255)
+    im = im.convert('RGBA')
+    im.putalpha(mask.resize(im.size, Image.LANCZOS))
+    return im
 
 
 def size(n):
@@ -31,9 +46,10 @@ def total(folder):
 def frame(title, sub):
     im = Image.new('RGB', (W, H), BACK)
     d = ImageDraw.Draw(im)
-    d.text((28, 18), title, font=font(30, True), fill=TEXT)
-    d.text((28, 62), sub, font=font(17), fill=SOFT)
-    d.rounded_rectangle((20, 100, W - 20, H - 20), 10, fill=CARD)
+    im.paste(LOGO, (26, 22), LOGO)
+    d.text((92, 18), title, font=font(29, True), fill=TEXT)
+    d.text((92, 54), sub, font=font(18), fill=SOFT)
+    d.rounded_rectangle((20, 100, W - 20, H - 20), 12, fill=CARD, outline=LINE)
     return im, d
 
 
@@ -91,7 +107,9 @@ def folders():
 def rendered():
     im = Image.new('RGB', (W, H), BACK)
     d = ImageDraw.Draw(im)
-    d.text((28, 12), 'After: the scene "Main"', font=font(28, True), fill=TEXT)
+    small = LOGO.resize((34, 34), Image.LANCZOS)
+    im.paste(small, (14, 8), small)
+    d.text((62, 8), 'After: the scene "Main"', font=font(26, True), fill=TEXT)
     im.paste(Image.open(scene).convert('RGB').resize((800, 450), Image.LANCZOS), (0, H - 450))
     return im
 
@@ -106,6 +124,7 @@ def gif():
     sheet = Image.new('RGB', (W, H * 3))
     for i, im in enumerate((frames[-1][0], frames[-2][0], frames[-3][0])):
         sheet.paste(im, (0, H * i))
+    sheet.paste(drawn(brand.logo(), 400).convert('RGB'), (200, H * 2 + 50))         # so that its colours are among the 256
     palette = sheet.quantize(256, method=Image.MEDIANCUT)
     images = [im.quantize(palette=palette, dither=Image.Dither.NONE) for im, _ in frames]
     images[0].save(out / 'before-after.gif', save_all=True, append_images=images[1:], duration=[t for _, t in frames], loop=0, optimize=True)
@@ -113,20 +132,23 @@ def gif():
 
 
 def preview():
+    """The picture that a link to the repository shows: the name, and the window after a real run."""
     im = Image.new('RGB', (1280, 640), BACK)
-    picture = Image.open(scene).convert('RGB')
-    picture = picture.resize((picture.width * 640 // picture.height, 640), Image.LANCZOS)
-    left = (picture.width - 620) // 2
-    im.paste(picture.crop((left, 0, left + 620, 640)), (660, 0))
     d = ImageDraw.Draw(im)
-    d.text((56, 92), 'unity-extractor', font=font(62, True), fill=TEXT)
-    for i, line in enumerate(('A built Unity game', 'back into a Unity project', 'you can open and edit')):
-        d.text((56, 214 + i * 52), line, font=font(38), fill=TEXT)
-    d.text((56, 420), 'Scenes, prefabs, assets, shaders, code', font=font(24), fill=ACCENT)
-    d.text((56, 498), 'Free and open source (MIT), written in Python', font=font(22), fill=SOFT)
-    d.text((56, 534), 'Work in progress. Il2Cpp is experimental.', font=font(22), fill=SOFT)
+    big = drawn(brand.logo(), 132)
+    im.paste(big, (64, 74), big)
+    d.text((64, 236), 'unity-extractor', font=ImageFont.truetype(str(FONTS / 'lato/Lato-Black.ttf'), 72), fill=TEXT)
+    for i, line in enumerate(('Turns a built Unity game back', 'into a project you can open', 'and edit')):
+        d.text((66, 334 + i * 46), line, font=font(36), fill='#c4cee2')
+    d.text((66, 500), 'Scenes, prefabs, assets, shaders, C# code', font=font(25), fill=ACCENT)
+    d.text((66, 540), 'Free and open source. Il2Cpp is experimental.', font=font(25), fill=SOFT)
+    window = Image.open(out / 'app-done-dark.png').convert('RGB')
+    window = rounded(window.resize((window.width * 560 // window.height, 560), Image.LANCZOS), 14)
+    d.rounded_rectangle((674, 39, 674 + window.width + 1, 40 + window.height), 15, fill=LINE)
+    im.paste(window, (675, 40), window)
     im.quantize(256, method=Image.MEDIANCUT).save(out / 'social-preview.png', optimize=True)
 
 
+LOGO = drawn(brand.logo(), 52)
 gif()
 preview()

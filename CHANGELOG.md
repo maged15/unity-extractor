@@ -7,6 +7,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 
 ### Added
 
+- A new window: a light and a dark theme, a check of what a game needs before the start, the results as numbers, and the
+  command that does the same.
+- Drop a game's folder on `unity-extractor.bat`, or give it as the only argument, and the window opens with that game.
+- A logo, and pages of their own for [building the shader decompiler](docs/d3dasm.md) and for
+  [original releases of libraries](docs/originals.md).
 - Script fields of the types `RectInt`, `SphericalHarmonicsL2`, `Hash128` and fixed size buffers are read, and
   `Matrix4x4` values get the names Unity reads.
 - The report names the prefab copies that one unreadable object cost, a splash screen background that has to be chosen

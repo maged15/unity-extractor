@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """unity-extractor with a window: choose the game, choose a folder, press Start.
 
-  python app.py
+  python app.py [<game folder>]
 
 It runs the same commands as unity_extractor.py and shows how far they are. Nothing but Python itself is needed to
 open it; what the extractor needs is checked here, and the Python packages can be installed with one button."""
-import json, os, queue, re, shutil, signal, subprocess, sys, threading, time
+import json, os, queue, re, shutil, signal, subprocess, sys, threading, time, webbrowser
 from pathlib import Path
 
+import theme
 import unpack
 
 try:
@@ -23,9 +24,8 @@ VENV = HERE / '.venv' / ('Scripts/python.exe' if WINDOWS else 'bin/python')
 # Started by a double click there is no console, and every program started from such a process would open one of its own.
 PYTHON = str(Path(sys.executable).with_name('python.exe')) if sys.executable.lower().endswith('pythonw.exe') else sys.executable
 HIDDEN = {'creationflags': 0x08000000} if WINDOWS else {}
-LIGHT = dict(back='#f4f5f8', card='#ffffff', line='#d9dde5', text='#1c2230', soft='#626c7f', main='#2f5bd8', over='#254bb8', on='#ffffff', good='#17794a', warn='#9a5b00', bad='#b3261e', field='#ffffff')
-DARK = dict(back='#15171c', card='#1e2229', line='#343a46', text='#e9ebf1', soft='#9ba4b5', main='#5b82f7', over='#7396ff', on='#0f1115', good='#5ecb95', warn='#e8b04a', bad='#ff8a80', field='#171a20')
 CODE = (('auto', "The game's own code as source, other libraries as DLLs (recommended)"), ('all', 'Try source for everything'), ('libraries', 'Keep all code as DLLs (fastest)'))
+HOME = 'https://github.com/maged15/unity-extractor'
 
 
 # ---- what is in a folder ---------------------------------------------------------------------------
@@ -89,6 +89,11 @@ def editor(version, given=None):
     return find_editor(version, given)
 
 
+def compiler(editor):
+    from scripts import find_compiler
+    return find_compiler(editor)
+
+
 def dark():
     try:
         if WINDOWS:
@@ -106,6 +111,16 @@ def show(path):
         os.startfile(path)  # noqa: S606
     else:
         subprocess.Popen(['open' if MAC else 'xdg-open', str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def version():
+    """The version, as the changelog has it. What came after the last release has no number yet."""
+    try:
+        heads = re.findall(r'^## (.+)$', (HERE / 'CHANGELOG.md').read_text(encoding='utf-8'), re.M)
+    except OSError:
+        return ''
+    number = next((h.split(' ')[0] for h in heads if h[0].isdigit()), '')
+    return f'{number} and later changes' if heads and not heads[0][0].isdigit() else number
 
 
 class Run:
@@ -133,94 +148,113 @@ class Run:
 
 # ---- the window --------------------------------------------------------------------------------------
 class App:
-    def __init__(self, root):
+    def __init__(self, root, game=None):
         self.root, self.run, self.after, self.t0 = root, None, None, 0
         try:
             self.kept = json.loads(KEEP.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             self.kept = {}
+        if game:
+            self.kept.update(game=str(game), out='')
         self.python = str(VENV) if VENV.exists() else os.environ.get('UNITY_EXTRACTOR_PYTHON') or PYTHON
-        self.ready, self.found, self.sizes = None, {}, {}
-        self.c = DARK if dark() else LIGHT
+        self.ready, self.found, self.sizes, self.compilers, self.game = None, {}, {}, {}, None
         root.title('unity-extractor')
-        root.geometry('900x800')
-        root.minsize(760, 620)
-        self.style()
-        self.top = ttk.Frame(root, padding=(24, 18, 24, 0))
-        self.top.pack(fill='x')
-        ttk.Label(self.top, text='unity-extractor', style='Title.TLabel').pack(side='left')
-        self.tabs = ttk.Frame(self.top)
-        self.tabs.pack(side='right')
-        self.mode = tk.StringVar(value='recover')
-        for k, text in (('recover', 'Recover a game'), ('update', 'Update a project'), ('package', 'Export assets')):
-            ttk.Radiobutton(self.tabs, text=text, value=k, variable=self.mode, style='Tab.Toolbutton', command=self.turn).pack(side='left', padx=(6, 0))
-        self.pages = {k: ttk.Frame(root, padding=(24, 14, 24, 18)) for k in ('recover', 'update', 'package', 'work')}
-        self.vars = {}
-        self.build_recover(self.pages['recover'])
-        self.build_update(self.pages['update'])
-        self.build_package(self.pages['package'])
-        self.build_work(self.pages['work'])
-        self.page = None
-        self.turn()
+        self.build(self.kept.get('dark', dark()))
+        px = self.t.px
+        root.geometry(f'{min(px(1140), root.winfo_screenwidth() - 40)}x{min(px(750), root.winfo_screenheight() - 90)}')
+        root.minsize(min(px(1130), root.winfo_screenwidth() - 40), min(px(690), root.winfo_screenheight() - 90))
         root.protocol('WM_DELETE_WINDOW', self.close)
         threading.Thread(target=self.check_python, daemon=True).start()
         self.tick()
 
-    def style(self):
-        c, s = self.c, ttk.Style(self.root)
-        s.theme_use('clam')
-        self.root.configure(background=c['back'])
-        import tkinter.font as tf
-        base = tf.nametofont('TkDefaultFont')
-        base.configure(size=max(abs(base.cget('size')), 10))
-        fam, n = base.cget('family'), base.cget('size')
-        self.fonts = {'title': (fam, n + 7, 'bold'), 'head': (fam, n + 1, 'bold'), 'small': (fam, n - 1), 'big': (fam, n + 4, 'bold')}
-        self.root.option_add('*TCombobox*Listbox.background', c['field'])
-        self.root.option_add('*TCombobox*Listbox.foreground', c['text'])
-        s.configure('.', background=c['back'], foreground=c['text'], fieldbackground=c['field'], bordercolor=c['line'], lightcolor=c['line'], darkcolor=c['line'], troughcolor=c['line'], focuscolor=c['main'], insertcolor=c['text'], selectbackground=c['main'], selectforeground=c['on'])
-        s.configure('Title.TLabel', font=self.fonts['title'])
-        s.configure('Card.TFrame', background=c['card'], bordercolor=c['line'], relief='solid', borderwidth=1)
-        s.configure('In.TFrame', background=c['card'])
-        for name, colour in (('Card', 'text'), ('Soft', 'soft'), ('Good', 'good'), ('Warn', 'warn'), ('Bad', 'bad')):
-            s.configure(f'{name}.TLabel', background=c['card'], foreground=c[colour])
-        s.configure('Head.TLabel', background=c['card'], font=self.fonts['head'])
-        s.configure('Big.TLabel', background=c['card'], font=self.fonts['big'])
-        s.configure('TButton', padding=(14, 7), background=c['card'], relief='solid', borderwidth=1, anchor='center')
-        s.map('TButton', background=[('disabled', c['back']), ('active', c['line'])], foreground=[('disabled', c['soft'])])
-        s.configure('Main.TButton', background=c['main'], foreground=c['on'], bordercolor=c['main'], lightcolor=c['main'], darkcolor=c['main'], padding=(26, 10), font=self.fonts['head'])
-        s.map('Main.TButton', background=[('disabled', c['line']), ('active', c['over'])], foreground=[('disabled', c['soft'])], bordercolor=[('disabled', c['line'])])
-        s.configure('Tab.Toolbutton', padding=(12, 7), background=c['back'], foreground=c['soft'], relief='flat', borderwidth=0)
-        s.map('Tab.Toolbutton', background=[('selected', c['card']), ('active', c['line'])], foreground=[('selected', c['text']), ('disabled', c['soft'])])
-        for k in ('TCheckbutton', 'TRadiobutton'):
-            s.configure(k, background=c['card'], indicatorbackground=c['field'], indicatorforeground=c['main'], padding=(0, 3))
-            s.map(k, background=[('active', c['card'])], indicatorbackground=[('selected', c['field'])])
-        s.configure('TEntry', padding=7)
-        s.configure('TCombobox', padding=6, arrowcolor=c['text'])
-        s.map('TCombobox', fieldbackground=[('readonly', c['field'])], foreground=[('readonly', c['text'])], selectbackground=[('readonly', c['field'])], selectforeground=[('readonly', c['text'])])
-        s.configure('TSpinbox', padding=5, arrowcolor=c['text'])
-        s.configure('Horizontal.TProgressbar', background=c['main'], troughcolor=c['line'], thickness=10, borderwidth=0)
-        s.configure('Vertical.TScrollbar', background=c['line'], troughcolor=c['card'], bordercolor=c['card'], lightcolor=c['line'], darkcolor=c['line'], arrowcolor=c['soft'], gripcount=0, arrowsize=12)
-        s.map('Vertical.TScrollbar', background=[('disabled', c['card']), ('active', c['soft'])], arrowcolor=[('disabled', c['card'])])
-        s.configure('Fold.TButton', background=c['card'], foreground=c['main'], padding=(0, 4), borderwidth=0, anchor='w')
-        s.map('Fold.TButton', background=[('active', c['card'])])
+    def build(self, is_dark, page='recover'):
+        """Everything in the window, in one theme. Also called when the theme is changed."""
+        root = self.root
+        for w in root.winfo_children():
+            w.destroy()
+        self.dark = tk.BooleanVar(root, value=bool(is_dark))
+        t = self.t = theme.Theme(root, bool(is_dark))
+        self.c, self.vars, self.page, self.listed = t.c, {}, None, None
+        side = ttk.Frame(root, style='Side.TFrame', padding=(t.px(16), t.px(22), t.px(16), t.px(16)))
+        side.pack(side='left', fill='y')
+        head = ttk.Frame(side, style='Side.TFrame')
+        head.pack(fill='x', pady=(0, t.px(22)))
+        self.logo = None
+        try:
+            self.logo = tk.PhotoImage(master=root, file=HERE / 'look/icon.png')
+            root.iconphoto(True, self.logo)
+            if WINDOWS:
+                root.iconbitmap(default=str(HERE / 'look/icon.ico'))
+            self.small = tk.PhotoImage(master=root, file=HERE / f'look/icon-{min((36, 54, 72), key=lambda n: abs(n - t.px(36)))}.png')
+            ttk.Label(head, image=self.small, style='Name.TLabel').pack(side='left', padx=(t.px(4), t.px(10)))
+        except tk.TclError:
+            pass                                    # a window without its picture is still a window
+        ttk.Label(head, text='unity-extractor', style='Name.TLabel').pack(side='left')
+        self.tabs = ttk.Frame(side, style='Side.TFrame')
+        self.tabs.pack(fill='x')
+        self.mode = tk.StringVar(root, value=page)
+        for k, text in (('recover', 'Recover a game'), ('update', 'Update a project'), ('package', 'Export assets'), ('about', 'About')):
+            ttk.Radiobutton(self.tabs, text=f'  {text}', value=k, variable=self.mode, style='Nav.Toolbutton', compound='left', command=self.turn,
+                            image=(t.icon(k, 'soft', 'side'), 'selected', t.icon(k, 'main', 'pick'), 'disabled', t.icon(k, 'off', 'side'), 'active', t.icon(k, 'text', 'chip'))).pack(fill='x', pady=(0, t.px(4)))
+        self.shade = ttk.Checkbutton(side, text='  Dark', variable=self.dark, style='Side.TCheckbutton', command=self.repaint)
+        self.shade.pack(side='bottom', anchor='w', padx=t.px(4))
+        page_frame = lambda: ttk.Frame(root, padding=(t.px(26), t.px(20), t.px(26), t.px(20)))
+        self.pages = {k: page_frame() for k in ('recover', 'update', 'package', 'about', 'work')}
+        for k, f in self.pages.items():
+            getattr(self, f'build_{k}')(f)
+        self.turn()
+
+    def repaint(self):
+        if self.run is None:
+            self.save()
+            self.kept['dark'] = self.dark.get()
+            self.build(self.dark.get(), self.mode.get())
 
     # ---- pieces -------------------------------------------------------------------------------------
-    def card(self, page, title, grow=False):
-        f = ttk.Frame(page, style='Card.TFrame', padding=(18, 13))
-        f.pack(fill='both' if grow else 'x', expand=grow, pady=(0, 11))
+    def heading(self, page, title, text):
+        ttk.Label(page, text=title, style='Title.TLabel').pack(anchor='w')
+        ttk.Label(page, text=text, style='PageSoft.TLabel').pack(anchor='w', pady=(self.t.px(2), self.t.px(14)))
+
+    def halves(self, page):
+        """A wide column for what is chosen and a narrow one for what comes of it."""
+        px = self.t.px
+        right = ttk.Frame(page, width=px(318))
+        right.pack(side='right', fill='y', padx=(px(16), 0))
+        right.pack_propagate(False)
+        left = ttk.Frame(page)
+        left.pack(side='left', fill='both', expand=True)
+        return left, right
+
+    def card(self, page, title=None, grow=False, note=None):
+        px = self.t.px
+        f = ttk.Frame(page, style='Card.TFrame', padding=(px(18), px(14), px(18), px(15)))
+        f.pack(fill='both' if grow else 'x', expand=grow, pady=(0, px(12)))
         if title:
-            ttk.Label(f, text=title, style='Head.TLabel').pack(anchor='w', pady=(0, 6))
+            row = ttk.Frame(f, style='In.TFrame')
+            row.pack(fill='x', pady=(0, px(8)))
+            ttk.Label(row, text=title, style='Head.TLabel').pack(side='left')
+            if note:
+                ttk.Label(row, text=note, style='SmallSoft.TLabel').pack(side='left', padx=(px(10), 0))
+            f.head = row
         return f
+
+    def words(self, parent, text='', style='Soft', **pack):
+        """Text that breaks its lines where its place ends."""
+        l = ttk.Label(parent, style=f'{style}.TLabel', justify='left')
+        l.place_in = {'anchor': 'w', 'fill': 'x', **pack}
+        l.bind('<Configure>', lambda e: l.configure(wraplength=e.width - self.t.px(6)))
+        self.say(l, text)
+        return l
 
     def chooser(self, f, key, kind, changed, note=None):
         """A path with a button to choose it, and a line below that says what it is."""
-        v = self.vars[key] = tk.StringVar(value=self.kept.get(key, ''))
+        px, v = self.t.px, tk.StringVar(self.root, value=self.kept.get(key, ''))
+        self.vars[key] = v
         row = ttk.Frame(f, style='In.TFrame')
         row.pack(fill='x')
-        ttk.Entry(row, textvariable=v).pack(side='left', fill='x', expand=True, padx=(0, 8))
         ttk.Button(row, text='Browse...', command=lambda: self.ask(kind, v)).pack(side='right')
-        l = ttk.Label(f, text=note or '', style='Soft.TLabel', wraplength=790, justify='left')
-        l.pack(anchor='w', pady=(6, 0))
+        ttk.Entry(row, textvariable=v).pack(side='left', fill='x', expand=True, padx=(0, px(8)))
+        l = self.words(f, note or '', pady=(px(7), 0))
         v.trace_add('write', lambda *_: self.later(changed))
         return l
 
@@ -252,8 +286,13 @@ class App:
         if got:
             v.set(got)
 
-    def say(self, label, text, style='Soft'):
-        label.configure(text=text, style=f'{style}.TLabel')
+    def say(self, label, text, style=None):
+        """Change such a text. Without words it takes no room."""
+        label.configure(text=text, **({'style': f'{style}.TLabel'} if style else {}))
+        if text:
+            label.pack(**label.place_in)
+        else:
+            label.pack_forget()
 
     def turn(self, to=None):
         to = to or self.mode.get()
@@ -261,58 +300,87 @@ class App:
             self.pages[self.page].pack_forget()
         self.page = to
         self.pages[to].pack(fill='both', expand=True)
-        for b in self.tabs.winfo_children():
+        for b in (*self.tabs.winfo_children(), self.shade):
             b.state(['disabled' if to == 'work' else '!disabled'])
         if to in ('recover', 'update', 'package'):
             getattr(self, f'check_{to}')()
 
     # ---- recover ------------------------------------------------------------------------------------
     def build_recover(self, page):
-        bar = ttk.Frame(page)
-        bar.pack(fill='x', side='bottom')
-        self.start_recover = ttk.Button(bar, text='Start', style='Main.TButton', command=self.go_recover)
-        self.start_recover.pack(side='right')
-        ttk.Label(bar, text='Use this only with games you own, and don\'t share what you extract.', foreground=self.c['soft']).pack(side='left')
-        self.game_note = self.chooser(self.card(page, '1.  Game'), 'game', 'game', self.check_recover)
-        self.out_note = self.chooser(self.card(page, '2.  New project'), 'out', 'folder', self.check_recover)
-        f = self.card(page, '3.  Ready to start?')
-        self.tools = ttk.Frame(f, style='In.TFrame')
-        self.tools.pack(fill='x')
-        self.fold = ttk.Button(f, text='▸  Options', style='Fold.TButton', command=self.unfold)
-        self.fold.pack(anchor='w', pady=(8, 0))
-        o = self.options = ttk.Frame(f, style='In.TFrame')
-        row = ttk.Frame(o, style='In.TFrame')
-        row.pack(fill='x', pady=(4, 4))
-        ttk.Label(row, text='Code', style='Card.TLabel', width=7).pack(side='left')
-        self.code = ttk.Combobox(row, state='readonly', values=[t for _, t in CODE])
+        px = self.t.px
+        self.heading(page, 'Recover a game', 'Turns a built Unity game back into a project you can open, edit and build.')
+        left, right = self.halves(page)
+        f = self.card(left, 'Game', note="the folder with the game's program in it")
+        self.game_note = self.chooser(f, 'game', 'game', self.check_recover)
+        self.chips = ttk.Frame(f, style='In.TFrame')
+        self.out_note = self.chooser(self.card(left, 'New project', note='a new or empty folder'), 'out', 'folder', self.check_recover)
+        o = self.card(left, 'Options')
+        self.code = ttk.Combobox(o, state='readonly', values=[t for _, t in CODE])
         self.code.current(next((i for i, (k, _) in enumerate(CODE) if k == self.kept.get('code')), 0))
-        self.code.pack(side='left', fill='x', expand=True)
+        self.code.pack(fill='x')
+        self.code.bind('<<ComboboxSelected>>', lambda _: (self.code.selection_clear(), self.tell()))
         self.flags = {}
         grid = ttk.Frame(o, style='In.TFrame')
-        grid.pack(fill='x', pady=(4, 0))
-        for i, (k, flag, on, text) in enumerate((('shaders', '--no-shaders', True, 'Decompile shaders'), ('separate', '--no-separate', True, 'Take merged static meshes apart'), ('outline', '--no-outline', True, 'Turn copies in scenes back into prefabs'),
-                                                 ('prefabs', '--new-prefabs', False, 'Also make prefabs for objects that repeat'), ('join', '--no-join', True, 'Join identical copies of assets'), ('assets', '--no-assets', True, 'Recover assets (off: only scenes, code, settings)'))):
-            v = tk.BooleanVar(value=self.kept.get(k, on))
+        grid.pack(fill='x', pady=(px(9), 0))
+        for i, (k, flag, on, text) in enumerate((('shaders', '--no-shaders', True, 'Decompile shaders'), ('assets', '--no-assets', True, 'Recover assets too'), ('separate', '--no-separate', True, 'Take merged meshes apart'),
+                                                 ('outline', '--no-outline', True, 'Link prefab copies in scenes'), ('join', '--no-join', True, 'Join identical assets'), ('prefabs', '--new-prefabs', False, 'New prefabs for repeats'))):
+            v = tk.BooleanVar(self.root, value=self.kept.get(k, on))
             self.flags[k] = (v, flag)
-            ttk.Checkbutton(grid, text=text, variable=v).grid(row=i // 2, column=i % 2, sticky='w', padx=(0, 34))
+            ttk.Checkbutton(grid, text=f'  {text}', variable=v, command=self.tell).grid(row=i // 2, column=i % 2, sticky='w', padx=(0, px(26)), pady=px(3))
         row = ttk.Frame(o, style='In.TFrame')
-        row.pack(fill='x', pady=(8, 0))
-        ttk.Label(row, text='Work on', style='Card.TLabel').pack(side='left')
+        row.pack(fill='x', pady=(px(9), 0))
+        ttk.Label(row, text='Parts at once', style='Card.TLabel').pack(side='left', padx=(0, px(6)))
         most = max(os.cpu_count() or 4, 1)
-        self.jobs = tk.StringVar(value=str(self.kept.get('jobs', min(4, most))))
-        ttk.Spinbox(row, from_=1, to=most, textvariable=self.jobs, width=4).pack(side='left', padx=8)
-        ttk.Label(row, text='parts at once (1 or 2 is best for a hard disk).    Only these scenes:', style='Card.TLabel').pack(side='left')
-        self.scenes = tk.StringVar()
-        ttk.Entry(row, textvariable=self.scenes, width=16).pack(side='left', padx=8)
-        ttk.Label(row, text='numbers, e.g. 0,3,7-9', style='Soft.TLabel').pack(side='left')
+        self.jobs = tk.StringVar(self.root, value=str(self.kept.get('jobs', min(4, most))))
 
-    def unfold(self):
-        if self.options.winfo_ismapped():
-            self.options.pack_forget()
-            self.fold.configure(text='▸  Options')
-        else:
-            self.options.pack(fill='x')
-            self.fold.configure(text='▾  Options')
+        def step(by):
+            self.jobs.set(str(min(max(int(self.number(self.jobs.get())) + by, 1), most)))
+            self.tell()
+        ttk.Button(row, image=self.t.icon('less', 'soft', 'card'), style='Flat.TButton', command=lambda: step(-1)).pack(side='left')
+        ttk.Label(row, textvariable=self.jobs, style='Bold.TLabel', width=3, anchor='center').pack(side='left')
+        ttk.Button(row, image=self.t.icon('more', 'soft', 'card'), style='Flat.TButton', command=lambda: step(1)).pack(side='left')
+        self.scenes = tk.StringVar(self.root)
+        ttk.Entry(row, textvariable=self.scenes, width=12).pack(side='right')
+        ttk.Label(row, text='Only scenes (such as 0,3,7-9)', style='Card.TLabel').pack(side='right', padx=(0, px(8)))
+        self.scenes.trace_add('write', lambda *_: self.tell())
+        self.words(left, "Use this only with games you own, and don't share what you extract.", 'PageSoft', side='bottom')
+
+        self.start_recover = ttk.Button(right, text='Start', style='Main.TButton', command=self.go_recover)
+        self.start_recover.pack(side='bottom', fill='x')
+        self.tools = ttk.Frame(self.card(right, 'Ready to start?'), style='In.TFrame')
+        self.tools.pack(fill='x')
+        f = self.card(right, 'As a command')
+        ttk.Button(f.head, image=self.t.icon('copy', 'soft', 'card'), style='Flat.TButton', command=self.copy).pack(side='right')
+        well = ttk.Frame(f, style='Well.TFrame', padding=px(9))
+        well.pack(fill='both', expand=True)
+        self.command = self.log(well, height=5, font=self.t.fonts['mono'])
+        self.command.pack(fill='both', expand=True)
+
+    def log(self, parent, **more):
+        return tk.Text(parent, **{**dict(state='disabled', wrap='word', relief='flat', borderwidth=0, highlightthickness=0, background=self.c['field'], foreground=self.c['soft'], insertbackground=self.c['text'], selectbackground=self.c['main'], selectforeground=self.c['on'], font='TkFixedFont'), **more})
+
+    def recover_args(self):
+        """What to add to `recover <game> <project>`, without what is so anyway."""
+        kind, jobs, scenes = CODE[self.code.current()][0], self.number(self.jobs.get()), self.scenes.get().strip()
+        args = ['--scripts', kind] if kind != 'auto' else []
+        args += [flag for v, flag in self.flags.values() if v.get() == (flag == '--new-prefabs')]
+        args += ['--jobs', jobs] if jobs != '4' else []
+        args += ['--scenes', scenes.replace(' ', '')] if re.fullmatch(r'[\d, -]+', scenes) else []
+        return args + (['--editor', self.kept['editor']] if self.kept.get('editor') else [])
+
+    def tell(self):
+        """The command that does what the page says, for a terminal or a script."""
+        quote = lambda x: f'"{x}"' if re.search(r'[^\w@%+=:,./\\-]', x) or not x else x
+        start = ('unity-extractor.bat' if WINDOWS else './unity-extractor.sh') if (HERE / 'bundled').is_dir() else 'python unity_extractor.py'
+        self.line = ' '.join([start, 'recover', *(quote(self.vars[k].get().strip() or f'<{t}>') for k, t in (('game', 'game folder'), ('out', 'new project folder'))), *map(quote, self.recover_args())])
+        self.command.configure(state='normal')
+        self.command.delete('1.0', 'end')
+        self.command.insert('1.0', self.line)
+        self.command.configure(state='disabled')
+
+    def copy(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.line)
 
     def check_python(self):
         """Whether the Python packages the extractor needs are there."""
@@ -324,43 +392,57 @@ class App:
         except (OSError, subprocess.SubprocessError):
             self.ready = need
 
-    def tool(self, name, state, text, button=None):
-        row = ttk.Frame(self.tools, style='In.TFrame')
-        row.pack(fill='x', pady=1)
-        ttk.Label(row, text={'Good': '✔', 'Warn': '!', 'Bad': '✖', 'Soft': '-'}[state], style=f'{state}.TLabel', width=3).pack(side='left')
-        ttk.Label(row, text=name, style='Card.TLabel', width=17).pack(side='left')
-        if button:
-            ttk.Button(row, text=button[0], command=button[1], padding=(10, 3)).pack(side='right')
-        ttk.Label(row, text=text, style='Soft.TLabel' if state != 'Bad' else 'Bad.TLabel', wraplength=500, justify='left').pack(side='left')
+    def list_tools(self, rows):
+        """What the work needs, one below the other: (name, state, a word beside it, a line below it, a button)."""
+        if [r[:4] for r in rows] == self.listed:
+            return
+        self.listed, px = [r[:4] for r in rows], self.t.px
+        for w in self.tools.winfo_children():
+            w.destroy()
+        for name, state, word, text, button in rows:
+            row = ttk.Frame(self.tools, style='In.TFrame')
+            row.pack(fill='x', pady=px(2))
+            ttk.Label(row, image=self.t.icon(state.lower(), state.lower(), 'card', 18, 2.2), style='Card.TLabel').pack(side='left', anchor='n', padx=(0, px(8)))
+            if button:
+                ttk.Button(row, text=button[0], command=button[1], padding=(px(10), px(3))).pack(side='right', anchor='n')
+            body = ttk.Frame(row, style='In.TFrame')
+            body.pack(side='left', fill='x', expand=True)
+            line = ttk.Frame(body, style='In.TFrame')
+            line.pack(fill='x')
+            ttk.Label(line, text=name, style='Card.TLabel').pack(side='left')
+            if word:
+                ttk.Label(line, text=word, style='SmallSoft.TLabel').pack(side='right')
+            if text:
+                self.words(body, text, 'SmallBad' if state == 'Bad' else 'SmallSoft')
 
     def check_recover(self):
-        g = look(self.vars['game'].get()) if self.vars['game'].get().strip() else None
-        self.game = g
+        px = self.t.px
+        g = self.game = look(self.vars['game'].get()) if self.vars['game'].get().strip() else None
         ok = bool(g)
-        if not self.vars['game'].get().strip():
-            self.say(self.game_note, 'The folder with the game\'s program in it.')
-        elif not g:
-            self.say(self.game_note, 'There is no Unity game in this folder. It should hold a folder whose name ends in _Data.', 'Bad')
+        for w in self.chips.winfo_children():
+            w.destroy()
+        self.chips.pack_forget()
+        self.say(self.game_note, '')
+        if not g:
+            typed = bool(self.vars['game'].get().strip())
+            self.say(self.game_note, 'There is no Unity game in this folder. It should hold a folder whose name ends in _Data.' if typed else 'Nothing in it is changed.', 'Bad' if typed else 'Soft')
         else:
-            text = f"{g['name']}   ·   Unity {g.get('unity') or 'version unknown'}   ·   {'IL2CPP' if g['il2cpp'] else 'Mono'}"
             k = str(g['folder'])
-            if k in self.sizes:
-                text += f'   ·   {nice(self.sizes[k])}' if self.sizes[k] else ''
-            else:
+            if k not in self.sizes:
                 self.sizes[k] = 0
                 threading.Thread(target=lambda: self.sizes.update({k: size(k)}), daemon=True).start()
                 self.root.after(1500, self.check_recover)
-            if g['archive']:
-                text += '\nIts files are packed in one archive. It is unpacked into the project folder while the work runs, which needs room for a while.'
-            if g['il2cpp']:
-                self.say(self.game_note, text + '\nIL2CPP support is experimental: methods that cannot be recovered are marked in the code.', 'Warn')
-            else:
-                self.say(self.game_note, text, 'Good')
+            for text in (g['name'], f"Unity {g.get('unity') or 'version unknown'}", 'IL2CPP' if g['il2cpp'] else 'Mono', nice(self.sizes[k]) if self.sizes[k] else None):
+                if text:
+                    ttk.Label(self.chips, text=text, style='Chip.TLabel').pack(side='left', padx=(0, px(7)))
+            self.chips.pack(anchor='w', pady=(px(10), 0))
+            notes = ['Its files are packed in one archive. It is unpacked into the project folder while the work runs, which needs room for a while.'] * g['archive'] + ['IL2CPP support is experimental: methods that cannot be recovered are marked in the code.'] * g['il2cpp']
+            self.say(self.game_note, '\n'.join(notes), 'Warn' if g['il2cpp'] else 'Soft')
             if not self.vars['out'].get().strip():
                 self.vars['out'].set(str(Path.home() / f"{g['name']} project"))
         out = self.vars['out'].get().strip()
         if not out:
-            self.say(self.out_note, 'A new or empty folder. The Unity project is written there.')
+            self.say(self.out_note, 'The Unity project is written there.')
             ok = False
         else:
             p = Path(out).expanduser()
@@ -373,29 +455,32 @@ class App:
                 ok = False
             else:
                 have, need = free(p), 2.5 * self.sizes.get(str(g['folder']), 0) if g else 0
-                self.say(self.out_note, f'{nice(have)} free' + (f'. A project can need about {nice(need)}, so this may not be enough.' if need > have else ''), 'Warn' if need > have else 'Good')
-        for w in self.tools.winfo_children():
-            w.destroy()
+                self.say(self.out_note, f'{nice(have)} free' + (f'. A project can need about {nice(need)}, so this may not be enough.' if need > have else ''), 'Warn' if need > have else 'Soft')
+        rows = []
         if self.ready is None:
-            self.tool('Python packages', 'Soft', 'looking...')
+            rows.append(('Python packages', 'Soft', 'looking', '', None))
             self.root.after(300, lambda: self.page == 'recover' and self.check_recover())
             ok = False
         elif self.ready:
-            self.tool('Python packages', 'Bad', 'missing: ' + ', '.join(self.ready), ('Install', self.install))
+            rows.append(('Python packages', 'Bad', '', 'missing: ' + ', '.join(self.ready), ('Install', self.install)))
             ok = False
         else:
-            self.tool('Python packages', 'Good', 'installed')
+            rows.append(('Python packages', 'Good', 'installed', '', None))
         if g:
-            if not g['il2cpp']:
-                e = editor(g['unity'], self.kept.get('editor')) if g.get('unity') else None
-                self.found['editor'] = e
-                self.tool('Unity editor', 'Good' if e else 'Warn', f"{g.get('unity')} found" if e else f"{g.get('unity')} not found: code stays as DLLs until you install or locate it", None if e else ('Locate...', self.locate_editor))
-                il = shutil.which('ilspycmd') or next((str(p) for p in (Path.home() / '.dotnet/tools').glob('ilspycmd*')), None)
-                self.tool('ILSpy', 'Good' if il else 'Warn', 'found' if il else 'not found: code stays as DLLs. Install it with: dotnet tool install -g ilspycmd')
+            e = self.found['editor'] = editor(g['unity'], self.kept.get('editor')) if g.get('unity') else None
+            rows.append(('Unity editor', 'Good', g['unity'], '', None) if e else ('Unity editor', 'Soft', '', f"{g.get('unity')} not found. You need it to open the project.", ('Locate', self.locate_editor)))
+            if e not in self.compilers:
+                self.compilers[e] = compiler(e)
+            il = shutil.which('ilspycmd') or next((str(p) for p in (Path.home() / '.dotnet/tools').glob('ilspycmd*')), None)
+            lacks = [] if self.compilers[e] else ['the .NET SDK or a Unity editor']
+            lacks += [] if il else ['ILSpy (dotnet tool install -g ilspycmd)']
+            rows.append(('Code as C#', 'Warn', '', f"needs {' and '.join(lacks)}. Without it code stays as DLLs.", None) if lacks else ('Code as C#', 'Good', 'ready', '', None))
             d = self.kept.get('d3dasm') or os.environ.get('D3DASM') or shutil.which('d3dasm') or (HERE / 'shader_rebuild' / 'd3dasm')
             self.found['d3dasm'] = d if Path(d).is_file() else None
-            self.tool('Shader decompiler', 'Good' if self.found['d3dasm'] else 'Warn', 'd3dasm found' if self.found['d3dasm'] else 'd3dasm not found: Direct3D shaders keep their properties only', None if self.found['d3dasm'] else ('Locate...', self.locate_d3dasm))
-            self.tool('ffmpeg', 'Good' if shutil.which('ffmpeg') else 'Warn', 'found' if shutil.which('ffmpeg') else 'not found: some sounds cannot be written. Get it from ffmpeg.org and put it on your PATH')
+            rows.append(('Shaders', 'Good', 'ready', '', None) if self.found['d3dasm'] else ('Shaders', 'Warn', '', 'd3dasm not found. Direct3D shaders keep only their properties.', ('Locate', self.locate_d3dasm)))
+            rows.append(('Sounds', 'Good', 'ready', '', None) if shutil.which('ffmpeg') else ('Sounds', 'Warn', '', 'ffmpeg not found. Some sounds are left out. Get it from ffmpeg.org.', None))
+        self.list_tools(rows)
+        self.tell()
         self.start_recover.state(['!disabled' if ok else 'disabled'])
 
     def locate_editor(self):
@@ -430,14 +515,7 @@ class App:
 
     def go_recover(self):
         g, out = self.game, Path(self.vars['out'].get().strip()).expanduser()
-        args = [self.python, HERE / 'unity_extractor.py', 'recover', g['folder'], out, '--scripts', CODE[self.code.current()][0], '--jobs', self.number(self.jobs.get())]
-        for k, (v, flag) in self.flags.items():
-            if v.get() == (flag == '--new-prefabs'):
-                args.append(flag)
-        if re.fullmatch(r'[\d, -]+', self.scenes.get().strip()):
-            args += ['--scenes', self.scenes.get().replace(' ', '')]
-        if self.kept.get('editor'):
-            args += ['--editor', self.kept['editor']]
+        args = [self.python, HERE / 'unity_extractor.py', 'recover', g['folder'], out, *self.recover_args()]
         self.kept.update({k: v.get() for k, (v, _) in self.flags.items()}, code=CODE[self.code.current()][0], jobs=int(self.number(self.jobs.get())))
         self.begin(f"Recovering {g['name']}", args, lambda code: self.done_recover(code, out), {'D3DASM': str(self.found['d3dasm'])} if self.found.get('d3dasm') else None, where=out)
 
@@ -451,34 +529,42 @@ class App:
         r = json.loads(f.read_text(encoding='utf-8'))
         w, a = r['written'], collections_of(r['assemblies'])
         rows = [(w.get('scenes', 0), 'scenes'), (w.get('prefab files', 0), 'prefabs'), (w.get('native files', 0) + sum(v for k, v in w.items() if k.startswith('raw ')), 'asset files'), (w.get('shader programs decompiled', 0), 'shader programs'),
-                (a.get('source', 0), 'assemblies as source'), (a.get('library', 0), 'as DLLs'), (a.get('package', 0), 'from Unity packages')]
-        text = '   ·   '.join(f'{n:,} {t}' for n, t in rows if n) + f"\nOpen the folder with Unity {r['unity']}."
+                (a.get('source', 0), 'C# assemblies'), (a.get('library', 0), 'DLLs'), (a.get('package', 0), 'from packages')]
+        text = f"Open the folder with Unity {r['unity']}."
         bad = sum(len(v) for v in r['problems'].values()) + sum(r['references without a target'].values())
         if bad:
-            text += f'\n{bad:,} things could not be recovered. They are listed in recovery-report.json, by kind: ' + ', '.join(f'{k} ({len(v)})' for k, v in list(r['problems'].items())[:5]) + '.'
-        self.finish(f"{r['game']} is recovered", text, 'Warn' if bad else 'Good', out, f)
+            text += f' {bad:,} things could not be recovered. They are listed in recovery-report.json, by kind: ' + ', '.join(f'{k} ({len(v)})' for k, v in list(r['problems'].items())[:5]) + '.'
+        self.finish(f"{r['game']} is recovered", text, 'Warn' if bad else 'Good', out, f, [x for x in rows if x[0]])
 
     # ---- update -------------------------------------------------------------------------------------
     def build_update(self, page):
-        self.up = {}
-        bar = ttk.Frame(page)
-        bar.pack(fill='x', side='bottom')
-        f = self.card(page, 'Bring a recovered project up to a newer build of its game')
-        ttk.Label(f, text='Brings in what the developers changed and keeps what you changed. Nothing in the project is touched before you press Apply.', style='Soft.TLabel', wraplength=790, justify='left').pack(anchor='w')
-        for key, title, note in (('old', 'The build the project was made from', ''), ('new', 'The new build', ''), ('project', 'The Unity project', ''), ('work', 'A folder for the work in between', 'Can be used again to carry on after a stop.')):
-            ttk.Label(f, text=title, style='Head.TLabel').pack(anchor='w', pady=(12, 5))
-            self.up[key] = self.chooser(f, f'update-{key}', 'folder', self.check_update, note)
-        self.apply = ttk.Button(bar, text='Apply to the project...', style='Main.TButton', command=lambda: self.go_update(True))
-        self.apply.pack(side='right')
-        self.compare = ttk.Button(bar, text='Compare', style='Main.TButton', command=lambda: self.go_update(False))
-        self.compare.pack(side='right', padx=(0, 10))
-        self.lacking = ttk.Label(bar, style='Page.TLabel', wraplength=420, justify='left')
-        self.lacking.pack(side='left')
+        px, self.up = self.t.px, {}
+        self.heading(page, 'Update a project', 'Brings a recovered project up to a newer build of its game and keeps what you changed.')
+        left, right = self.halves(page)
+        for key, title, hint, note in (('old', 'Old build', 'the one the project was made from', ''), ('new', 'New build', 'the one to bring in', ''), ('project', 'Unity project', 'yours, closed in Unity', ''),
+                                       ('work', 'Work folder', 'for what comes in between', 'Can be used again to carry on after a stop.')):
+            self.up[key] = self.chooser(self.card(left, title, note=hint), f'update-{key}', 'folder', self.check_update, note)
+        self.apply = ttk.Button(right, text='Apply to the project...', style='Main.TButton', command=lambda: self.go_update(True))
+        self.apply.pack(side='bottom', fill='x')
+        self.compare = ttk.Button(right, text='Compare the builds', style='Main.TButton', command=lambda: self.go_update(False))
+        self.compare.pack(side='bottom', fill='x', pady=(0, px(10)))
+        self.lacking = self.words(right, '', 'PageBad', side='bottom', pady=(0, px(12)))
+        self.steps(right, 'How it goes', ('Compare. Both builds are read, and what the developers changed is put into the work folder. Your project is not touched.', 'Look through the result if you like. A list names everything both sides changed; there your version stays.', 'Apply. Every file that is replaced or taken out is kept in a backup folder first.'))
+
+    def steps(self, page, title, texts):
+        f, px = self.card(page, title), self.t.px
+        for i, text in enumerate(texts):
+            row = ttk.Frame(f, style='In.TFrame')
+            row.pack(fill='x', pady=(px(8) if i else 0, 0))
+            ttk.Label(row, text=str(i + 1), style='Chip.TLabel').pack(side='left', anchor='n', padx=(0, px(10)))
+            box = ttk.Frame(row, style='In.TFrame')
+            box.pack(side='left', fill='x', expand=True)
+            self.words(box, text)
 
     def check_update(self):
         get = lambda k: self.vars[f'update-{k}'].get().strip()
         ok, unity = self.ready == [], {}
-        self.lacking.configure(text='Python packages are missing: press Install under "Recover a game" first.' if self.ready else '')
+        self.say(self.lacking, 'Python packages are missing: press Install under "Recover a game" first.' if self.ready else '')
         for k in ('old', 'new'):
             g = look(get(k)) if get(k) else None
             unity[k] = g and g.get('unity')
@@ -519,25 +605,25 @@ class App:
 
     # ---- package ------------------------------------------------------------------------------------
     def build_package(self, page):
-        bar = ttk.Frame(page)
-        bar.pack(fill='x', side='bottom')
-        f = self.card(page, 'Export assets with everything they need')
-        ttk.Label(f, text='Makes a .unitypackage from parts of a recovered project, to import into another one.', style='Soft.TLabel').pack(anchor='w')
-        self.pack_note = self.chooser(self.card(page, '1.  The Unity project'), 'pack-project', 'folder', self.check_package)
-        c = self.card(page, '2.  Assets, one per line', grow=True)
-        ttk.Label(c, text='Files, folders or patterns inside the project, for example  Assets/Prefab/T72.prefab  or  Assets/Material/*.mat', style='Soft.TLabel').pack(anchor='w', pady=(0, 6))
-        self.assets = tk.Text(c, height=6, relief='solid', borderwidth=1, background=self.c['field'], foreground=self.c['text'], insertbackground=self.c['text'], highlightthickness=0, padx=8, pady=6, font='TkFixedFont')
+        px = self.t.px
+        self.heading(page, 'Export assets', 'Makes a .unitypackage from parts of a recovered project, to import into another one.')
+        left, right = self.halves(page)
+        self.pack_note = self.chooser(self.card(left, 'Unity project'), 'pack-project', 'folder', self.check_package)
+        c = self.card(left, 'Assets', grow=True, note='one per line: files, folders or patterns inside the project')
+        ttk.Button(c, text='Add files...', command=self.add_assets).pack(side='bottom', anchor='w', pady=(px(10), 0))
+        well = ttk.Frame(c, style='Well.TFrame', padding=px(9))
+        well.pack(fill='both', expand=True)
+        self.assets = self.log(well, height=4, state='normal', foreground=self.c['text'])
         self.assets.pack(fill='both', expand=True)
         self.assets.bind('<KeyRelease>', lambda _: self.later(self.check_package))
-        row = ttk.Frame(c, style='In.TFrame')
-        row.pack(fill='x', pady=(8, 0))
-        ttk.Button(row, text='Add files...', command=self.add_assets).pack(side='left')
-        self.alone, self.code_too = tk.BooleanVar(value=False), tk.BooleanVar(value=True)
-        ttk.Checkbutton(row, text='Include scripts', variable=self.code_too).pack(side='right')
-        ttk.Checkbutton(row, text='Only these, without what they need', variable=self.alone).pack(side='right', padx=16)
-        self.save_note = self.chooser(self.card(page, '3.  Save as'), 'pack-out', 'save', self.check_package)
-        self.start_package = ttk.Button(bar, text='Export', style='Main.TButton', command=self.go_package)
-        self.start_package.pack(side='right')
+        self.save_note = self.chooser(self.card(left, 'Save as'), 'pack-out', 'save', self.check_package)
+        self.start_package = ttk.Button(right, text='Export', style='Main.TButton', command=self.go_package)
+        self.start_package.pack(side='bottom', fill='x')
+        self.steps(right, 'How it goes', ('Name what you want, for example Assets/Prefab/Tank.prefab or Assets/Material/*.mat', 'Everything it uses comes along: meshes, textures, materials, shaders, scripts.', 'Import the package in Unity with Assets > Import Package.'))
+        f = self.card(right, 'Options')
+        self.alone, self.code_too = tk.BooleanVar(self.root, value=False), tk.BooleanVar(self.root, value=True)
+        ttk.Checkbutton(f, text='  Include scripts', variable=self.code_too).pack(anchor='w')
+        ttk.Checkbutton(f, text='  Without what they need', variable=self.alone).pack(anchor='w')
 
     def picked(self):
         return [l.strip() for l in self.assets.get('1.0', 'end').splitlines() if l.strip()]
@@ -569,34 +655,77 @@ class App:
 
     # ---- work ---------------------------------------------------------------------------------------
     def build_work(self, page):
+        px = self.t.px
         bar = ttk.Frame(page)
         bar.pack(fill='x', side='bottom')
-        f = self.card(page, None)
-        self.job = ttk.Label(f, style='Big.TLabel', wraplength=790)
-        self.job.pack(anchor='w')
-        self.bar = ttk.Progressbar(f, mode='indeterminate', maximum=1000)
-        self.bar.pack(fill='x', pady=(12, 8))
-        self.now = ttk.Label(f, style='Soft.TLabel', wraplength=790, justify='left')
-        self.now.pack(anchor='w')
-        c = self.card(page, 'Details', grow=True)
-        inner = ttk.Frame(c, style='In.TFrame')
-        inner.pack(fill='both', expand=True)
-        self.text = tk.Text(inner, state='disabled', wrap='word', relief='flat', borderwidth=0, highlightthickness=0, background=self.c['card'], foreground=self.c['soft'], font='TkFixedFont')
-        s = ttk.Scrollbar(inner, command=self.text.yview)
+        top = ttk.Frame(page)
+        top.pack(fill='x')
+        self.percent = ttk.Label(top, style='Percent.TLabel')
+        self.percent.pack(side='right')
+        self.job = ttk.Label(top, style='Title.TLabel')
+        self.job.pack(side='left')
+        self.bar = ttk.Progressbar(page, mode='indeterminate', maximum=1000)
+        self.bar.pack(fill='x', pady=(px(10), px(10)))
+        self.now = self.words(page, 'Starting...', 'PageSoft', pady=(0, px(12)))
+        self.tiles = ttk.Frame(page)
+        c = self.details = self.card(page, 'Details', grow=True)
+        well = ttk.Frame(c, style='Well.TFrame', padding=px(10))
+        well.pack(fill='both', expand=True)
+        self.text = self.log(well)
+        s = ttk.Scrollbar(well, command=self.text.yview)
         self.text.configure(yscrollcommand=s.set)
-        s.pack(side='right', fill='y')
+        s.pack(side='right', fill='y', padx=(px(8), 0))
         self.text.pack(side='left', fill='both', expand=True)
-        self.back = ttk.Button(bar, text='Back', command=self.turn)
-        self.halt = ttk.Button(bar, text='Stop', command=self.stop)
-        self.see = ttk.Button(bar, text='Open report')
+        self.back = ttk.Button(bar, text='Back', style='Page.TButton', command=self.turn)
+        self.halt = ttk.Button(bar, text='Stop', style='Page.TButton', command=self.stop)
+        self.see = ttk.Button(bar, text='Open report', style='Page.TButton')
         self.open = ttk.Button(bar, text='Open folder', style='Main.TButton')
 
+    def count(self, rows):
+        """The numbers of a finished run, a card for each."""
+        px = self.t.px
+        for w in self.tiles.winfo_children():
+            w.destroy()
+        self.tiles.pack_forget()
+        for i, (n, text) in enumerate(rows):
+            f = ttk.Frame(self.tiles, style='Card.TFrame', padding=(px(16), px(9), px(10), px(11)))
+            f.grid(row=0, column=i, sticky='nswe', padx=(px(10) if i else 0, 0))
+            self.tiles.columnconfigure(i, weight=1, uniform='tile')
+            ttk.Label(f, text=f'{n:,}', style='Number.TLabel').pack(anchor='w')
+            ttk.Label(f, text=text, style='SmallSoft.TLabel').pack(anchor='w')
+        if rows:
+            self.tiles.pack(fill='x', pady=(0, px(12)), before=self.details)
+
+    # ---- about --------------------------------------------------------------------------------------
+    def build_about(self, page):
+        px = self.t.px
+        self.heading(page, 'About', 'Free and open source, under the MIT licence.')
+        f = self.card(page)
+        if self.logo:
+            ttk.Label(f, image=self.logo, style='Card.TLabel').pack(side='left', anchor='n', padx=(0, px(20)))
+        body = ttk.Frame(f, style='In.TFrame')
+        body.pack(side='left', fill='x', expand=True)
+        ttk.Label(body, text='unity-extractor', style='Head.TLabel').pack(anchor='w')
+        self.words(body, f'Version {version()}' if version() else '', 'Soft', pady=(0, px(8)))
+        self.words(body, 'Turns a built Unity game back into a Unity project: scenes, prefabs, assets, shaders and code. What cannot be recovered is listed in a report instead of being guessed.', 'Card', pady=(0, px(12)))
+        row = ttk.Frame(body, style='In.TFrame')
+        row.pack(anchor='w')
+        for text, url in (('Project page', HOME), ('What is new', f'{HOME}/blob/main/CHANGELOG.md'), ('Report a problem', f'{HOME}/issues/new/choose')):
+            ttk.Button(row, text=text, command=lambda u=url: webbrowser.open(u)).pack(side='left', padx=(0, px(8)))
+        f = self.card(page, 'Made with')
+        self.words(f, 'UnityPy reads the game\'s files. ILSpy writes C# from its libraries. d3dasm and cfglib turn Direct3D programs into HLSL, ffmpeg and FMOD write sounds. Each has its own licence.', 'Soft')
+        f = self.card(page, 'Before you share anything')
+        self.words(f, 'A game\'s code and assets belong to the people who made it. Use this only with games you own, for your own learning, modding or repair, and don\'t pass on what you extract.', 'Soft')
+
+    # ---- work, while it runs ------------------------------------------------------------------------
     def begin(self, title, args, done, env=None, keep=False, where=None):
         self.where = where
         self.save()
         self.turn('work')
         self.job.configure(text=title)
-        self.say(self.now, 'Starting...')
+        self.count([])
+        self.percent.configure(text='')
+        self.say(self.now, 'Starting...', 'PageSoft')
         self.name, self.done, self.share, self.what = title, done, 0, 'Starting...'
         if not keep:
             self.text.configure(state='normal')
@@ -641,11 +770,12 @@ class App:
                 self.share, self.what = float(m[1]), m[2]
                 self.bar.stop()
                 self.bar.configure(mode='determinate', value=1000 * self.share)
+                self.percent.configure(text=f'{int(100 * self.share)} %')
             elif x.strip():
                 self.write(x)
         if run is not None and code is None:
             s = int(time.time() - self.t0)
-            self.say(self.now, f'{self.what}   ·   {s // 3600}:{s // 60 % 60:02}:{s % 60:02}' if s >= 3600 else f'{self.what}   ·   {s // 60}:{s % 60:02}')
+            self.say(self.now, f'{self.what}   ·   {s // 3600}:{s // 60 % 60:02}:{s % 60:02}' if s >= 3600 else f'{self.what}   ·   {s // 60}:{s % 60:02}', 'PageSoft')
         if code is not None:
             self.run = None
             if run.stopped:
@@ -654,18 +784,21 @@ class App:
                 self.done(code)
         self.root.after(100, self.tick)
 
-    def finish(self, title, text, style, folder=None, report=None):
+    def finish(self, title, text, style, folder=None, report=None, numbers=()):
+        whole = style != 'Bad' and title != 'Stopped'
         self.bar.stop()
-        self.bar.configure(mode='determinate', value=1000 if style != 'Bad' and title != 'Stopped' else 1000 * self.share)
+        self.bar.configure(mode='determinate', value=1000 if whole else 1000 * self.share)
+        self.percent.configure(text='100 %' if whole else '')
+        self.count(numbers)
         self.job.configure(text=title)
-        self.say(self.now, text, style)
+        self.say(self.now, text, f'Page{style}')
         self.halt.pack_forget()
         if folder and Path(folder).exists():
             self.open.configure(command=lambda: show(folder))
             self.open.pack(side='right')
         if report:
             self.see.configure(command=lambda: show(report))
-            self.see.pack(side='right', padx=(0, 10))
+            self.see.pack(side='right', padx=(0, self.t.px(10)))
         self.back.pack(side='left')
 
     def stop(self):
@@ -703,11 +836,12 @@ def main():
     if WINDOWS:
         import ctypes
         try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('unity-extractor')        # its own picture in the task bar, not Python's
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except (AttributeError, OSError):
             pass
     root = tk.Tk(className='unity-extractor')
-    App(root)
+    App(root, sys.argv[1] if len(sys.argv) > 1 else None)
     root.mainloop()
 
 
