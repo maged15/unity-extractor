@@ -808,7 +808,8 @@ class Recover:
             for a, x in self.code.libraries.items():
                 x['methods no longer to recover'] = self.methods.get(a, {}).get('not recovered', 0)
             r['libraries from original releases'] = self.code.libraries
-        (self.out / 'recovery-report.json').write_text(json.dumps(r, indent=1, ensure_ascii=False), encoding='utf-8')
+        # a name that is not text (obfuscated code has them) is written as its escape, which JSON reads back as it was
+        (self.out / 'recovery-report.json').write_text(json.dumps(r, indent=1, ensure_ascii=False), encoding='utf-8', errors='backslashreplace')
         self.log('written: ' + ', '.join(f'{v} {k}' for k, v in r['written'].items()))
         for k, v in r['problems'].items():
             self.log(f'{len(v)} x {k}, e.g. {str(v[0])[:220]}')
@@ -845,6 +846,8 @@ def main():
     p.add_argument('--originals', help='releases of third-party libraries (.unitypackage, .zip or folder), comma separated: used instead of the DLL where they are the version in the game')
     p.add_argument('--skip-plugins', help='native plugin files to leave out, comma separated')
     p.add_argument('--jobs', type=int, default=4)
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(errors='backslashreplace')       # such a name must not stop the run when it is shown either
     Recover(p.parse_args()).run()
 
 

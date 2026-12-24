@@ -1,5 +1,5 @@
 """More checks that need no game. Everything here is made up on the spot. Belongs in tests/."""
-import collections, os, struct, sys, tempfile, types, unittest
+import collections, json, os, struct, sys, tempfile, types, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -91,6 +91,18 @@ class UnreadableCode(unittest.TestCase):
             why, = r.notes['code not recovered']
             self.assertRegex(why, 'metadata version 99 .*reads Il2Cpp metadata of versions .*Scenes, prefabs and assets')
             self.assertEqual(len(said), 1)
+
+
+class Report(unittest.TestCase):
+    def test_a_name_that_is_not_text_does_not_stop_the_report(self):
+        name = b'Odd\x80'.decode('utf-8', 'surrogateescape')
+        with tempfile.TemporaryDirectory() as d:
+            r = object.__new__(recover.Recover)
+            r.a, r.out, r.name, r.version, r.t0 = types.SimpleNamespace(), Path(d), 'Invented', '2022.3.0f1', 0
+            r.notes, r.stats, r.missing = collections.defaultdict(list, {'left out': [name]}), collections.Counter(), collections.Counter()
+            r.code, r.methods, r.log = None, {}, lambda text: None
+            r.report()
+            self.assertEqual(json.loads(Path(d, 'recovery-report.json').read_text(encoding='utf-8'))['problems'], {'left out': [name]})
 
 
 class TextAssets(unittest.TestCase):

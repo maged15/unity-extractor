@@ -65,6 +65,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 - The layout library no longer prints errors that name nothing; the report names what could not be read.
 - Vorbis sounds whose header today's libvorbis no longer makes were turned into WAV. The header is now taken from the
   FMOD library that UnityPy brings, where it has it.
+- A name in the game's code that is not valid text ended the run while the report was written.
 - The contents of the game's own asset bundles under `StreamingAssets` were left out without a word.
 
 ## 0.1.0 - 2026-12-23
