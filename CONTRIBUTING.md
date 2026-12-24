@@ -45,6 +45,23 @@ The other programs that a recovery needs (.NET SDK or Unity, `ilspycmd`, `ffmpeg
 They need no Unity and no game. GitHub runs them on every push and pull request, on Linux and Windows, with Python 3.11
 and 3.13.
 
+### Il2Cpp behaviour test
+
+The unit tests do not show that a lifted method behaves like the original. This test does: it builds the small C# cases in
+`tests/il2cpp_behaviour/cases` with Il2Cpp, recovers them, and calls every `T.M<number>(int)` of both. It runs only when
+you start it and needs Linux, a Unity editor with Linux Il2Cpp support, `clang` and `dotnet`:
+
+    python tests/il2cpp_behaviour/run.py run                    # this version of the tool
+    python tests/il2cpp_behaviour/run.py run --tool ../other    # another checkout
+    python tests/il2cpp_behaviour/run.py diff ../before .       # methods both recover, but write differently
+
+`run` exits with 1 on a difference, and with 2 when a case could not be built or nothing was compared. A method left as a
+stub is counted as not recovered (`--strict` fails on it). The editor is searched in the usual places; `--editor` or
+`UNITY_EDITOR` names one. Builds are kept in `~/.cache/unity-extractor-behaviour` (`--work`, `BEHAVIOUR_WORK`).
+
+A new case is a folder with `T.cs` and, if it needs a second assembly, `Lib.cs`; `T.cs` puts whatever it tests behind
+static methods `M0000`, `M0001`, ... of `T` that take one `int`. `diff` also takes two recovered DLLs or folders of them.
+
 ## Rules of this project
 
 - **Nothing is guessed.** What is not understood is reported, never filled in with a likely value.
