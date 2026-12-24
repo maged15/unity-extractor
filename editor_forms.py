@@ -240,6 +240,24 @@ def write_cutout(r, f):
     r.stats['sprite textures cut out of atlas pages'] += 1
 
 
+LAST_BELOW_ONE = 1 - 2 ** -24          # the largest single precision number below 1
+
+
+def terrain_trees(data):
+    """(TerrainData that keeps its trees on import, trees moved, trees Unity will take out). Measured: reading the text form,
+    the editor drops a tree at z = 1 or beyond without a word, though the game's own data may hold one; it keeps one a single
+    step below. It also removes a tree whose kind is not in the list of prototypes, and says so only in its log."""
+    d = data['m_DetailDatabase']
+    trees, moved, lost = [], 0, 0
+    for t in d['m_TreeInstances']:
+        if t['position']['z'] >= 1:
+            t = {**t, 'position': {**t['position'], 'z': LAST_BELOW_ONE}}
+            moved += 1
+        lost += not 0 <= t['index'] < len(d['m_TreePrototypes'])
+        trees.append(t)
+    return {**data, 'm_DetailDatabase': {**d, 'm_TreeInstances': trees}}, moved, lost
+
+
 def atlas_tree(r, sf, tree):
     """atlas_editor() for one object of the game."""
     pages = {}

@@ -193,6 +193,15 @@ class PropertyNames(unittest.TestCase):
 
 
 class FontsAndTerrain(unittest.TestCase):
+    def test_a_tree_at_the_far_edge_stays_below_it_and_one_without_a_kind_is_counted(self):
+        tree = lambda x, z, index=0: {'position': {'x': x, 'y': 1.0, 'z': z}, 'index': index}
+        data = {'m_Name': 't', 'm_DetailDatabase': {'m_TreePrototypes': [{}], 'm_TreeInstances': [tree(1.0, .5), tree(.5, 1.0), tree(.5, 1.5), tree(.5, .5, 1), tree(.5, .5, -1)]}}
+        got, moved, lost = ef.terrain_trees(data)
+        self.assertEqual((moved, lost), (2, 2))
+        self.assertEqual([(t['position']['x'], t['position']['z']) for t in got['m_DetailDatabase']['m_TreeInstances'][:3]], [(1.0, .5), (.5, ef.LAST_BELOW_ONE), (.5, ef.LAST_BELOW_ONE)])
+        self.assertLess(struct.unpack('<f', struct.pack('<f', ef.LAST_BELOW_ONE))[0], 1.0)
+        self.assertEqual(data['m_DetailDatabase']['m_TreeInstances'][1]['position']['z'], 1.0)
+
     def test_a_font_keeps_its_fallbacks(self):
         ref = '{fileID: 12800000, guid: ' + 'a' * 32 + ', type: 3}'
         self.assertIn(f'  fallbackFontReferences:\n  - {ref}\n  customCharacters:', pf.font('b' * 32, {}, [ref]))

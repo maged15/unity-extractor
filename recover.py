@@ -439,6 +439,12 @@ class Recover:
         if t == 'AudioMixerController' or t in mixers.PARTS:
             mixer = tree if t == 'AudioMixerController' else sf.objects[tree['m_AudioMixer']['m_PathID']].read_typetree()
             return mixers.docs(t, fid, tree, mixer, guid, ref, self.strings, lambda why: self.notes['mixer simplified'].append(f"{mixer['m_Name']}: {why}"))
+        if t == 'TerrainData':
+            tree, moved, lost = ef.terrain_trees(tree)
+            if moved:
+                self.notes['terrain tree at the far edge moved in by one step, where Unity would drop it on import'].append(f"{tree['m_Name']}: {moved}")
+            if lost:
+                self.notes['terrain tree of a kind the terrain does not list: Unity removes it on import'].append(f"{tree['m_Name']}: {lost}")
         if t == 'SpriteAtlas':
             tree = ef.atlas_tree(self, sf, tree)
         elif t == 'Sprite' and (sf.name, pid) in getattr(self, 'cutouts', ()):
