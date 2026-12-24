@@ -172,21 +172,28 @@ Work in progress. This list is meant to be complete; the [issues](https://github
   things, and the report lists it
 - **The splash screen's background** comes back as the picture the build keeps, and a rebuild shows the same. Its original
   name and import settings are lost, and a blur is part of the picture
-- **Shaders** that do not come back: Direct3D 12 programs compiled to DXIL (`use_dxc`, shader model 6; those compiled to
-  DXBC, Unity's default, are read like Direct3D 11), compute shaders and tessellation from Metal, and from Direct3D 11 geometry
-  instancing and hull programs that change their control points. The report names each
-- **Shaders that can draw differently:**
-  - ***Wrong without a note:*** **a loop with an integer counter can go wrong in shaders and compute shaders that come from
-    Vulkan or OpenGL code.** Direct3D 11 code, which nearly every Windows game ships, is not affected. An effect that reads the
-    screen behind it (`GrabPass`) is upside down when it runs on the other kind of graphics API than the one it came from
-  - *Precision:* reduced precision (`min16float`) is kept from Direct3D 11. From Vulkan some values in between come back with
-    full precision, and OpenGL code does not say which were reduced, so results can differ by a few percent
+- **Shaders** that do not come back; the report names each:
+  - Direct3D 12 programs compiled to DXIL (`use_dxc`, shader model 6). Those compiled to DXBC, Unity's default, are read like
+    Direct3D 11
+  - from Direct3D 11: geometry instancing, hull programs that change their control points, programs that pick a triangle corner
+    or control point by a computed number (some ordinary tessellation shaders among them), some loops with a `switch` inside,
+    and `SV_DepthGreaterEqual` and `SV_DepthLessEqual`. One such kernel keeps its whole compute shader from coming back
+  - from Metal: compute shaders and tessellation
+- **Shaders that can draw differently.** On the graphics API they come from, recovered shaders drew the same as their originals
+  in nearly every test. On another one there are limits:
+  - ***Wrong without a note:*** compiled code does not say that `#if UNITY_UV_STARTS_AT_TOP` was in the source, so an effect
+    that uses it **can be upside down on the other kind of graphics API**; an effect that reads the screen behind it
+    (`GrabPass`) can be too, but is named in most cases. OpenGL code does not say which sampler states a shader named for
+    itself; only some of these shaders can be told and are named
+  - *Precision:* reduced precision (`min16float`) is kept from Direct3D 11. From Vulkan some of it is lost, which the shader and
+    the report say. OpenGL code does not hold it at all
   - *Depth direction:* compiled code has the depth direction of its graphics API built in. For a game that ships only OpenGL
     code, Unity's own shadow bias, point light shadows, fog and depth texture comparisons are put right for the others, and a
     shader with another depth use stops there with an error that says so. Shaders from Direct3D 11, Vulkan or Metal are not
     rewritten for OpenGL; the report names those that can look different there
+  - *Does not compile:* a shader from OpenGL code that writes `SV_DepthGreaterEqual` or `SV_DepthLessEqual`
   - *How it was tested:* recovered shaders were drawn beside their originals on Vulkan and OpenGL, with small test shaders on
-    one NVIDIA card. Nothing was drawn on Direct3D itself, Metal or OpenGL ES
+    one NVIDIA card. Nothing was drawn on Direct3D itself, where only the instructions were compared, nor on Metal or OpenGL ES
 
 ## How it works
 

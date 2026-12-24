@@ -24,7 +24,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 - Geometry and tessellation programs from Vulkan and OpenGL.
 - Reduced precision (`min16float`, `min16int` and the like) is kept in shaders from Direct3D 11.
 - Shaders of games made with Unity 2019.4, compute shaders included.
-- The report names shaders that other graphics APIs draw differently, and says when a program is DXIL or Metal tessellation.
+- The report and the shader file name shaders that other graphics APIs draw differently or upside down, or that lost reduced
+  precision or sampler states. The report says when a program is DXIL or Metal tessellation.
 
 ### Fixed
 
@@ -40,6 +41,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   `SV_PrimitiveID` did not compile.
 - A pass macro among a game's keywords (`UNITY_PASS_SHADOWCASTER`) stopped other variants from compiling.
 - `ZTest Disabled` was written in a form ShaderLab does not accept.
+- Whole numbers that Vulkan, OpenGL and Direct3D code keeps in registers for fractions lost their value, which made loops,
+  bit tricks and compute shaders wrong without an error.
+- Textures of ordinary shaders from Vulkan code came back with reduced precision, which moved the edges of cut-out effects.
+- Varyings from Direct3D 11 lost `noperspective`, `centroid` and `nointerpolation`.
 - Stepped animation keys came back as smooth curves.
 - Pictures cut out of a tightly packed atlas could take pixels of a neighbouring sprite.
 - The exposed references of a `PlayableDirector` came back in a form that Unity read as empty.
