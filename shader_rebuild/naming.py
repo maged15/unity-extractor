@@ -333,6 +333,42 @@ def _dynamic_read(bmap: BufferMap, index_expr: str, register: int, swizzle: str,
     return _view(text, p)
 
 
+def _dynamic_lane(bmap: BufferMap, index: str, at: int) -> str:
+    """One value at a computed place of a register: a row of a matrix is chosen, or a component of a vector."""
+    register, lane = divmod(at, 4)
+    p = bmap.array_at(register)
+    if lane == 0 and p is not None and p.matrix:
+        element, column = divmod(register - p.offset // 16, p.cols)
+        return _view(f'{p.name}{f"[{element}]" if p.array else ""}[{index}].{LANES[column]}', p)
+    slots = [bmap.lanes.get((register, n)) for n in range(lane, 4)]
+    p = slots[0] and slots[0].param
+    if p is None or p.matrix or p.cols < 2 or slots[0].lane:
+        raise NamingError(f'{bmap.buffer.name}: computed component at c{register}.{LANES[lane]} of no matrix or vector')
+    return _view(f'{p.name}{f"[{slots[0].element}]" if p.array else ""}[{index}]', p)
+
+
+def _undeclared_arrays(maps: dict, hlsl: str) -> None:
+    """Declare the registers that a program reads at a computed place although Unity records no field there, such as
+    a `float3x3` or a `row_major` matrix."""
+    import unity_shader as us
+    for slot, register in {(int(m[1]), int(m[2])) for m in re.finditer(r'(?<![\w.])cb(\d+)\[[^\[\]]*[A-Za-z_][^\[\]]*\+ (\d+)\]', hlsl)}:
+        bmap = maps.get(slot)
+        if bmap is None or bmap.array_at(register) or any(s.base <= register < s.base + s.stride for s in bmap.structs):
+            continue
+        used = {r for r, _ in bmap.lanes}
+        first = last = register
+        while first and first - 1 not in used:
+            first -= 1
+        while last + 1 not in used and (last + 2) * 16 <= bmap.buffer.size:
+            last += 1
+        if register in used:
+            continue
+        buffer = copy.copy(bmap.buffer)
+        name = f'_unnamed_{_ident(buffer.name)}_c{first}'
+        buffer.params = {**buffer.params, name: us.Param(name=name, offset=first * 16, kind='float', rows=1, cols=4, array=last - first + 1, matrix=False)}
+        maps[slot] = BufferMap(buffer)
+
+
 def _dynamic_column(p, index: str, delta: int, swizzle: str, text: str) -> str:
     """A computed register of a matrix (or an array of them): one column."""
     if any(LANES.index(c) >= p.rows for c in swizzle):
@@ -397,9 +433,14 @@ def _rewrite(body: str, maps: dict[int, BufferMap], unnamed: dict, dynamic: bool
             pos = end
             continue
         else:
-            tail = re.fullmatch(r'(.*\S)\s*\+\s*(\d+)', index_text)
-            expr, register = (tail.group(1), int(tail.group(2))) if tail else (index_text, 0)
-            text = _dynamic_read(bmap, expr, register, swizzle, context)
+            single = re.fullmatch(r'(?:\((.+) \+ (\d+)u\)|(.+)) >> 2u', index_text)
+            if single and body[end:end + 1] == '[':              # the register and the component from one number
+                text = _dynamic_lane(bmap, single[1] or single[3], int(single[2] or 0))
+                end = _match_bracket(body, end) + 1
+            else:
+                tail = re.fullmatch(r'(.*\S)\s*\+\s*(\d+)', index_text)
+                expr, register = (tail.group(1), int(tail.group(2))) if tail else (index_text, 0)
+                text = _dynamic_read(bmap, expr, register, swizzle, context)
         out.append(body[pos:m.start()])
         out.append(f'({text})' if (' ' in text and not text.startswith(('float', 'asfloat'))) else text)
         pos = end
@@ -548,6 +589,7 @@ def name_program(hlsl: str, params) -> tuple[str, dict]:
         return keep
 
     hlsl = _minimum_precision(maps, hlsl)
+    _undeclared_arrays(maps, hlsl)
     text = _DECL_CB.sub(hold, hlsl)
     unnamed: dict[int, set] = {}
     text = rewrite_reads(text, maps, unnamed)

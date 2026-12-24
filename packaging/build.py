@@ -4,7 +4,7 @@ scripts beside it, and the programs they call. The same locally and in GitHub Ac
 
   python packaging/build.py --version 0.1 [--work <folder>]
 
-Needs git, the .NET SDK and Rust (cargo) to build with, and nothing of them to run the result. Every download has a
+Needs git, the .NET SDK, Rust (cargo) and CMake with a C++ compiler to build with, and nothing of them to run the result. Every download has a
 fixed version in pins.json, requirements.lock or d3dasm.lock and is checked against its hash. TypeTreeGeneratorAPI is
 built here because its published library holds GPL code and code that Unity allows nobody to pass on; fmod_toolkit
 holds the FMOD library and is left out."""
@@ -53,7 +53,7 @@ def fetch(cache, url, digest):
 
 def checkout(pin, to):
     """One commit of a repository: its hash is the checksum."""
-    to.mkdir(parents=True)
+    to.mkdir(parents=True, exist_ok=True)          # a submodule's folder is there, but empty
     for cmd in (['init', '-q'], ['fetch', '-q', '--depth', '1', pin['repo'], pin['commit']], ['-c', 'core.autocrlf=false', 'checkout', '-q', 'FETCH_HEAD']):
         run('git', '-C', to, *cmd)
 
@@ -227,6 +227,26 @@ def d3dasm(work, cache, to, lic):
         lic.files(name, folder, re.compile(r'^LICENSE$'))
 
 
+# ---- the reader of Direct3D 12 programs ---------------------------------------------------------------
+def dxil_spirv(work, cache, to, lic):
+    pin, top, made = PINS['dxil-spirv'], work / 'dxil-spirv', work / 'dxil-spirv-made'
+    checkout(pin, top)
+    for folder, part in pin['parts'].items():
+        checkout(part, top / folder)
+    flags = ['-DCMAKE_POLICY_DEFAULT_CMP0091=NEW', '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded'] if WINDOWS else \
+        ['-DCMAKE_SHARED_LINKER_FLAGS=-static-libstdc++ -static-libgcc -s', *(f'-DCMAKE_{x}_FLAGS=-ffile-prefix-map={work}=build' for x in ('C', 'CXX'))]
+    run('cmake', '-S', top, '-B', made, '-DCMAKE_BUILD_TYPE=Release', '-DDXIL_SPIRV_CLI=OFF', *flags)
+    run('cmake', '--build', made, '--config', 'Release', '--parallel', '--target', 'dxil-spirv-c-shared')
+    name = 'dxil-spirv-c-shared.dll' if WINDOWS else 'libdxil-spirv-c-shared.so'
+    to.mkdir(parents=True)
+    shutil.copy2(next(p for p in sorted(made.rglob(name)) if p.is_file()), to / name)       # follows the link to the versioned file
+    for title, path in (('dxil-spirv (MIT)', 'LICENSE.MIT'), ('In dxil-spirv: SPIRV-Headers', 'third_party/spirv-headers/LICENSE'), ('In dxil-spirv: dxbc-spirv', 'subprojects/dxbc-spirv/LICENSE')):
+        lic.add(title, (top / path).read_text(encoding='utf-8'))
+    for title, path, end in (('In dxil-spirv: glslang (BSD)', 'glslang-spirv/SpvBuilder.cpp', 'POSSIBILITY OF SUCH DAMAGE.'), ('In dxil-spirv: bc-decoder (MIT)', 'bc-decoder/llvm_decoder.cpp', 'THE SOFTWARE.')):
+        text = (top / 'third_party' / path).read_text(encoding='utf-8')          # their licence is the head of each file
+        lic.add(title, re.sub(r'(?m)^(?://| \*|/\*+) ?', '', text[:text.index(end) + len(end)]))
+
+
 # ---- the archive --------------------------------------------------------------------------------------
 def scripts(to):
     listed = subprocess.run(['git', '-C', str(REPO), 'ls-files', '-z'], check=True, capture_output=True).stdout.decode('utf-8').split('\0')
@@ -284,6 +304,7 @@ def main():
     scripts(stage / 'app')
     type_tree_generator(work, cache, site, lic)
     d3dasm(work, cache, stage / 'app/bundled/d3dasm', lic)
+    dxil_spirv(work, cache, stage / 'app/bundled/dxil-spirv', lic)
     ilspy(work, cache, stage / 'app/bundled/ilspy', lic)
 
     shutil.copytree(HERE / 'stubs', stage / 'python/stubs')
