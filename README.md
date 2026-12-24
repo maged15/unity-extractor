@@ -153,7 +153,8 @@ Work in progress. This list is meant to be complete; the [issues](https://github
   - ***Wrong results:*** **a few recovered methods run without an error and still give a wrong result**
     ([issue 26](https://github.com/maged15/unity-extractor/issues/26)). Of 3,280 random, deliberately difficult methods 1,050 came
     back, and 60 of those were wrong for some inputs, nearly all because an exception was lost on its way out of a `finally`
-    block. In the converted game, some 9,800 recovered methods were run side by side with the originals and none gave a wrong
+    block. A [test of small cases](CONTRIBUTING.md#il2cpp-behaviour-test) found another kind: where a public property gives only
+    part of a private number, that part can be read in place of the whole number. In the converted game, some 9,800 recovered methods were run side by side with the originals and none gave a wrong
     value.
   - *What looks different:* a `finally` block, also the hidden one of `using` and many `foreach` loops, comes back as a `catch`
     that does the same and throws the error on. Generic methods that nothing in the game used are not in a build at all; the

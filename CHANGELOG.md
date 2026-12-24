@@ -20,6 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   number, which the report lists.
 - Normal maps, masks and other secondary textures of sprites packed in an atlas.
 - Sprites whose atlas keeps their alpha in a second texture (tried on invented data only).
+- For contributors: a test that builds small C# cases with Il2Cpp, recovers them and runs both beside each other.
 
 ### Fixed
 
