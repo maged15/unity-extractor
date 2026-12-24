@@ -9,7 +9,7 @@ existing project is needed. Engine data is written as shipped (textures and mesh
 numbers in the shortest form that reads back to the same bits), and whatever could not be recovered
 is listed in recovery-report.json instead of being guessed.
 """
-import hashlib, argparse, atexit, collections, contextlib, functools, gc, json, multiprocessing, os, re, shutil, sys, tempfile, time, traceback
+import hashlib, argparse, atexit, collections, contextlib, functools, gc, json, multiprocessing, os, re, shutil, struct, sys, tempfile, time, traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -123,7 +123,11 @@ class Recover:
             self.methods, problems = managed.rebuild(*where, folder, self.a.jobs, self.log)
         except Exception as e:  # noqa: BLE001 -- the assets do not depend on the code
             why = str(e) if isinstance(e, ValueError) else f'{type(e).__name__} {e}'
-            why = f'{why}; this tool reads Il2Cpp metadata of versions {managed.READS}. Scenes, prefabs and assets are recovered without it: ' \
+            if isinstance(e, (struct.error, IndexError)):          # a table that ends early: the library's words say nothing
+                why = f'global-metadata.dat or the GameAssembly library is empty, cut short or damaged ({why})'
+            if 'metadata version' in why:
+                why += f'; this tool reads Il2Cpp metadata of versions {managed.READS}'
+            why = f'{why}. Scenes, prefabs and assets are recovered without it: ' \
                   'MonoBehaviours keep their name and place, but have no script and none of their values, unless the game\'s data says itself how they are laid out'
             self.log(f'Il2Cpp: no code, as {why}')
             self.notes['code not recovered'].append(why)

@@ -97,6 +97,12 @@ class UnreadableCode(unittest.TestCase):
             why, = r.notes['code not recovered']
             self.assertRegex(why, 'metadata version 99 .*reads Il2Cpp metadata of versions .*Scenes, prefabs and assets')
             self.assertEqual(len(said), 1)
+            (meta / 'global-metadata.dat').write_bytes(b'')
+            r.notes, r.codeless = collections.defaultdict(list), False
+            r.from_il2cpp()
+            why, = r.notes['code not recovered']
+            self.assertRegex(why, 'is empty, cut short or damaged')
+            self.assertNotIn('versions', why)
 
 
 class Report(unittest.TestCase):
