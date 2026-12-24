@@ -12,6 +12,8 @@ import re
 import struct
 from dataclasses import dataclass, field, replace
 
+import bits
+
 TOKEN = re.compile(r'\s+|//[^\n]*|/\*.*?\*/|(?P<num>0[xX][0-9a-fA-F]+[uU]?|(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?[uUfFhH]?)|(?P<id>[A-Za-z_][\w]*(?:::[A-Za-z_]\w*)*)|(?P<op>\[\[|\]\]|<<=|>>=|\+\+|--|&&|\|\||<<|>>|[-+*/%&|^<>=!]=|[-+*/%&|^<>=!~?:;,.(){}\[\]])', re.S)
 BINARY = [('||',), ('&&',), ('|',), ('^',), ('&',), ('==', '!='), ('<', '>', '<=', '>='), ('<<', '>>'), ('+', '-'), ('*', '/', '%')]
 SKIP = {'highp', 'mediump', 'lowp', 'precise', 'const', 'invariant', 'readonly', 'writeonly', 'coherent', 'restrict', 'smooth', 'constant', 'device', 'thread', 'UNITY_UNIFORM', 'volatile'}
@@ -108,6 +110,18 @@ def matched(a, b):
 
 
 LITERAL = re.compile(r'-?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?u?')
+BY_BITS = re.compile(r'asfloat\(0x([0-9a-f]{8})u\)')
+
+
+def real(value):
+    """A literal that must be written by its bits, because a compiler would not keep them (a denormal, -0.0), or None."""
+    if abs(value) > 1.2e-38 or value == 0.0 and str(value) != '-0.0':
+        return None
+    word, = struct.unpack('<I', struct.pack('<f', value))
+    return E(f'asfloat(0x{word:08x}u)', num('float')) if word and not word & 0x7f800000 else None
+
+
+
 
 
 def lowered(t, words):
@@ -347,6 +361,9 @@ class Program:
         if op in ('-', '+', '!', '~'):
             self.next()
             e = self.unary()
+            word = BY_BITS.fullmatch(e.text)
+            if word and op == '-':                                      # the sign is one of the bits
+                return E(f'asfloat(0x{int(word[1], 16) ^ 0x80000000:08x}u)', e.t)
             return E(f'{op}{e.p}', num('bool' if op == '!' else e.t.base, e.t.n), False)
         if op in ('++', '--'):
             self.next()
@@ -390,7 +407,7 @@ class Program:
                 return E(low, num('uint'))
             if re.search(r'[.e]', low) or low[-1] in 'fh':
                 low = low.rstrip('fh')
-                return E(low if re.search(r'[.e]', low) else low + '.0', num('float'))
+                return real(float(low)) or E(low if re.search(r'[.e]', low) else low + '.0', num('float'))
             return E(low, num('int'))
         if not re.match(r'[A-Za-z_]', t):
             raise Unsupported(f'{t!r} in an expression, before {" ".join(self.tok[self.at:self.at + 8])}')
@@ -736,7 +753,7 @@ class Program:
                         pass
                     decl += ' = {' + ', '.join(x.text for x in self.args()) + '}'
                 else:
-                    decl += f' = {self.expression().text}'
+                    decl += f' = {self.converted(self.expression(), u).text}'
             self.scope[-1][name] = E(name, u)
             out.append(decl)
             if not self.take(','):
@@ -749,12 +766,20 @@ class Program:
         if op == '=' or op in ('+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '<<=', '>>='):
             self.next()
             v = self.expression()
+            if op == '=':
+                v = self.converted(v, e.t)
             if e.special and e.special[0] == 'rawitem':
                 if op != '=':
                     v = E(f'{e.text} {op[:-1]} {v.p}', e.t, False)
                 return f'{e.special[1]}.Store({e.special[2]}, {v.text})'
             return f'{e.text} {op} {v.text}'
         return e.text
+
+    def converted(self, e, to):
+        """Metal turns integers into floats by itself; said aloud, so that no one takes them for bits."""
+        if to.base == 'float' and e.t.base in ('int', 'uint', 'bool') and e.t.kind == 'num' and not to.dims:
+            return E(f'({num("float", e.t.n).text}){e.p}', num('float', e.t.n), False)
+        return e
 
     def stage_struct(self, name, t):
         return False
@@ -886,7 +911,7 @@ class Writer(Program):
         body = body.replace('compare(', '(')
         if self.stage == 'hull' and 'barrier();' in body:       # from Vulkan: still one function for both parts
             body = split_at_barrier(body)
-        head += [f'static {t.text} {n}{"".join(f"[{d}]" for d in t.dims)};' for n, t in self.private.items()]
+        body, head = self.kept_bits(body, head)
         ins, outs = list(self.inputs), list(self.outputs)
         own, made = {}, {}                  # this program's own ports, by semantic: inputs and outputs
         for side, agreed, mine_all in ((ins, before, own), (outs, after, made)):
@@ -922,6 +947,19 @@ class Writer(Program):
         if outs:
             wrap += ['\tStageOut o;'] + [f'\to.m{i} = {fitted(p.name, made[p.semantic].t if p.semantic in made else p.t, p.t)};' if p.name else f'\to.m{i} = ({p.t.text})0;' for i, p in enumerate(outs)] + ['\treturn o;']
         return '\n'.join(head) + '\n\n' + body + '\n\n' + '\n'.join([*wrap, '}']) + '\n'
+
+    def kept_bits(self, body, head):
+        """Variables that hold integer bits become uint (bits.py). Inputs, outputs and built-ins stay as they are declared."""
+        fixed = {p.name for p in [*self.inputs, *self.outputs, *self.patches]} | self.builtins | self.incoming
+        mine = {n: t for n, t in self.private.items() if n not in fixed and not n.startswith('gl_')}
+        shared = {r.name for r in self.resources.values() if r.kind == 'shared' and re.match(r'groupshared float[234]? ', r.text)}
+        try:
+            body, carriers = bits.keep(body, {n for n, t in mine.items() if t.base == 'float' and not t.low and t.kind == 'num'} | shared)
+        except ValueError as e:
+            raise Unsupported(str(e)) from None
+        head = [line.replace('float', 'uint', 1) if line.startswith('groupshared float') and re.split(r'[\[;]', line.split()[2])[0] in carriers else line for line in head]
+        head += [f'static {"uint" + t.text[5:] if n in carriers else t.text} {n}{"".join(f"[{d}]" for d in t.dims)};' for n, t in self.private.items()]
+        return body, head
 
     def corners(self, name, sem, t, how, order=0):
         """An input with one value for each vertex of the primitive."""

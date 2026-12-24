@@ -244,7 +244,7 @@ class Vulkan(Writer):
 
     def real(self, bits):
         v, = struct.unpack('<f', struct.pack('<I', bits))
-        if v != v or v in (float('inf'), float('-inf')):
+        if v != v or v in (float('inf'), float('-inf')) or bits and not bits & 0x7f800000:       # a denormal would be flushed
             return E(f'asfloat(0x{bits:08x}u)', num('float'))
         for d in range(6, 18):
             s = f'{v:.{d}g}'
@@ -684,7 +684,7 @@ class Vulkan(Writer):
     def cast(self, e, base):
         if e.t.base == base:
             return e
-        if re.fullmatch(r'\d+u?', e.text):
+        if re.fullmatch(r'\d+u?', e.text) and base in ('int', 'uint') and e.t.base in ('int', 'uint'):
             return E(e.text.rstrip('u') + ('u' if base == 'uint' else ''), num(base))
         if e.t.low and e.t.base != 'float':             # `asint` takes no 16 bit integers: widen, which keeps the value
             wide = num('uint' if e.t.base == 'uint' else 'int', e.t.n)

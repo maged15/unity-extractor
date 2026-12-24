@@ -4,7 +4,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / 'shader_rebuild')]
-import cross, naming, plan, rebuild, rebuild_compute, shaderlab, smolv, spirv, unity_shader as us  # noqa: E401,E402
+import bits, cross, naming, plan, rebuild, rebuild_compute, shaderlab, smolv, spirv, unity_shader as us  # noqa: E401,E402
 import gl_depth
 
 GLSL = '''#ifdef VERTEX
@@ -621,6 +621,61 @@ class ReducedPrecision(unittest.TestCase):
         declared = '\n'.join(naming.buffer_declarations(maps[0].buffer, 0, set()))
         for line in ('min16float4 _Color;', 'min16float _Count;', 'min16int ', 'float _Full;'):
             self.assertIn(line, declared)
+
+
+# a loop counter and a bit pattern in float registers, as HLSLcc writes them; `.x` of one holds a float
+BITS = '''#ifdef FRAGMENT
+#version 310 es
+in highp vec2 vs_TEXCOORD0;
+layout(location = 0) out highp vec4 SV_Target0;
+highp vec2 u_xlat1;
+highp vec2 u_xlat2;
+highp vec4 u_xlat3;
+uint u_xlatu4;
+void main()
+{
+    u_xlat1.y = 4.20389539e-45;
+    u_xlat2.x = 0.0;
+    u_xlat2.y = vs_TEXCOORD0.x;
+    while(true){
+        if(floatBitsToInt(u_xlat2.x) >= 3){break;}
+        u_xlat1.x = u_xlat2.y * 1.70000005;
+        u_xlat2.xy = vec2(u_xlat1.y, u_xlat1.x);
+        u_xlat2.x = intBitsToFloat(floatBitsToInt(u_xlat2.x) + 1);
+    }
+    u_xlatu4 = uint(vs_TEXCOORD0.y);
+    u_xlat3.x = float(u_xlatu4);
+    u_xlat3.y = sin(u_xlat3.x);
+    SV_Target0 = vec4(u_xlat2.y, u_xlat3.y, -4.20389539e-45, 1.0);
+    return;
+}
+#endif
+'''
+
+
+class IntegerBits(unittest.TestCase):
+    def test_a_register_that_holds_integer_bits_is_declared_uint(self):
+        text = cross.opengl(BITS)['fragment'].finish()
+        for line in ('static uint2 u_xlat1;', 'static uint2 u_xlat2;', 'u_xlat1.y = 0x00000003u;', 'while (true)', 'if (asint(u_xlat2.x) >= 3)',
+                     'u_xlat1.x = asuint(asfloat(u_xlat2.y) * 1.70000005);', 'u_xlat2.xy = uint2(u_xlat1.y, u_xlat1.x);', 'u_xlat2.x = asuint(asint(u_xlat2.x) + 1);',
+                     'asfloat(u_xlat2.y), ', 'asfloat(0x80000003u)'):
+            self.assertIn(line, text)
+        self.assertIn('static float4 u_xlat3;', text)               # only ever a float: left as it was
+        self.assertIn('u_xlat3.x = (float)u_xlatu4;', text)
+
+    def test_a_number_made_from_an_integer_is_converted_not_taken_for_bits(self):
+        body, carriers = bits.keep('void gl_main()\n{\n\tfloat r1;\n\tuint u2;\n\tint i3;\n\tr1 = (float)(u2);\n\ti3 = asint(r1);\n}', set())
+        self.assertEqual(carriers, {'r1'})
+        self.assertIn('r1 = asuint((float)(u2));', body)
+
+    def test_bits_that_cannot_be_followed_are_refused(self):
+        with self.assertRaisesRegex(ValueError, 'function'):
+            bits.keep('float fn(float a)\n{\n\treturn a;\n}\nvoid gl_main()\n{\n\tfloat r1;\n\tr1 = fn(asfloat(3u));\n}', set())
+
+    def test_spirv_writes_a_denormal_by_its_bits(self):
+        for word in (3, 0x80000000, 0x7fc00000):
+            self.assertEqual(spirv.Vulkan.real(None, word).text, f'asfloat(0x{word:08x}u)')
+        self.assertEqual(spirv.Vulkan.real(None, 0x3f800000).text, '1.0')
 
 
 if __name__ == '__main__':
