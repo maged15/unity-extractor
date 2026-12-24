@@ -2897,7 +2897,7 @@ index 3634ac1..74462e4 100644
      }
  
 diff --git a/crates/decompiler/src/render/interface.rs b/crates/decompiler/src/render/interface.rs
-index 81105c6..c48ecdd 100644
+index 81105c6..a040581 100644
 --- a/crates/decompiler/src/render/interface.rs
 +++ b/crates/decompiler/src/render/interface.rs
 @@ -4,17 +4,27 @@ use std::fmt::Write as _;
@@ -3279,7 +3279,7 @@ index 81105c6..c48ecdd 100644
                  ) => Some(1),
                  _ => None,
              };
-@@ -625,27 +782,478 @@ impl Renderer<'_> {
+@@ -625,27 +782,498 @@ impl Renderer<'_> {
              }
              parameters.push(format!("{interpolation}float4 {name} : {semantic}"));
          }
@@ -3482,7 +3482,8 @@ index 81105c6..c48ecdd 100644
 +                continue;
 +            }
 +            outer.push(format!(
-+                "out {} {} : {}",
++                "out {}{} {} : {}",
++                constant_beside_integers(elements_out, element),
 +                element_type(element),
 +                element_name(element, 'o'),
 +                element.text
@@ -3624,7 +3625,8 @@ index 81105c6..c48ecdd 100644
 +                element_name(element, 'o'),
 +                &element.text,
 +            );
-+            self.line(&format!("    {ty} {name} : {text};"));
++            let mode = constant_beside_integers(&self.semantics.output_elements, element);
++            self.line(&format!("    {mode}{ty} {name} : {text};"));
 +        }
 +        self.line("};");
 +        self.line("struct GsOutputRegisters");
@@ -3718,6 +3720,24 @@ index 81105c6..c48ecdd 100644
 +/// Whether a signature element is integer-typed (uint32 or sint32).
 +fn element_integral(element: &InterfaceElement) -> bool {
 +    matches!(element.component_type, 1 | 2)
++}
++
++/// `nointerpolation ` for a float element that shares its register with an
++/// integer one. Only values of one interpolation mode share a register, and
++/// an output says none by itself: fxc would move the float to another
++/// register, where the next stage does not read it.
++fn constant_beside_integers(
++    elements: &[InterfaceElement],
++    element: &InterfaceElement,
++) -> &'static str {
++    let shared = elements
++        .iter()
++        .any(|other| other.register == element.register && element_integral(other));
++    if shared && element.register != u32::MAX && !element_integral(element) {
++        "nointerpolation "
++    } else {
++        ""
++    }
 +}
 +
 +/// The HLSL type of one signature element: its component type, one lane
