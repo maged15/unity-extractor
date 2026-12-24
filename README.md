@@ -105,7 +105,7 @@ ignore rule like `*~` leaves these folders out.
 |---|---|---|---|
 | **Large released game** (Mono, 166 scenes) | 2022.3 | Recovered, built again in Unity, every object compared with the shipped game | **98.5 %** of 2,387,157 scene objects and 98.8 % of 309,523 bundled objects identical |
 | **Small released game** (Il2Cpp) | 2020.3 | Recovered, opened and built in Unity 2022.3 | **97.0 %** of the 6,534 methods the project needs come back, all 29 shaders |
-| **Small released game** (Mono) | 2019.4 | Recovered, opened and built in Unity 2022.3, compared | No errors or missing scripts. Shaders keep only their properties |
+| **Small released game** (Mono) | 2019.4 | Recovered, opened and built in Unity 2022.3, compared | No errors or missing scripts. All shaders come back as code |
 | **Test game** made for this | 2022.3 | Recovered, built again, compared | Used for every change |
 
 **Nobody has played any of these builds yet**, and the large game has not been built again since the last fixes. In detail:
@@ -125,8 +125,9 @@ ignore rule like `*~` leaves these folders out.
   built in Unity 2022.3, not in the 2020.3 it was made with, and nobody has played the result yet.**
 - **A small released Mono game** (Unity 2019.4, Built-in Render Pipeline, Linux x64) was recovered, opened and built in Unity
   2022.3 without errors or missing scripts, and compared object by object with the shipped game. Most differences come from the
-  newer Unity version; the mistakes found that way are fixed since. Its shaders come back as property lists only, and nobody
-  has played the build yet
+  newer Unity version; the mistakes found that way are fixed since. All 47 of its
+  shaders and 12 compute shaders come back as code and compile without an error, but were not drawn beside the originals, and
+  nobody has played the build yet
 
 The three-way update was tried on a small game made for it, in two versions and with edits of every kind in between; the
 result was opened and built in Unity and compared with the real newer version. Editing in place was used to bring the
