@@ -764,6 +764,9 @@ class TextureDirection(unittest.TestCase):
         screen = 'gl_Position = r1;\nr3.x = r1.y * _ProjectionParams.x;\nr3.w = r3.x * 0.5;\nr3.xz = r1.xw * float2(0.5, 0.5);'        # ComputeScreenPos
         reused = 'gl_Position = u_xlat0;\n\tu_xlat0.y = u_xlat0.y * _ProjectionParams.x;\n\tu_xlat1.xzw = u_xlat0.xwy * float3(0.5, 0.5, 0.5);'
         self.assertFalse(gl_depth.fixed_direction(reused, True))
+        shared = 'gl_Position = r3;\nr4.xz = r3.xw * ((float2)0.5);\nout_TEXCOORD1.xy = (r3.xy * float2(0.5, -0.5)) + r4.zz;'          # w * 0.5 made once for both
+        self.assertTrue(gl_depth.fixed_direction(shared, False))
+        self.assertTrue(gl_depth.fixed_direction('o0 = r1;\no2.xy = mad(r1.xy, float2(0.5, -0.5), r2.yy);'.replace('o0 = r1;', 'out float4 _o0xyzw : SV_POSITION0\no0 = r1;'), False))
         self.assertTrue(gl_depth.fixed_direction(direct3d, False) and gl_depth.fixed_direction(vulkan, False) and gl_depth.fixed_direction(opengl, True))
         self.assertFalse(gl_depth.fixed_direction(screen, False) or gl_depth.fixed_direction(screen, True) or gl_depth.fixed_direction(opengl, False))
         self.assertTrue(gl_depth.fixed_direction('uint m0 : SV_VertexID;\nfloat2 m1 : TEXCOORD0;', False))

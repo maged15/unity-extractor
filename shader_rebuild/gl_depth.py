@@ -412,7 +412,8 @@ def fixed_direction(text, opengl):
         held = rf'(?<![\w.]){name}\.([xyzw]{{1,4}})'
         for a, b, c in [m.groups() for m in re.finditer(rf'{held}(?: \*|,) {constant}', body)] + [(m[3], m[1], m[2]) for m in re.finditer(rf'{constant} \* {held}', body)]:
             values = [float(x) for x in (b or c).split(',')]
-            if 'y' in a and values[min(a.index('y'), len(values) - 1)] == 0.5 * sign and (len(a) == 1 or 'w' in a):
+            # A grab position: its y alone, with w beside it, or x and y as a pair where the compiler shares w * 0.5 with ComputeScreenPos
+            if 'y' in a and values[min(a.index('y'), len(values) - 1)] == 0.5 * sign and (len(a) == 1 or 'w' in a or a == 'xy' and values[0] == 0.5):
                 found.add('a screen position turned by a fixed number (ComputeGrabScreenPos)')
     if 'SV_VertexID' in text and re.search(r': TEXCOORD\d', text) and not re.search(r'StructuredBuffer|ByteAddressBuffer|unity_MatrixVP|unity_ObjectToWorld', text):
         found.add('a texture coordinate made from the vertex number alone (GetFullScreenTriangleTexCoord)')
