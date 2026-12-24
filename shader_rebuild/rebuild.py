@@ -150,6 +150,23 @@ def decompile(dxbc: bytes, stamp: str) -> str:
     return plain_loops(text)
 
 
+READ_MODE = re.compile(r'\b(nointerpolation|noperspective centroid|noperspective sample|noperspective|centroid|sample) \w+ _i\w+ : (\w+)')
+
+
+def interpolated(text: str, readers) -> str:
+    """The program in front of the fragment program, its outputs interpolated as `readers`, the fragment programs, declare
+    them. Only values of one mode share a register and a compiled output says none, so fxc would pack them in another way
+    than the next stage reads them."""
+    modes = {}
+    for reader in readers:
+        for mode, semantic in READ_MODE.findall(reader):
+            modes.setdefault(semantic, set()).add(mode)
+    for semantic, found in modes.items():
+        if len(found) == 1 and not semantic.startswith('SV_'):          # a system value has its own register
+            text = re.sub(rf'(?<!\w)(?:nointerpolation )?((?:min\d+)?(?:float|int|uint)[234]? _o\w+ : {semantic})\b', rf'{min(found)} \1', text)
+    return text
+
+
 def body(text: str, stage: str, header: str) -> str:
     entry = sl.ENTRY[stage]
     text = re.sub(r'^// ===== shader #0 =====\n// Decompiled by d3dasm-decompiler\.\n', '', text)
@@ -310,9 +327,11 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
 
                     for keywords, relevant, v, named in translated.get(stage, ()):
                         chosen.setdefault((keywords, frozenset(relevant)), store(v, named))
+                    feeds = platform == us.D3D11 and stage == next((s for s in ('progGeometry', 'progDomain', 'progVertex') if s in plan.stages), None)
+                    readers = [decompile(v.dxbc, stamp) for v in plan.stages.get('progFragment', ())] if feeds else []
                     for v in variants if platform == us.D3D11 else ():
                         named, report = naming.name_program(decompile(v.dxbc, stamp), v.params)
-                        named = plain_buffers(named)
+                        named = plain_buffers(interpolated(named, readers))
                         if re.search(r'^TextureCube\w*<[^;]*> (\w+)[^;]*;(?=[\s\S]*\b\1\.SampleCmpLevelZero\()', named, re.M):
                             named = CUBE_SHADOWS + named
                         chosen.setdefault((v.keywords, frozenset(plan.relevant[stage])), store(v, named))

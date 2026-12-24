@@ -710,7 +710,17 @@ class SharedRegister(unittest.TestCase):
             finally:
                 rebuild.CACHE = keep
         self.assertIn('precise uint3 o1 = (uint3)0;', vertex)
+        self.assertIn('out nointerpolation float _o1z : TEXCOORD1', vertex)          # else fxc gives it a register of its own
         self.assertIn('asuint(_i1z)', fragment)
+
+
+class Interpolation(unittest.TestCase):
+    def test_an_output_takes_the_mode_its_reader_declares(self):
+        vertex = 'void vert(out float2 _o1xy : TEXCOORD1, out nointerpolation float _o2z : TEXCOORD2, out float2 _o10xy : TEXCOORD10)'
+        reader = 'void frag(noperspective float2 _i1xy : TEXCOORD1, nointerpolation float _i2z : TEXCOORD2, float2 _i10xy : TEXCOORD10)'
+        self.assertEqual(rebuild.interpolated('out float4 _o0xyzw : SV_POSITION0', ['noperspective float4 _i0xyzw : SV_POSITION0']), 'out float4 _o0xyzw : SV_POSITION0')
+        self.assertEqual(rebuild.interpolated(vertex, [reader]), vertex.replace('out float2 _o1xy', 'out noperspective float2 _o1xy'))
+        self.assertEqual(rebuild.interpolated(vertex, [reader, reader.replace('noperspective', 'centroid')]), vertex)
 
 
 class ConstantBranch(unittest.TestCase):
