@@ -19,7 +19,10 @@ def note(obj, error):
     if key not in bad:
         bad.add(key)
         why = ''.join(c if c.isprintable() else '.' for c in str(error)[:120])         # a misread value can be in it
-        pending.append((key, f'{obj.type.name} {obj.path_id} in {key[0]}: {type(error).__name__} {why}'))
+        why = f'{type(error).__name__} {why}'
+        if isinstance(error, AttributeError) and "'EndianBinaryReader" in why:          # a file read as bytes, not as objects
+            why = 'a file it refers to is cut short or damaged'
+        pending.append((key, f'{obj.type.name} {obj.path_id} in {key[0]}: {why}'))
 
 
 def take():

@@ -4,7 +4,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / 'shader_rebuild'), str(ROOT / 'il2cpp')]
-import animation_clips, project_text, recover, restore_burst, smolv, unpack  # noqa: E401,E402
+import animation_clips, broken, project_text, recover, restore_burst, smolv, unpack  # noqa: E401,E402
 import assembly  # noqa: E402
 import UnityPy  # noqa: E402
 import compare_player_data as cpd  # noqa: E402
@@ -106,6 +106,11 @@ class UnreadableCode(unittest.TestCase):
 
 
 class Report(unittest.TestCase):
+    def test_a_cut_file_is_said_to_be_one(self):
+        obj = types.SimpleNamespace(assets_file=types.SimpleNamespace(name='invented.assets'), path_id=4, type=types.SimpleNamespace(name='MonoBehaviour'))
+        broken.note(obj, AttributeError("'EndianBinaryReader_Streamable' object has no attribute 'objects'"))
+        self.assertIn('MonoBehaviour 4 in invented.assets: a file it refers to is cut short or damaged', [line for _, line in broken.take()])
+
     def test_a_name_that_is_not_text_does_not_stop_the_report(self):
         name = b'Odd\x80'.decode('utf-8', 'surrogateescape')
         with tempfile.TemporaryDirectory() as d:
