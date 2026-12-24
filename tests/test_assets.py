@@ -139,6 +139,36 @@ class Atlases(unittest.TestCase):
         self.assertEqual(got['m_RenderDataMap'], [])
 
 
+class Splash(unittest.TestCase):
+    def test_the_darkening_measured_in_builds(self):
+        for peak, opacity, left in ((100, 1.0, 256), (128, 1.0, 256), (129, 1.0, 3), (200, 1.0, 93), (250, 1.0, 126), (255, 1.0, 128), (250, .75, 159), (220, .6000000238, 167), (100, .5, 256)):
+            self.assertEqual(game_settings.darkening(peak, opacity), left, (peak, opacity))
+
+    def test_the_picture_given_back_is_darkened_into_the_same_texture(self):
+        for peak in (129, 150, 200, 238, 255):
+            for opacity in (.5, .6000000238, .75, 1.0):
+                k = game_settings.darkening(peak, opacity)
+                image = Image.new('RGB', (peak + 1, 1))
+                image.putdata([(v * k >> 8, v * k >> 9, 0) for v in range(peak + 1)])
+                back, found = game_settings.splash_source(image, opacity)
+                again = game_settings.darkening(max(high for _, high in back.getextrema()), opacity)
+                self.assertEqual([tuple(x * again >> 8 for x in back.getpixel((v, 0))) for v in range(peak + 1)], [image.getpixel((v, 0)) for v in range(peak + 1)], (peak, opacity))
+                self.assertGreaterEqual(found, peak - 1)
+
+    def test_a_texture_no_bright_picture_gives_is_left_alone(self):
+        image = Image.new('RGB', (2, 2), (200, 10, 10))
+        self.assertEqual(game_settings.splash_source(image, 1.0), (image, None))
+
+    def test_the_sprite_of_a_part_of_a_picture(self):
+        meta, fid = pf.sprite_image('a' * 32)
+        self.assertIn('spriteMode: 1', meta)
+        self.assertNotIn('spriteSheet', meta)
+        meta, fid = pf.sprite_image('a' * 32, (100, 40, 270, 440))
+        self.assertIn('spriteMode: 2', meta)
+        self.assertIn('        x: 100\n        y: 40\n        width: 270\n        height: 440\n', meta)
+        self.assertIn(f'213: {fid}', meta)
+
+
 class FontsAndTerrain(unittest.TestCase):
     def test_a_font_keeps_its_fallbacks(self):
         ref = '{fileID: 12800000, guid: ' + 'a' * 32 + ', type: 3}'

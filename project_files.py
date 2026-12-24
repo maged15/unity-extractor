@@ -87,6 +87,22 @@ def native_library(guid, cpu='x86_64'):
         f'  - first:\n      Standalone: {target}\n    second:\n      enabled: 1\n      settings:\n        CPU: {cpu}\n' + TAIL
 
 
+def sprite_image(guid, rect=None):
+    """(a picture's meta, the fileID of its sprite), pixel for pixel: no compression, mip maps or size limit that could change it.
+    rect: (x, y from the bottom, width, height) of the one sprite, when it is not the whole picture."""
+    fid = 21300000
+    table, sheet = ' []\n', ''
+    if rect:
+        table = f'\n  - first:\n      213: {fid}\n    second: part\n'
+        sheet = '  spriteSheet:\n    serializedVersion: 2\n    sprites:\n    - serializedVersion: 2\n      name: part\n      rect:\n        serializedVersion: 2\n' \
+            + ''.join(f'        {k}: {v}\n' for k, v in zip(('x', 'y', 'width', 'height'), rect)) \
+            + f'      alignment: 0\n      pivot: {{x: 0.5, y: 0.5}}\n      border: {{x: 0, y: 0, z: 0, w: 0}}\n      spriteID: {guid_for(guid + "/part")}\n      internalID: {fid}\n'
+    return HEAD.format(guid) + 'TextureImporter:\n  internalIDToNameTable:' + table + '  externalObjects: {}\n  serializedVersion: 13\n  mipmaps:\n    enableMipMap: 0\n    sRGBTexture: 1\n  isReadable: 0\n' \
+        '  maxTextureSize: 16384\n  textureSettings:\n    serializedVersion: 2\n    filterMode: 1\n    aniso: 1\n    wrapU: 1\n    wrapV: 1\n    wrapW: 1\n  nPOTScale: 0\n' \
+        f'  spriteMode: {2 if rect else 1}\n  spriteMeshType: 0\n  alignment: 0\n  spritePivot: {{x: 0.5, y: 0.5}}\n  spritePixelsToUnits: 100\n  alphaUsage: 1\n  textureType: 8\n  textureShape: 1\n' \
+        '  platformSettings:\n  - serializedVersion: 3\n    buildTarget: DefaultTexturePlatform\n    maxTextureSize: 16384\n    textureFormat: -1\n    textureCompression: 0\n' + sheet + TAIL, fid
+
+
 def shader(guid):
     return HEAD.format(guid) + 'ShaderImporter:\n  externalObjects: {}\n  defaultTextures: []\n  nonModifiableTextures: []\n  preprocessorOverride: 0\n' + TAIL
 

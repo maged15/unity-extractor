@@ -1,5 +1,5 @@
 """Project settings, scene list, lighting data and loose files of a recovered project."""
-import json, re, shutil
+import io, json, re, shutil
 from pathlib import Path
 
 import UnityPy
@@ -162,6 +162,67 @@ def lightmap_quality(ggm):
                 return next((q for q, bit in enumerate((25, 26, 27)) if d['defines_Tier1'][0] >> bit & 1), None)
 
 
+def darkening(peak, opacity):
+    """In 256ths, what the build leaves of every colour of a splash background. peak: the highest colour value anywhere in the
+    picture. Measured in builds: a picture that stays in the darker half is kept as it is, a brighter one is darkened until
+    its peak is down by the overlay's share of 127.5."""
+    return 256 - int(opacity * 32640 / peak) if peak > 128 else 256
+
+
+def splash_source(image, opacity):
+    """(a picture the build makes this kept texture from, its peak) by taking the darkening back; (the texture, None) when no
+    picture with a colour in the brighter half gives it."""
+    image = image if image.mode in ('RGB', 'RGBA') else image.convert('RGBA')
+    kept = max(high for _, high in image.getextrema()[:3])
+    peak = next((m for m in range(255, 128, -1) if m * darkening(m, opacity) >> 8 == kept), None)
+    if peak is None:
+        return image, None
+    k = darkening(peak, opacity)
+    back = {v * k >> 8: v for v in range(peak, -1, -1)}                # the smallest colour that gives each kept one
+    back[kept] = peak                                                   # the peak itself decides how much is taken
+    colours = [back.get(n, n) for n in range(256)]
+    return image.point(colours * 3 + list(range(256)) * (len(image.getbands()) - 3)), peak
+
+
+def splash_backgrounds(r, ggm, tree):
+    """The PlayerSettings fields that select the splash screen's background pictures, written from what the build keeps: the
+    texture Unity made of each, already blurred if the game asked for that, so the project must not blur it again. The
+    texture stays whole, with the sprite on the part shown: the darkening depends on every pixel of it."""
+    out = {}
+    opacity = tree.get('m_SplashScreenOverlayOpacity', 1)
+    for side in ('Landscape', 'Portrait'):
+        p = tree.get(f'm_SplashScreenBackground{side}') or NONE
+        if not p['m_PathID']:
+            continue
+        t = r.b.target(ggm, p)
+        if not t or t[1] is None or t[2] not in t[1].objects or t[1].objects[t[2]].type.name != 'Texture2D':
+            r.notes['not restored'].append(f'splash screen background image ({side.lower()}): its texture is not in the build')
+            continue
+        image, peak = splash_source(t[1].objects[t[2]].read().image, opacity)
+        kept = max(high for _, high in image.getextrema()[:3])
+        data = io.BytesIO()
+        image.save(data, 'PNG')
+        uv, (w, h) = tree[f'm_SplashScreenBackground{side}Uvs'], image.size
+        rect = tuple(round(v) for v in (uv['x'] * w, uv['y'] * h, uv['width'] * w, uv['height'] * h))
+        rel = r.free(f'Assets/Splash/{side}.png')
+        guid = pf.guid_for(rel)
+        meta, sprite = pf.sprite_image(guid, None if rect == (0, 0, w, h) else rect)
+        r.w.put(rel, data.getvalue(), meta)
+        out[f'splashScreenBackgroundSource{side}'] = {'raw': '{fileID: %d, guid: %s, type: 3}' % (sprite, guid)}
+        k = (t[1].name, t[2])
+        made = r.at.get(k)
+        if made and made[1] in r.files and [x[:2] for x in r.files[made[1]].objects] == [k] and k not in r.same.values():
+            del r.files[made[1]], r.at[k]                              # the project's build makes its own again
+        r.notes['splash screen background written from the texture the build keeps'].append(
+            f"{rel}: the original picture's name, compression and import settings are lost, and blur, if it had it, is now part of the picture" +
+            ('; the darkening of the overlay is taken back (a picture that never left the darker half was not darkened, and is then brighter here; it builds the same)' if peak else ''))
+        if peak is None and kept > 128 and opacity > 0:
+            r.notes['not restored'].append(f'splash screen background image ({side.lower()}): how the build darkened it is not understood, so a rebuild darkens it again')
+    if out:
+        out['blurSplashScreenBackground'] = False
+    return out
+
+
 def write(r):
     b, w, ggm = r.b, r.w, r.b.side.file('globalgamemanagers')
     ref = r.refs(ggm, '')
@@ -181,8 +242,8 @@ def write(r):
                 tree, left = cpd.settings_tree(o)
                 if t == 'GraphicsSettings' and 'm_AlwaysIncludedShaders' in tree:
                     tree = {**tree, 'm_AlwaysIncludedShaders': own_shaders(tree['m_AlwaysIncludedShaders'], lambda p: (b.target(ggm, p) or ('',))[0] == 'unity_builtin_extra')}
-                if t == 'PlayerSettings' and any((tree.get(f'm_SplashScreenBackground{x}') or NONE)['m_PathID'] for x in ('Landscape', 'Portrait')):
-                    r.notes['not restored'].append('splash screen background image: the build keeps only the texture Unity made of it, so choose it again in Player Settings')
+                if t == 'PlayerSettings':
+                    more[t].update(splash_backgrounds(r, ggm, tree))
                 if left:
                     r.notes['project settings partly read'].append(f'{t}: {left} bytes at the end are newer than the known layout')
                 w.put(f'ProjectSettings/{name}.asset', ut.HEADER + ut.document(o.type.value, 1, ut.editor_layout(o.type.value), {**editor_form(t, tree), **more.get(t, {})}, ref) + tail.get(t, ''))
