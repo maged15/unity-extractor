@@ -75,7 +75,7 @@ The [detailed list](docs/recovery.md) says how each part is done.
 | **Scenes and prefabs** | Scenes, prefabs, prefabs inside prefabs, variants | Which prefab a variant was made from is judged, not read. Added and removed objects and components are kept from Unity 2022.2 on |
 | **Meshes and textures** | The shipped bytes, not compressed a second time. Objects merged by static batching get a mesh again | Where the game no longer ships the original mesh, it is cut out of the merged one |
 | **Sprite atlases** | Settings, list of packed sprites, a source texture for each, their normal maps and masks | Sprites packed turned by 90 degrees or scaled down are reported instead. Alpha kept in a second texture is only tried on invented data |
-| **Shaders** | HLSL inside ShaderLab files, from Direct3D 11, Vulkan, Metal, OpenGL or OpenGL ES | No Direct3D 12, no compute shaders from Metal. Direct3D 11 needs `d3dasm`. See [Not there yet](#not-there-yet) |
+| **Shaders** | HLSL inside ShaderLab files, from Direct3D 11, Vulkan, Metal, OpenGL or OpenGL ES | No shader model 6 (DXIL), no compute shaders or tessellation from Metal. Direct3D needs `d3dasm`. See [Not there yet](#not-there-yet) |
 | **Code** | The game's own code as C# source, compiled as a check; third-party code stays as DLLs unless you ask for source; Unity packages go into `Packages/manifest.json` | An assembly that fails stays a DLL, with its source beside it for reading |
 | **Animation** | Clips with the exact shipped keys, controllers with layers, masks, blend trees | |
 | **Sound** | Vorbis back into `.ogg` without encoding again; audio mixers | Needs `ffmpeg` |
@@ -96,7 +96,7 @@ ignore rule like `*~` leaves these folders out.
 | **Game folders** | Windows and Linux, also builds packed into one `data.unity3d`. macOS is written for but untested | Android, web and console builds |
 | **Unity versions** | 2022.3, which most of the work was done with. 2019.4 and 2020.3 with one game each. 2023.2 with one game, not opened in Unity yet | 6000.6: only some scenes came back. Other versions are untried |
 | **Code** | Mono. Il2Cpp for 64-bit x86, experimental | Il2Cpp for ARM |
-| **Shaders** | Direct3D 11, Vulkan, Metal, OpenGL, OpenGL ES | Direct3D 12 |
+| **Shaders** | Direct3D 11, Direct3D 12 without shader model 6, Vulkan, Metal, OpenGL, OpenGL ES | DXIL (Direct3D 12 with shader model 6) |
 | **Render pipelines** | Built-in, Universal | The High Definition pipeline is untried |
 
 ## What has been tested
@@ -171,11 +171,21 @@ Work in progress. This list is meant to be complete; the [issues](https://github
   things, and the report lists it
 - **The splash screen's background** comes back as the picture the build keeps, and a rebuild shows the same. Its original
   name and import settings are lost, and a blur is part of the picture
-- **Shaders**: reduced precision (`min16float`) becomes full precision. Direct3D 12 programs are not read. Geometry and
-  tessellation programs come back from Direct3D 11 only; from the other graphics APIs such a shader keeps just its
-  properties. A game that ships only OpenGL or OpenGL ES code has OpenGL's depth direction built into some programs (shadow
-  casters, mobile fog), so those are right on OpenGL and can be off elsewhere. A shader that came from Direct3D 11 can draw wrong
-  colours when the editor itself runs on Vulkan, as it can on Linux
+- **Shaders** that do not come back: Direct3D 12 programs compiled to DXIL (`use_dxc`, shader model 6; those compiled to
+  DXBC, Unity's default, are read like Direct3D 11), compute shaders and tessellation from Metal, and from Direct3D 11 geometry
+  instancing and hull programs that change their control points. The report names each
+- **Shaders that can draw differently:**
+  - ***Wrong without a note:*** **a loop with an integer counter can go wrong in shaders and compute shaders that come from
+    Vulkan or OpenGL code.** Direct3D 11 code, which nearly every Windows game ships, is not affected. An effect that reads the
+    screen behind it (`GrabPass`) is upside down when it runs on the other kind of graphics API than the one it came from
+  - *Precision:* reduced precision (`min16float`) is kept from Direct3D 11. From Vulkan some values in between come back with
+    full precision, and OpenGL code does not say which were reduced, so results can differ by a few percent
+  - *Depth direction:* compiled code has the depth direction of its graphics API built in. For a game that ships only OpenGL
+    code, Unity's own shadow bias, point light shadows, fog and depth texture comparisons are put right for the others, and a
+    shader with another depth use stops there with an error that says so. Shaders from Direct3D 11, Vulkan or Metal are not
+    rewritten for OpenGL; the report names those that can look different there
+  - *How it was tested:* recovered shaders were drawn beside their originals on Vulkan and OpenGL, with small test shaders on
+    one NVIDIA card. Nothing was drawn on Direct3D itself, Metal or OpenGL ES
 
 ## How it works
 

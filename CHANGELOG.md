@@ -21,6 +21,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 - Normal maps, masks and other secondary textures of sprites packed in an atlas.
 - Sprites whose atlas keeps their alpha in a second texture (tried on invented data only).
 - For contributors: a test that builds small C# cases with Il2Cpp, recovers them and runs both beside each other.
+- Geometry and tessellation programs from Vulkan and OpenGL.
+- Reduced precision (`min16float`, `min16int` and the like) is kept in shaders from Direct3D 11.
+- Shaders of games made with Unity 2019.4, compute shaders included.
+- The report names shaders that other graphics APIs draw differently, and says when a program is DXIL or Metal tessellation.
 
 ### Fixed
 
@@ -29,6 +33,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   `catch` block, a struct taken for its first field, a property that gives only part of a number read as the whole number, and
   `ref` and `out` variables that lost what was written before an exception. Some library methods that came back before are
   refused for it.
+- Shaders from Direct3D 11 could draw wrong colours when the editor runs on Vulkan, as it can on Linux.
+- A game that ships only OpenGL or OpenGL ES code: shadow bias, point light shadows, fog and depth texture comparisons hold
+  on the other graphics APIs too, and a shader with another depth use says so instead of drawing something wrong.
+- A geometry program carried the outputs of other keyword combinations, which could pass Direct3D's limit, and one that reads
+  `SV_PrimitiveID` did not compile.
+- A pass macro among a game's keywords (`UNITY_PASS_SHADOWCASTER`) stopped other variants from compiling.
+- `ZTest Disabled` was written in a form ShaderLab does not accept.
 - Stepped animation keys came back as smooth curves.
 - Pictures cut out of a tightly packed atlas could take pixels of a neighbouring sprite.
 - The exposed references of a `PlayableDirector` came back in a form that Unity read as empty.
