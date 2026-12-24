@@ -643,7 +643,7 @@ class Lifter:
     def work(self, plain):
         self.homes, self.homeless, self.vacated = {}, {None} if plain else set(), {}
         self.graph()
-        self.hints, self.banned, self.moved = {}, set(), set()
+        self.hints, self.banned, self.moved, self.wanted = {}, set(), set(), set()
         self.late = time.monotonic() + 30
         again = copies = opened = 0
         while again < 16:
@@ -681,6 +681,7 @@ class Lifter:
                             pass
                     b.waiting = {}
             self.learn()
+            self.not_read_back()
             if not self.changed:
                 if stopped:
                     e = getattr(stopped, 'ways', None)                  # nothing more to learn: now the ways are worth taking apart
@@ -702,6 +703,31 @@ class Lifter:
         """True for a function that raises what it is handed: `throw`, or what sends an exception on."""
         role = self.r.what(to)
         return role == 'raise' or role is None and self.r.ends_here(to) and self.r.error(to) is None and not self.r.thrower(to) and not self.candidates(to)
+
+    def not_read_back(self):
+        """A variable passed by reference is read back after the call, which does not happen when the call raises.
+        Where what follows a handler reads it, the place has to be a variable all along."""
+        for t, off, size in self.lent:
+            if off not in self.wanted and self.looked_at(t.hand, off, size):
+                self.wanted.add(off)
+                self.changed = True
+
+    def looked_at(self, b, off, size):
+        """True if some way from b reads these bytes of the stack before it writes all of them anew."""
+        seen, todo = set(), [b]
+        while todo:
+            b = todo.pop()
+            if b in seen:
+                continue
+            seen.add(b)
+            for write, o, n in self.seen.get(b, ()):
+                if write and o <= off and off + size <= o + n:
+                    break
+                if not write and o < off + size and off < o + n:
+                    return True
+            else:
+                todo += self.targets(b) if b.term else ()
+        return False
 
     def nothing_lost(self):
         """Every call of the machine code that passes an exception on is still a way out of the result, unless it is
@@ -798,6 +824,7 @@ class Lifter:
         self.same_code, self.based = 0, False
         self.finished, self.promises, self.refs = False, [], {}
         self.kept, self.stores, self.placed = [], [], False
+        self.lent, self.seen = [], {}                                   # places passed by reference in try blocks; places read
         for b in self.blocks:
             b.reset()
         first = self.blocks[0]
@@ -2288,6 +2315,7 @@ class Lifter:
     def stack_load(self, off, n):
         if not isinstance(off, int):
             raise Unknown('a stack pointer of unknown value')
+        self.seen.setdefault(self.b, []).append((False, off, n))
         home = self.housed and self.home(off, n)
         if home:
             return self.home_load(home, off, n)
@@ -2302,6 +2330,7 @@ class Lifter:
     def stack_store(self, off, v, n):
         if not isinstance(off, int):
             raise Unknown('a stack pointer of unknown value')
+        self.seen.setdefault(self.b, []).append((True, off, n))
         home = self.housed and self.home(off, n)
         if home:
             return self.home_store(home, off, v, n)
@@ -2323,8 +2352,22 @@ class Lifter:
             raise Unknown('an uneven place on the stack')
 
     def spill(self, off, t):
-        """A struct on the stack as a local variable with an address; `bring` reads it back."""
-        if self.s.struct(t) and None not in self.homeless:
+        """A struct on the stack as a local variable with an address; `bring` reads it back. A raising call skips
+        that, so a place a handler looks at afterwards is a variable all along, whatever its type."""
+        size = self.s.measure(t)[0]
+        watched = off in self.wanted
+        if watched and not self.s.struct(t):
+            there = self.homes.get(off)
+            if there is not None and self.s.measure(there)[0] == size:
+                if self.alike(there, t):
+                    t = there                                           # the same variable, as something else first named it
+                elif self.s.reference(t) and self.s.reference(there) and self.s.derives(t, there):
+                    self.homes[off] = t
+                    self.changed = True
+        if watched and (None in self.homeless or off in self.homeless or
+                        not self.s.struct(t) and any((o != off or u != t) and off < o + self.s.measure(u)[0] and o < off + size for o, u in self.homes.items())):
+            raise Unknown('a variable passed by reference in a try block that cannot be kept in one place')
+        if (self.s.struct(t) or watched) and None not in self.homeless:
             if off in self.housed and self.housed[off][0] == t:
                 return self.housed[off][1]
             there = self.homes.get(off)
@@ -2348,6 +2391,7 @@ class Lifter:
                 continue
             if v.op != 'undef' and not (v.op == 'cat' and any(real(q).op == 'undef' for q in v.a)):
                 rows.append((path, self.typed(v, x), x))
+        self.lent += [(q, off, size) for q in self.trys if self.b in q.body]
         self.vars.append(t)
         n = len(self.vars) - 1
         if rows and len(rows) == len(self.s.leaves(t)) and self.s.struct(t):
