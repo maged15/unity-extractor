@@ -478,6 +478,15 @@ class Linking(unittest.TestCase):
         self.assertEqual(fallback['progGeometry'], next(t for k, _, _, t in texts['progGeometry'] if not k))
 
 
+class OtherAPIs(unittest.TestCase):
+    def test_subshader_of_another_api_is_left_out(self):
+        form = lambda *types: {'m_SubShaders': [{'m_Passes': [{'m_Type': t} for t in x]} for x in types]}
+        plan = object()
+        self.assertEqual(rebuild.other_apis_only(form([0], [0], [0]), {(0, 0): None, (1, 0): plan, (2, 0): None}), {0, 2})
+        self.assertEqual(rebuild.other_apis_only(form([0, 0], [1], []), {(0, 0): None, (0, 1): plan}), set())       # one pass draws; a UsePass and an empty one stay
+        self.assertEqual(rebuild.other_apis_only(form([0]), {(0, 0): None}), set())                                 # nothing else would be left
+
+
 class PassMacros(unittest.TestCase):
     def test_a_pass_macro_listed_as_a_keyword_is_not_declared(self):
         keys = ['SHADOWS_DEPTH', 'SHADOWS_CUBE', 'UNITY_PASS_SHADOWCASTER']
@@ -563,6 +572,14 @@ class TranslatedForms(unittest.TestCase):
         text = rebuild.plain_buffers('cbuffer UnityPerDraw : register(b0)\n{\n    float4 a : packoffset(c0);\n};\n')
         self.assertIn('#if defined(SHADER_API_D3D11)\n', text)
         self.assertNotIn('SHADER_API_VULKAN', text)
+
+    def test_with_the_newer_compiler_each_stage_has_a_buffer_of_its_own(self):
+        block = 'cbuffer UnityPerDraw : register(b0)\n{\n    float4 a : packoffset(c0);\n};\n'
+        text = rebuild.plain_buffers(block, True)
+        self.assertLess(text.index('defined(SHADER_API_D3D11)'), text.index('defined(UNITY_COMPILER_DXC)'))
+        self.assertIn('cbuffer name##_fragment : register(slot)', text)
+        self.assertLess(text.index('SHADER_STAGE_FRAGMENT'), text.index('name##_program'))          # Unity defines the vertex stage in every stage
+        self.assertNotIn('UNITY_COMPILER_DXC', rebuild.plain_buffers(block))
 
     def test_a_coarse_derivative_stays_coarse_and_asks_for_shader_model_5(self):
         text = cross.opengl(glsl(fragment='SV_Target0 = dFdxCoarse(vs_TEXCOORD0);'))['fragment']

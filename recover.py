@@ -45,6 +45,9 @@ def call(job):
     return job[0](WORK, job[1]), broken.take()
 
 
+MOVED_BODY = 'interpolated bodies'
+
+
 class File:
     __slots__ = ('rel', 'guid', 'kind', 'main', 'source', 'objects', 'recipe', 'copies')
 
@@ -469,6 +472,8 @@ class Recover:
                 self.notes['terrain tree at the far edge moved in by one step, where Unity would drop it on import'].append(f"{tree['m_Name']}: {moved}")
             if lost:
                 self.notes['terrain tree of a kind the terrain does not list: Unity removes it on import'].append(f"{tree['m_Name']}: {lost}")
+        if t == 'Rigidbody' and tree.get('m_Interpolate') and int(self.version.split('.')[0]) < 2022:
+            self.stats[MOVED_BODY] += 1
         if t == 'SpriteAtlas':
             tree = ef.atlas_tree(self, sf, tree)
         elif t == 'Sprite' and (sf.name, pid) in getattr(self, 'cutouts', ()):
@@ -745,6 +750,11 @@ class Recover:
                 if time.time() - last > 20:
                     self.log(f'{done} of {len(todo)} parts written')
                     last = time.time()
+        if n := self.stats.pop(MOVED_BODY, 0):
+            self.notes['works differently in a newer Unity'].append(f'{n} Rigidbody components interpolate: Unity 2022.3 ignores a new transform.position that a script gives such an object '
+                                                                    'in the frame it is made in, which 2019.4 does not. Set Rigidbody.position there too, or stay with the version of the game')
+        if any('reversed depth buffer' in k for k in self.notes) and game_settings.vulkan_on_linux(self.out):
+            self.notes['setting changed'].append('Linux builds use Vulkan before OpenGL: the shaders above are for its depth buffer')
         for f in self.files.values():
             self.w.folder(Path(f.rel).parent)
         for rel, _ in self.scene_files.values():

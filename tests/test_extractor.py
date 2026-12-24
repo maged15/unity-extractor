@@ -640,5 +640,36 @@ class NamesWithCombiningMarks(unittest.TestCase):
         self.assertEqual((package_table.SPACE.search(source)[1], package_table.TYPE.findall(source)), (hindi, [cafe]))
 
 
+
+class LinuxGraphics(unittest.TestCase):
+    ROW = '  - m_BuildTarget: iOSSupport\n    m_APIs: 10000000\n    m_Automatic: 1\n'
+    OWN = '  - m_BuildTarget: LinuxStandaloneSupport\n    m_APIs: 11000000\n    m_Automatic: 0\n'
+
+    def settings(self, apis):
+        import game_settings
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'ProjectSettings/ProjectSettings.asset'
+            p.parent.mkdir()
+            p.write_text('%YAML 1.1\n  a: 1\n' + (f'  m_BuildTargetGraphicsAPIs:{apis}  m_BuildTargetVRSettings: []\n' if apis else ''), encoding='utf-8')
+            return game_settings.vulkan_on_linux(d), p.read_text(encoding='utf-8')
+
+    def test_vulkan_comes_first(self):
+        for apis in (' []\n', '\n' + self.ROW):
+            done, text = self.settings(apis)
+            self.assertTrue(done)
+            self.assertIn('LinuxStandaloneSupport\n    m_APIs: 1500000011000000\n    m_Automatic: 0\n  m_BuildTargetVRSettings', text)
+        self.assertIn(self.ROW, text)
+
+    def test_a_file_without_the_list(self):
+        done, text = self.settings('')
+        self.assertTrue(done)
+        self.assertEqual(text, '%YAML 1.1\n  a: 1\n  m_BuildTargetGraphicsAPIs:\n' + self.OWN.replace('11000000', '1500000011000000'))
+
+    def test_the_games_own_choice_stays(self):
+        done, text = self.settings('\n' + self.OWN + self.ROW)
+        self.assertFalse(done)
+        self.assertIn('\n' + self.OWN + self.ROW, text)
+
+
 if __name__ == '__main__':
     unittest.main()

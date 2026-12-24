@@ -36,6 +36,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   `catch` block, a struct taken for its first field, a property that gives only part of a number read as the whole number, and
   `ref` and `out` variables that lost what was written before an exception. Some library methods that came back before are
   refused for it.
+- A shader with a version for another graphics API only got an empty stand-in for it, which Unity then drew with. Of the
+  post-processing package that was colour grading and vignette.
+- Linux builds use Vulkan before OpenGL where recovered shaders need its depth direction and the game does not say otherwise.
+- The report warns of physics objects that newer Unity versions place differently when a script moves them in the frame they
+  are made in.
 - Shaders from Direct3D 11 could draw wrong colours when the editor runs on Vulkan, as it can on Linux.
 - A shader that reads an array of constants with an offset (`_Array[i - 1]`) could read another constant without an error.
 - Arrays handed from one stage to the next (`float2 uv[5] : TEXCOORD0`) did not compile for Vulkan and OpenGL.

@@ -257,6 +257,15 @@ def linked(plan) -> tuple[dict, dict]:
     return out, fallback
 
 
+def other_apis_only(form: dict, plans: dict) -> set:
+    """Subshaders whose passes all lack programs for the graphics API the shader is rebuilt from: they are for other APIs (`#pragma
+    exclude_renderers`). Written without programs they would draw nothing, and Unity takes the first subshader that it can."""
+    own = {si: [plans[(si, pi)] is not None for pi, p in enumerate(ss['m_Passes']) if p['m_Type'] == 0] for si, ss in enumerate(form['m_SubShaders'])}
+    if not any(map(any, own.values())):
+        return set()
+    return {si for si, x in own.items() if x and not any(x)}
+
+
 def rebuild(tree: dict, shader_path: Path, assets: Path, stamp: str, more=(), visible=False) -> dict:
     """Write `shader_path` (.shader) and its programs folder. Returns the whitelist entry.
     `more`: other copies of the shader in the game, which may hold variants this one lacks.
@@ -303,7 +312,12 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
     for _, q in more:
         every = {**dict(zip(*us.keywords(q))), **every}
     unused = planning.unused_keyword_declarations([*every], [*every.values()], used)
+    elsewhere = other_apis_only(pf, plans)
+    written = -1
     for si, ss in enumerate(pf['m_SubShaders']):
+        if si in elsewhere:
+            continue
+        written += 1
         lines += ['\tSubShader', '\t{']
         tag = sl.tags_line(ss['m_Tags'])
         if tag:
@@ -371,7 +385,7 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
                     inner.append(f'\t\t#include "{folder_name}/{last}"')
                     inner.append('\t#endif')
                 inner += ['#endif', 'ENDHLSL']
-                whitelist['passes'].append({'subshader': si, 'pass': pi,
+                whitelist['passes'].append({'subshader': written, 'pass': pi,
                                             'combos': sorted(' '.join(sorted(c)) for c in plan.combos),
                                             'shader_feature': plan.shader_feature,
                                             'lightmode': dict(state['m_Tags']['tags']).get('LIGHTMODE', '')})

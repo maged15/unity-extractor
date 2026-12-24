@@ -154,6 +154,22 @@ def editor_form(t, tree):
     return tree
 
 
+def vulkan_on_linux(out):
+    """Unity gives Linux builds OpenGL, whose depth buffer is not reversed as in the graphics APIs that recovered shaders mostly come
+    from. Where the game says nothing about Linux, Vulkan is put before it. True if that was done."""
+    p = Path(out) / 'ProjectSettings/ProjectSettings.asset'
+    text = p.read_text(encoding='utf-8', errors='surrogateescape') if p.exists() else ''
+    row = '  - m_BuildTarget: LinuxStandaloneSupport\n    m_APIs: 1500000011000000\n    m_Automatic: 0\n'       # 21 Vulkan, 17 OpenGL
+    if text.startswith('%YAML') and '\n  m_BuildTargetGraphicsAPIs:' not in text:                          # a build keeps no such list
+        text += '  m_BuildTargetGraphicsAPIs: []\n'
+    new = re.sub(r'^  m_BuildTargetGraphicsAPIs:(?: \[\])?\n((?:  - m_BuildTarget: .*\n(?:    .*\n)*)*)',
+                 lambda m: m[0] if 'LinuxStandaloneSupport' in m[1] else '  m_BuildTargetGraphicsAPIs:\n' + m[1] + row, text, count=1, flags=re.M)
+    if new == text:
+        return False
+    p.write_text(new, encoding='utf-8', errors='surrogateescape', newline='\n')
+    return True
+
+
 def lightmap_quality(ggm):
     """Lightmap encoding of the build (0 low, 1 normal, 2 high): shaders are compiled for one, and it shows in their defines."""
     for o in ggm.objects.values():
