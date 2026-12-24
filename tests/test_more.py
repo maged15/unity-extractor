@@ -1,5 +1,5 @@
 """More checks that need no game. Everything here is made up on the spot. Belongs in tests/."""
-import struct, sys, tempfile, unittest
+import os, struct, sys, tempfile, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -33,6 +33,19 @@ class GameFolders(unittest.TestCase):
             got = unpack.loose(Path(d, 'game'), Path(d, 'work')) / 'Invented_Data'
             self.assertEqual({n: (got / n).read_bytes() for n in files}, files)
             self.assertEqual((got / 'app.info').read_bytes(), b'nobody\nInvented')
+
+    def test_linked_folders_can_be_walked_and_the_game_is_not_written_into(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d, 'game', 'Invented_Data')
+            (data / 'Resources').mkdir(parents=True)
+            (data / 'Resources/builtin').write_bytes(b'engine')
+            (data / 'Resources/both').write_bytes(b'shipped')
+            (data / 'data.unity3d').write_bytes(unity_fs({'globalgamemanagers': b'G' * 4, 'Resources/both': b'packed', 'Resources/new': b'n'}))
+            got = unpack.loose(Path(d, 'game'), Path(d, 'work')) / 'Invented_Data'
+            self.assertIn('builtin', [n for _, _, files in os.walk(got) for n in files])          # os.walk skips linked folders
+            self.assertEqual((got / 'Resources/both').read_bytes(), b'packed')
+            self.assertEqual((data / 'Resources/both').read_bytes(), b'shipped')
+            self.assertFalse((data / 'Resources/new').exists())
 
     def test_an_archive_cannot_write_outside_its_folder(self):
         with tempfile.TemporaryDirectory() as d:
