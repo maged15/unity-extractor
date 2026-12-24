@@ -448,7 +448,7 @@ class Recover:
         if t == 'SpriteAtlas':
             tree = ef.atlas_tree(self, sf, tree)
         elif t == 'Sprite' and (sf.name, pid) in getattr(self, 'cutouts', ()):
-            tree = {**tree, 'm_RD': {**tree['m_RD'], 'texture': {'raw': '{fileID: 2800000, guid: %s, type: 2}' % self.cutouts[(sf.name, pid)]}}}
+            tree = ef.with_cutouts(self, (sf.name, pid), tree)
         node = self.b.node(sf, pid)
         ut.numbered.clear()
         text = ut.document(obj.type.value, fid, node, tree, ref)

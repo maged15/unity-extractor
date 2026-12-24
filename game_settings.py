@@ -188,7 +188,7 @@ def splash_backgrounds(r, ggm, tree):
     """The PlayerSettings fields that select the splash screen's background pictures, written from what the build keeps: the
     texture Unity made of each, already blurred if the game asked for that, so the project must not blur it again. The
     texture stays whole, with the sprite on the part shown: the darkening depends on every pixel of it."""
-    out = {}
+    out, pictures = {}, {}
     opacity = tree.get('m_SplashScreenOverlayOpacity', 1)
     for side in ('Landscape', 'Portrait'):
         p = tree.get(f'm_SplashScreenBackground{side}') or NONE
@@ -204,21 +204,26 @@ def splash_backgrounds(r, ggm, tree):
         image.save(data, 'PNG')
         uv, (w, h) = tree[f'm_SplashScreenBackground{side}Uvs'], image.size
         rect = tuple(round(v) for v in (uv['x'] * w, uv['y'] * h, uv['width'] * w, uv['height'] * h))
-        rel = r.free(f'Assets/Splash/{side}.png')
-        guid = pf.guid_for(rel)
-        meta, sprite = pf.sprite_image(guid, None if rect == (0, 0, w, h) else rect)
-        r.w.put(rel, data.getvalue(), meta)
-        out[f'splashScreenBackgroundSource{side}'] = {'raw': '{fileID: %d, guid: %s, type: 3}' % (sprite, guid)}
+        pictures.setdefault(data.getvalue(), ((w, h), peak, {}))[2][side] = rect
         k = (t[1].name, t[2])
         made = r.at.get(k)
         if made and made[1] in r.files and [x[:2] for x in r.files[made[1]].objects] == [k] and k not in r.same.values():
             del r.files[made[1]], r.at[k]                              # the project's build makes its own again
+        if peak is None and kept > 128 and opacity > 0:
+            r.notes['not restored'].append(f'splash screen background image ({side.lower()}): how the build darkened it is not understood, so a rebuild darkens it again')
+    # One file for one picture: of two files that look the same Unity's build keeps one, and the other side gets none.
+    for data, ((w, h), peak, sides) in pictures.items():
+        rel = r.free(f'Assets/Splash/{next(iter(sides))}.png')
+        guid = pf.guid_for(rel)
+        rects = list(dict.fromkeys(sides.values()))
+        meta, sprites = pf.sprite_image(guid, () if rects == [(0, 0, w, h)] else rects)
+        r.w.put(rel, data, meta)
+        for side, rect in sides.items():
+            out[f'splashScreenBackgroundSource{side}'] = {'raw': '{fileID: %d, guid: %s, type: 3}' % (sprites[rects.index(rect)], guid)}
         r.notes['splash screen background written from the texture the build keeps'].append(
             f"{rel}: the original picture's name, compression and import settings are lost, and blur, if it had it, is now part of the picture" +
             ('; the darkening of the overlay is taken back (a picture that never left the darker half was not darkened, and is then brighter here; it builds the same)' if peak else ''))
-        if peak is None and kept > 128 and opacity > 0:
-            r.notes['not restored'].append(f'splash screen background image ({side.lower()}): how the build darkened it is not understood, so a rebuild darkens it again')
-    if out:
+    if pictures:
         out['blurSplashScreenBackground'] = False
     return out
 

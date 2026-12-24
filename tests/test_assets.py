@@ -89,6 +89,47 @@ class Atlases(unittest.TestCase):
         self.assertEqual(pixels[4 * (7 * 8 + 7) + 3], 0)
         self.assertEqual(pixels[3], 255)
 
+    def test_a_pixel_is_the_sprites_when_its_middle_is_in_the_mesh(self):
+        """One pixel beyond the slanted side would be a neighbour's: a mask widened 'to be safe' takes it along."""
+        mask = ef.covered(6, 6, [[(0, 0), (6, 0), (0, 6)]])
+        self.assertEqual([[mask.getpixel((x, y)) // 255 for x in range(6)] for y in range(6)], [[int(x + y <= 5) for x in range(6)] for y in range(6)])
+        self.assertIsNone(ef.covered(4, 4, [[(0, 0), (2, 2), (4, 4)]]).getbbox())                           # no area, nothing drawn
+        self.assertEqual(ef.covered(4, 4, [[(-3, -3), (9, -3), (-3, 9)]]).getpixel((3, 0)), 255)            # clipped to the sprite
+
+    def test_a_neighbour_next_to_the_mesh_is_not_taken(self):
+        page = Image.new('RGBA', (8, 8), (1, 2, 3, 255))
+        pixels, w, h = ef.cut_out(page, sprite(8.0, 8.0, ((0, 0), (3, 0), (3, 3), (0, 3))), entry(0.0, 0.0, 8.0, 8.0))
+        self.assertEqual([sum(pixels[4 * (y * 8 + x) + 3] == 255 for x in range(8)) for y in range(5)], [3, 3, 3, 0, 0])
+
+    def test_secondary_textures_are_cut_from_their_own_pages(self):
+        sf = SimpleNamespace(name='shared', objects={})
+        obj = lambda kind, tree: SimpleNamespace(type=SimpleNamespace(name=kind), read_typetree=lambda: tree)
+        second = lambda name, page: {'texture': {'m_PathID': page}, 'name': name}
+        data = {**entry(0, 0, 4, 4), 'secondaryTextures': [second('_NormalMap', 3), second('_MaskTex', 4)]}
+        own = [second('_NormalMap', 0), second('_MaskTex', 0)]
+        sf.objects[10] = obj('Sprite', {'m_Name': 'lamp', 'm_RenderDataKey': (0, 0), 'm_RD': {'texture': {'m_PathID': 0}, 'secondaryTextures': own}})
+        sf.objects[1] = obj('SpriteAtlas', {'m_PackedSprites': [{'m_PathID': 10}], 'm_RenderDataMap': [[(0, 0), data]]})
+        for pid, width in ((2, 16), (3, 16), (4, 8)):                  # the page, a page like it, and one of another size
+            sf.objects[pid] = obj('Texture2D', {'m_Width': width, 'm_Height': 16})
+        data['texture'] = {'m_PathID': 2}
+        target = lambda f, p: (f.name, f, p['m_PathID']) if p['m_PathID'] else None
+        side = SimpleNamespace(env=SimpleNamespace(get_cab=lambda name: sf))
+        files = {str(n): SimpleNamespace(objects=[('shared', n)]) for n in (2, 3, 4)}
+        r = SimpleNamespace(shared=[sf], at={('shared', n): (None, str(n)) for n in (1, 2, 3, 4, 10)}, same={}, files=files,
+                            b=SimpleNamespace(target=target, side=side), free=lambda rel: rel, notes=collections.defaultdict(list))
+        ef.plan_cutouts(r, lambda rel, guid, kind, main, source: SimpleNamespace(rel=rel, objects=[]))
+        k = ('shared', 10)
+        self.assertEqual(list(r.secondary[k]), ['_NormalMap'])
+        made = r.files[r.secondary[k]['_NormalMap']]
+        self.assertEqual((made.rel, made.recipe[3]['texture'], made.recipe[3]['name']), ('Assets/Texture2D/lamp_NormalMap.asset', {'m_PathID': 3}, 'lamp_NormalMap'))
+        self.assertIn('lamp _MaskTex', r.notes['sprite secondary texture not recovered'][0])
+        self.assertNotIn('3', r.files)                                  # a page that was cut from goes, one that was not stays
+        self.assertIn('4', r.files)
+        rd = ef.with_cutouts(r, k, sf.objects[10].read_typetree())['m_RD']
+        self.assertIn(r.secondary[k]['_NormalMap'], rd['secondaryTextures'][0]['texture']['raw'])
+        self.assertEqual(rd['secondaryTextures'][1], second('_MaskTex', 0))
+        self.assertIn(r.cutouts[k], rd['texture']['raw'])
+
     def test_what_is_not_understood_is_said_and_not_guessed(self):
         page = Image.new('RGBA', (8, 8))
         for data, why in ((entry(0, 0, 4, 4, turn=4), '90 degrees'), ({**entry(0, 0, 4, 4), 'alphaTexture': {'m_PathID': 9}}, 'does not fit'), ({**entry(0, 0, 4, 4), 'downscaleMultiplier': .5}, 'scaled down')):
@@ -159,11 +200,38 @@ class Splash(unittest.TestCase):
         image = Image.new('RGB', (2, 2), (200, 10, 10))
         self.assertEqual(game_settings.splash_source(image, 1.0), (image, None))
 
+    def recovered(self, images, uvs):
+        """The PlayerSettings fields and the files written for two backgrounds; images: what each side's texture shows."""
+        pictures = {pid: SimpleNamespace(type=SimpleNamespace(name='Texture2D'), read=lambda image=image: SimpleNamespace(image=image)) for pid, image in images.items()}
+        sf, written = SimpleNamespace(name='global', objects=pictures), {}
+        r = SimpleNamespace(b=SimpleNamespace(target=lambda f, p: (sf.name, sf, p['m_PathID'])), at={}, files={}, same={}, free=lambda rel: rel,
+                            notes=collections.defaultdict(list), w=SimpleNamespace(put=lambda rel, data, meta: written.setdefault(rel, meta)))
+        tree = {'m_SplashScreenOverlayOpacity': 0}
+        for side, pid, uv in zip(('Landscape', 'Portrait'), (min(images), max(images)), uvs):
+            tree[f'm_SplashScreenBackground{side}'] = {'m_PathID': pid}
+            tree[f'm_SplashScreenBackground{side}Uvs'] = dict(zip(('x', 'y', 'width', 'height'), uv))
+        return game_settings.splash_backgrounds(r, None, tree), written
+
+    def test_one_picture_on_both_sides_is_one_file(self):
+        """Of two files that look the same, the build keeps one and leaves the other side without a background."""
+        picture, other, whole = Image.new('RGB', (8, 4), (9, 9, 9)), Image.new('RGB', (8, 4), (7, 7, 7)), (0, 0, 1, 1)
+        for images in ({1: picture}, {1: picture, 2: picture.copy()}):
+            out, written = self.recovered(images, (whole, whole))
+            self.assertEqual(list(written), ['Assets/Splash/Landscape.png'])
+            self.assertEqual(out['splashScreenBackgroundSourceLandscape'], out['splashScreenBackgroundSourcePortrait'])
+        out, written = self.recovered({1: picture}, ((0, 0, .5, 1), (.5, 0, .5, 1)))                       # two sprites of one sheet
+        self.assertEqual(list(written), ['Assets/Splash/Landscape.png'])
+        self.assertIn('spriteMode: 2', written['Assets/Splash/Landscape.png'])
+        self.assertIn('fileID: 21300000,', out['splashScreenBackgroundSourceLandscape']['raw'])
+        self.assertIn('fileID: 21300002,', out['splashScreenBackgroundSourcePortrait']['raw'])
+        out, written = self.recovered({1: picture, 2: other}, (whole, whole))
+        self.assertEqual(list(written), ['Assets/Splash/Landscape.png', 'Assets/Splash/Portrait.png'])
+
     def test_the_sprite_of_a_part_of_a_picture(self):
         meta, fid = pf.sprite_image('a' * 32)
         self.assertIn('spriteMode: 1', meta)
         self.assertNotIn('spriteSheet', meta)
-        meta, fid = pf.sprite_image('a' * 32, (100, 40, 270, 440))
+        meta, (fid,) = pf.sprite_image('a' * 32, [(100, 40, 270, 440)])
         self.assertIn('spriteMode: 2', meta)
         self.assertIn('        x: 100\n        y: 40\n        width: 270\n        height: 440\n', meta)
         self.assertIn(f'213: {fid}', meta)
