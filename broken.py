@@ -8,6 +8,7 @@ import collections
 
 from UnityPy.files.ObjectReader import ObjectReader
 
+STAND_IN = 'Unreadable object '
 bad = set()         # (file, path id) of every object that could not be read
 pending = []        # ((file, path id), report line) not yet handed over
 _around = {}        # id(file) -> what its readable objects say about each other
@@ -82,7 +83,7 @@ def stand_in(obj):
     parts, listed, father, of = around(sf)
     if obj.type.name == 'GameObject':
         own = sorted(parts.get(pid, ()), key=lambda p: (p != of.get(pid), p))
-        return {'m_Component': [{'component': ptr(p)} for p in own], 'm_Layer': 0, 'm_Name': f'Unreadable object {pid}', 'm_Tag': 0, 'm_IsActive': True}
+        return {'m_Component': [{'component': ptr(p)} for p in own], 'm_Layer': 0, 'm_Name': f'{STAND_IN}{pid}', 'm_Tag': 0, 'm_IsActive': True}
     kids = sorted(k for k, f in father.items() if f == pid and k != pid)
     return {'m_GameObject': ptr(listed.get(pid, 0)), 'm_LocalRotation': {'x': 0.0, 'y': 0.0, 'z': 0.0, 'w': 1.0}, 'm_LocalPosition': dict.fromkeys('xyz', 0.0),
             'm_LocalScale': dict.fromkeys('xyz', 1.0), 'm_Children': [ptr(k) for k in kids], 'm_Father': ptr(father.get(pid, 0))}

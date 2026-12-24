@@ -30,6 +30,7 @@ class Game:
         self.files, self.at, self.prefabs, self.missing, self.stats = {}, {}, collections.defaultdict(list), collections.Counter(), collections.Counter()
         self.b = types.SimpleNamespace(target=lambda sf, v: None, node=lambda sf, p: Node('Base', children=FIELDS[sf.objects[p].type.name]))
         self.last, self.roots, self.shared = 100, {}, [self.sf]
+        self.notes = collections.defaultdict(list)
 
     def add(self, type, tree):
         self.last += 1
@@ -168,6 +169,27 @@ class Variants(unittest.TestCase):
             return plain(sf, pid)
         g.plain = read
         self.assertEqual(g.nest(), {'d': ['c']})
+        self.assertEqual(g.notes['prefab copies written as plain objects'][0],
+                         'resources.assets: of prefab "Cart", because an object of the copy or of the prefab cannot be read')
+
+    def test_a_removed_object_of_the_prefab_has_to_be_readable(self):
+        g = Game()
+        g.prefab('a', 'Cart', *CART)
+        g.prefab('b', 'Cart Bare', CART[0], CART[1][:1])
+        self.assertEqual(g.nest(), {'b': ['a']})
+        g = Game()
+        g.prefab('a', 'Cart', *CART)
+        g.prefab('b', 'Cart Bare', CART[0], CART[1][:1])
+        right = next(p for p, o in g.sf.objects.items() if o.type.name == 'Collider' and o.tree['size'] == 2)
+        plain = g.plain
+
+        def read(sf, pid):
+            if pid == right:
+                raise ValueError('Expected to read 88 bytes')
+            return plain(sf, pid)
+        g.plain = read
+        self.assertEqual(g.nest(), {})
+        self.assertTrue(g.notes['prefab copies written as plain objects'])
 
     def test_older_versions_cannot_list_what_was_added(self):
         g = Game('2021.3.1f1')

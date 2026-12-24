@@ -23,6 +23,7 @@ FEW_CANDIDATES = 12
 WORD = re.compile(r'[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+|[^\W\d_a-zA-Z]+')
 REFERENCE = re.compile(r'\{fileID: -?\d+, guid: \w+, type: \d\}')
 ADDING = (2022, 2)          # the first version whose instances list what was added or removed
+UNREADABLE = 'an object cannot be read'
 
 
 class Unlike(Exception):
@@ -305,8 +306,10 @@ def compare(r, sf, tree, top, s, read, loose=False):
             raise Unlike('too different')
     limit, changes = PER_OBJECT * len(pairs) + 8, []
     added = [p for _, _, p in out.added] + [q for _, _, t in out.added_objects for q in (tree.tr[t][0], *tree.go[tree.tr[t][0]])]
-    if not all(readable(r, sf, p) for p in (*pairs, *added) if p in sf.objects):      # an instance cannot say that one of its objects is missing
-        raise Unlike('an object cannot be read')
+    gone = [*out.removed, *(q for g in out.removed_objects for q in (g, *s.tree.go.get(g, ())))]
+    if not all(readable(r, sf, p) for p in (*pairs, *added) if p in sf.objects) or \
+            s.sf is not None and not all(readable(r, s.sf, q) for q in gone if q in s.sf.objects):     # an instance cannot say that one of its objects is missing, nor remove it
+        raise Unlike(UNREADABLE)
 
     def key(home, v):
         t = r.b.target(home, v)
@@ -349,7 +352,7 @@ def compare(r, sf, tree, top, s, read, loose=False):
         try:
             a, b, node = read(p), s.read(r, q), r.b.node(sf, p)
         except Exception:  # noqa: BLE001 -- whatever is wrong with one object, the rest of the game still comes back; it is reported when written
-            raise Unlike('an object cannot be read') from None
+            raise Unlike(UNREADABLE) from None
         found = []
         for c in node.children:
             if c.name in STRUCTURE:
@@ -388,12 +391,15 @@ def adds(r):
     return tuple(int(x) for x in re.findall(r'\d+', r.version)[:2]) >= ADDING
 
 
-def try_copy(r, sf, tree, p, s, read, loose=False, count=True):
-    """compare(), with a refusal counted unless it was only a question about a variant."""
+def try_copy(r, sf, tree, p, s, read, loose=False, count=True, lost=None):
+    """compare(), with a refusal counted unless it was only a question about a variant. A prefab refused only because
+    an object cannot be read is added to `lost`."""
     before = collections.Counter(r.missing)
     try:
         return compare(r, sf, tree, p, s, read, loose)
     except Unlike as e:
+        if lost is not None and str(e) == UNREADABLE:
+            lost.append(s)
         if count:
             r.stats[f'prefab copies left as objects: {str(e).split(" only")[0] if " only" in str(e) else e}'] += 1
     finally:
@@ -418,11 +424,21 @@ def best_copy(r, sf, tree, p, read, fits=lambda s: True):
     named = [s for s in candidates if COPY.sub('', s.name) == name]
     if not named and tree.size[p] >= 3:
         named = [s for s in candidates if s.below == tree.below[p]]
-    found = [c for c in (try_copy(r, sf, tree, p, s, read) for s in named[:FEW_CANDIDATES]) if c]
+    lost = []
+    found = [c for c in (try_copy(r, sf, tree, p, s, read, lost=lost) for s in named[:FEW_CANDIDATES]) if c]
     if not found and adds(r):
         other = [s for s in by_name(r).get(name, ()) if fits(s) and s.tree.shape[s.root] != tree.shape[p]]
-        found = [c for c in (try_copy(r, sf, tree, p, s, read, True) for s in other[:FEW_CANDIDATES]) if c]
+        found = [c for c in (try_copy(r, sf, tree, p, s, read, True, lost=lost) for s in other[:FEW_CANDIDATES]) if c]
+    if not found:                               # an unreadable GameObject has a name that nothing is called
+        lost += [s for s in candidates if tree.name[tree.tr[p][0]].startswith(broken.STAND_IN) or s.name.startswith(broken.STAND_IN)]
+        unlinked(r, sf, lost)
     return min(found, key=Copy.cost, default=None)
+
+
+def unlinked(r, sf, lost):
+    """The report says which instances an unreadable object cost."""
+    for s in lost[:1]:
+        r.notes['prefab copies written as plain objects'].append(f'{sf.name}: of prefab "{s.name}", because an object of the copy or of the prefab cannot be read')
 
 
 def words(name):
@@ -456,13 +472,16 @@ def variant(r, outer, index, fits):
     named = {s for n in range(1, len(name)) for i in range(len(name) - n + 1) for s in by_words.get(tuple(name[i:i + n]), ())}
     holding = {s for child in own for s in by_child.get(child, ())
                if s.size < outer.size and items(s.tree, s.root) < size and not named_after(s.name, outer.name) and not collections.Counter(inner_names(s.tree, s.root)) - own}
+    lost = []
     for s in sorted(named | holding, key=lambda s: (s.name, s.guid, s.root)):
         same = s.tree.shape[s.root] == tree.shape[p]
         if not fits(s) or s.size > 2 * outer.size or not same and not adds(r):
             continue
-        c = try_copy(r, sf, tree, p, s, read, not same, False)
+        c = try_copy(r, sf, tree, p, s, read, not same, False, lost)
         if c and (s in named or not (c.removed or c.removed_objects or any(x[1] == 'm_Name' and x[0] != s.tree.tr[s.root][0] for x in c.changes))):
             found.append(c)
+    if not found:
+        unlinked(r, sf, lost)
     # the fewest changes, then the nearest name: that is what makes a chain of variants
     return min(found, key=lambda c: (c.source not in named, c.cost(), -len(words(c.source.name)), c.source.name, c.source.guid), default=None)
 
