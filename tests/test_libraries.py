@@ -202,8 +202,10 @@ class Releases(unittest.TestCase):
     def test_the_release_goes_into_the_project_with_its_guids(self):
         asmdef = json.dumps({'name': 'Toy', 'references': ['Missing', 'GUID:' + '9' * 32]}).encode()
         meta = lambda c: f'fileFormatVersion: 2\nguid: {c * 32}\nMonoImporter:\n  executionOrder: 0\n'.encode()
-        files = {'Assets/Toy/Toy.asmdef': asmdef, 'Assets/Toy/Toy.asmdef.meta': meta('2'), 'Assets/Toy/Thing.cs': b'namespace Toy\n{\n\tpublic class Thing\n\t{\n\t}\n}\n', 'Assets/Toy/Thing.cs.meta': meta('3'),
-                 'Assets/Toy/LICENSE': b'free', 'Assets/Toy/Plugins/toy.dll': b'MZ native'}
+        files = {'Assets/Toy/Toy.asmdef': asmdef, 'Assets/Toy/Toy.asmdef.meta': meta('2'), 'Assets/Toy/Thing.cs': b'namespace Toy\n{\n\tpublic class Thing\n\t{\n\t\tconst string Library = "other";\n\t}\n}\n', 'Assets/Toy/Thing.cs.meta': meta('3'),
+                 'Assets/Toy/LICENSE': b'free', 'Assets/Toy/Plugins/toy.dll': b'MZ native',
+                 'Assets/Toy/Plugins/libtoy.so': b'ELF', 'Assets/Toy/Plugins/toy.bundle/Contents/MacOS/toy': b'mach',
+                 'Assets/Beside/libother.so': b'ELF', 'Assets/Beside/libunnamed.so': b'ELF'}
         with tempfile.TemporaryDirectory() as d:
             code = object.__new__(scripts.Scripts)
             code.managed, code.w, code.refs, code.fate, code.monos = Path(d), pf.Writer(Path(d, 'project')), {}, {}, [('Toy', 'Toy', 'Thing', -5)]
@@ -211,12 +213,17 @@ class Releases(unittest.TestCase):
             originals.code, originals.definitions, originals.weavers = code, L.definitions('toy.zip', files), {}
             toy = originals.definitions[0]
             originals.result = {'Toy': (toy, None, [])}
-            originals.install()
+            originals.install(native_files={'toy.dll'})
             self.assertEqual(code.refs['Toy', 'Toy', 'Thing'], '{fileID: 11500000, guid: %s, type: 3}' % ('3' * 32))
             self.assertIn('executionOrder: -5', (code.w.root / 'Assets/Toy/Thing.cs.meta').read_text())
             self.assertEqual(json.loads((code.w.root / 'Assets/Toy/Toy.asmdef').read_text())['references'], ['GUID:' + '9' * 32])
             self.assertTrue((code.w.root / 'Assets/Toy/LICENSE').exists())
             self.assertFalse((code.w.root / 'Assets/Toy/Plugins/toy.dll').exists())
+            self.assertTrue((code.w.root / 'Assets/Toy/Plugins/libtoy.so').exists())                      # the game's build is for Windows and has none
+            self.assertTrue((code.w.root / 'Assets/Toy/Plugins/toy.bundle/Contents/MacOS/toy').exists())
+            self.assertTrue((code.w.root / 'Assets/Beside/libother.so').exists())
+            self.assertFalse((code.w.root / 'Assets/Beside/libunnamed.so').exists())
+            self.assertEqual(originals.native, ['libother.so', 'libtoy.so', 'toy'])
             self.assertEqual(originals.about(toy), (None, 'Assets/Toy/LICENSE'))
 
 

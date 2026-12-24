@@ -14,6 +14,7 @@ import collections, json, os, re, shutil, subprocess, tempfile, unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pipeline
 import project_files as pf
 import unity_fileid
 from package_table import SPACE, TYPE
@@ -456,7 +457,7 @@ class Scripts:
         self.log(f"scripts: {first}{c['source']} assemblies as source, {c['library']} as shipped DLLs, {c['package']} from {len(self.packages)} packages")
         return self
 
-    originals, skip_plugins = (), ()      # releases of third-party libraries the user has, and plugin files to leave out
+    originals, skip_plugins, native_files = (), (), ()      # releases of third-party libraries the user has, plugin files to leave out, native ones the game has
     libraries = {}                         # {assembly replaced by its original: release, version, licence}
 
     def use_originals(self, own):
@@ -474,7 +475,7 @@ class Scripts:
             else:
                 refused[a] = problem
                 self.log(f'scripts: {a} stays as it is: {problem[:300]}')
-        found.install(self.skip_plugins)
+        found.install(self.skip_plugins, self.native_files)
         return refused
 
     def attempt(self, a):
@@ -549,12 +550,17 @@ class Scripts:
             if x == a:
                 self.refs[(a, ns, c)] = '{fileID: %d, guid: %s, type: 3}' % (unity_fileid.file_id(ns, c), g)
 
+    def former(self, p, c):
+        """The GUID a class had in the version of the package that the project gets, where another class has taken it over since."""
+        if (p, c) == ('com.unity.render-pipelines.universal', 'ForwardRendererData') and int(re.match(r'\d*', str(self.packages.get(p, '')))[0] or 99) < 12:
+            return pipeline.RENDERER                               # from version 12 on UniversalRendererData, so Unity takes the old settings over
+
     def link_package(self, a):
         for p, v in self.table.items():
             classes = v['assemblies'].get(a)
             if classes:
                 for x, ns, c, _ in self.monos:
-                    g = classes.get((ns + '.' if ns else '') + c) if x == a else None
+                    g = (self.former(p, c) or classes.get((ns + '.' if ns else '') + c)) if x == a else None
                     if g:
                         self.refs[(a, ns, c)] = '{fileID: 11500000, guid: %s, type: 3}' % g
             elif f'{a}.dll' in v['libraries']:

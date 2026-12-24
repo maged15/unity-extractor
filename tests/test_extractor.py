@@ -670,6 +670,41 @@ class LinuxGraphics(unittest.TestCase):
         self.assertFalse(done)
         self.assertIn('\n' + self.OWN + self.ROW, text)
 
+class RendererSettings(unittest.TestCase):
+    TEXT = '''%YAML 1.1
+--- !u!114 &11400000
+MonoBehaviour:
+  m_Script: {fileID: 11500000, guid: de640fe3d0db1804a85f9fc8f5cadab6, type: 3}
+  m_RendererFeatures: []
+  postProcessData: {fileID: 11400000, guid: 5325ed43afafc2e245df6ea61ab6f4ce, type: 2}
+  shaders:
+    blitPS: {fileID: 4800000, guid: 5ebcff3bb8b30b49054209f69d8214aa, type: 3}
+    tileDepthInfoPS: {fileID: 0}
+  m_OpaqueLayerMask:
+    m_Bits: 55
+'''
+
+    def test_the_shaders_are_those_of_the_package(self):
+        import pipeline
+        with tempfile.TemporaryDirectory() as d:
+            for n, t in (('R.asset', self.TEXT), ('Other.asset', self.TEXT.replace('de640', 'aa640'))):
+                Path(d, n).write_text(t, encoding='utf-8', newline='\n')
+            self.assertEqual(pipeline.own_resources(d, ['R.asset', 'Other.asset', 'Gone.asset']), ['R.asset'])
+            self.assertEqual(pipeline.own_resources(d, ['R.asset']), [])
+            text = Path(d, 'R.asset').read_text(encoding='utf-8')
+        self.assertIn('postProcessData: {fileID: 11400000, guid: 41439944d30ece34e96484bdb6645b55, type: 2}\n', text)
+        self.assertIn('  shaders:\n    blitPS: {fileID: 4800000, guid: c17132b1f77d20942aa75f8429c0f8bc', text)
+        self.assertNotIn('tileDepthInfoPS', text)
+        self.assertTrue(text.endswith('type: 3}\n  m_OpaqueLayerMask:\n    m_Bits: 55\n'))
+
+    def test_the_guid_the_old_class_had(self):
+        import scripts
+        code, p = object.__new__(scripts.Scripts), 'com.unity.render-pipelines.universal'
+        for version, guid in (('10.6.0', 'de640fe3d0db1804a85f9fc8f5cadab6'), ('12.1.7', None), ('14.0.12', None)):
+            code.packages = {p: version}
+            self.assertEqual(code.former(p, 'ForwardRendererData'), guid)
+            self.assertIsNone(code.former(p, 'PostProcessData'))
+
 
 if __name__ == '__main__':
     unittest.main()

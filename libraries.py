@@ -1011,8 +1011,9 @@ class Originals:
                     grew = True
         return have[len(chosen):]
 
-    def install(self, skip_plugins=()):
-        """Copies the replaced assemblies with their .meta files and points the game's references at their scripts."""
+    def install(self, skip_plugins=(), native_files=()):
+        """Copies the replaced assemblies with their .meta files and points the game's references at their scripts. Native files come
+        along where the project gets none of that name from the game (native_files): a Windows build has only those for Windows."""
         chosen = [d for d, problem, _ in self.result.values() if d]
         if not chosen:
             return
@@ -1028,15 +1029,16 @@ class Originals:
                         code.refs[(a, ns, c)] = '{fileID: 11500000, guid: %s, type: 3}' % meta_guid(d.files, have[(ns, c)])
                         if o:
                             orders[have[(ns, c)]] = o
-        written = set()
+        written, beside = set(), self.beside(installed)
         for d in installed:
             extra = [p for p in d.files if not p.endswith('.meta') and not hidden(p) and (
                 re.match(r'(?i)(licen[cs]e|copying|notice|readme|version|package)\b', PurePosixPath(p).name) and d.folder.startswith(p.rsplit('/', 1)[0] + '/')
                 or PurePosixPath(p).name in (d.data.get('precompiledReferences') or []))]
-            for p in [*d.scripts, *extra]:
-                if p.endswith('.meta') or p in written or PurePosixPath(p).name.lower() in skip_plugins:
+            for p in [*d.scripts, *extra, *beside.pop(d.release, ())]:
+                own = native(p, d.files[p])
+                if p.endswith('.meta') or p in written or not own and PurePosixPath(p).name.lower() in skip_plugins:
                     continue
-                if native(p, d.files[p]) or p.endswith('.dll') and PurePosixPath(p).name.lower() in game_dlls:
+                if own and own.lower() in native_files or not own and p.endswith('.dll') and PurePosixPath(p).name.lower() in game_dlls:
                     continue
                 written.add(p)
                 data = d.files[p]
@@ -1056,7 +1058,18 @@ class Originals:
                         (code.w.root / f'{folder}.meta').write_bytes(m)
                     folder = folder.parent
         self.installed = [d.name for d in installed]
-        self.native = sorted({PurePosixPath(p).name for d in installed for p in d.scripts if not p.endswith('.meta') and native(p, d.files[p])})
+        self.native = sorted({PurePosixPath(p).name for d in installed for p in written & d.files.keys() if native(p, d.files[p])})
+
+    def beside(self, installed):
+        """{release: native plugins in it that lie outside the folders of its assemblies and that the installed code names}"""
+        out = {}
+        for d in installed:
+            if d.release not in out:
+                named = set(re.findall(r'"([\w.-]+)"', ' '.join(decode(d.files[p]) for x in installed if x.release == d.release for p in x.sources)))
+                inside = {p for x in self.definitions if x.release == d.release for p in x.scripts}
+                out[d.release] = [p for p, data in d.files.items() if not p.endswith('.meta') and p not in inside and not hidden(p) and (n := native(p, data))
+                                  and {n, n.rsplit('.', 1)[0], n.rsplit('.', 1)[0].removeprefix('lib')} & named]
+        return out
 
     def asmdef(self, d, names):
         """The definition without references that nothing in the project answers to."""
@@ -1093,7 +1106,8 @@ class Originals:
 
 
 def native(path, data):
-    """True for a file of a native plugin. None is copied: the game's build has its own, and two of one name do not go together."""
-    if path.endswith('.dll'):
-        return b'BSJB' not in data                          # the signature of managed metadata
-    return re.search(r'\.(so|a|jar|aar|dylib|jslib)$|\.bundle(/|$)', path) is not None
+    """The file name of the native plugin that a file is or belongs to, or None. Two of one name do not go together."""
+    if m := re.search(r'([^/]+\.bundle)(/|$)', path):
+        return m[1]
+    if path.endswith('.dll') and b'BSJB' not in data or re.search(r'\.(so|a|jar|aar|dylib|jslib)$', path):        # BSJB: the signature of managed metadata
+        return path.rsplit('/', 1)[-1]

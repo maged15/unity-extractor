@@ -15,7 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import broken, catalog, project_files as pf, unity_text as ut, unpack  # noqa: E402
 import editor_forms as ef  # noqa: E402
-import animation_names, binary_writer, game_settings, joining, mixers, outline, raw_files, words  # noqa: E402
+import animation_names, binary_writer, game_settings, joining, mixers, outline, pipeline, raw_files, words  # noqa: E402
 from merge_assets import inline  # noqa: E402
 from pairing import BUILTIN, IGNORED, Build, Hierarchy  # noqa: E402
 import compare_player_data as cpd  # noqa: E402
@@ -755,6 +755,8 @@ class Recover:
                                                                     'in the frame it is made in, which 2019.4 does not. Set Rigidbody.position there too, or stay with the version of the game')
         if any('reversed depth buffer' in k for k in self.notes) and game_settings.vulkan_on_linux(self.out):
             self.notes['setting changed'].append('Linux builds use Vulkan before OpenGL: the shaders above are for its depth buffer')
+        if done := pipeline.own_resources(self.out, [f.rel for f in self.files.values()]):
+            self.notes['setting changed'].append(f'{", ".join(done)}: the shaders of the Universal Render Pipeline itself are those of the package, not the copies in the game')
         for f in self.files.values():
             self.w.folder(Path(f.rel).parent)
         for rel, _ in self.scene_files.values():
@@ -790,6 +792,7 @@ class Recover:
             self.code.names = game_settings.product(self.b)
             self.code.originals = [x for x in (self.a.originals or '').split(',') if x]
             self.code.skip_plugins = self.skip_plugins
+            self.code.native_files = {f.name.lower() for f in game_settings.native_files(self.data, self.skip_plugins)}
             self.code.run(self.version)
         self.step(0.3, 'Finding prefabs and shaders')
         game_settings.write(self)

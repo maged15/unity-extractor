@@ -287,6 +287,12 @@ def written_by_packages(project):
     return {'UnityServicesProjectConfiguration.json'} if any(n.startswith('com.unity.services.') for n in names) else set()
 
 
+def native_files(data, skip):
+    """The native plugins of the game that the project gets."""
+    plugins = data / 'Plugins'
+    return [f for f in sorted(plugins.rglob('*')) if f.is_file() and f.name != 'lib_burst_generated.dll' and f.name.lower() not in skip] if plugins.exists() else []
+
+
 def loose(r):
     """Streaming files, native plugins and the Addressables table."""
     data, w = r.data, r.w
@@ -300,9 +306,7 @@ def loose(r):
             Path(f'{w.root / to}.meta').write_text(pf.default(pf.guid_for(to)), encoding='utf-8', newline='\n')
             r.stats['streaming files'] += 1
     plugins = data / 'Plugins'
-    for f in sorted(plugins.rglob('*')) if plugins.exists() else ():
-        if not f.is_file() or f.name == 'lib_burst_generated.dll' or f.name.lower() in r.skip_plugins:
-            continue
+    for f in native_files(data, r.skip_plugins):
         rel = f.relative_to(plugins)
         to = f'Assets/Plugins/{rel}'
         w.folder(Path(to).parent)
