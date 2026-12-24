@@ -74,7 +74,7 @@ The [detailed list](docs/recovery.md) says how each part is done.
 |---|---|---|
 | **Scenes and prefabs** | Scenes, prefabs, prefabs inside prefabs, variants | Which prefab a variant was made from is judged, not read. Added and removed objects and components are kept from Unity 2022.2 on |
 | **Meshes and textures** | The shipped bytes, not compressed a second time. Objects merged by static batching get a mesh again | Where the game no longer ships the original mesh, it is cut out of the merged one |
-| **Sprite atlases** | Settings, list of packed sprites, a source texture for each | Sprites packed turned by 90 degrees, scaled down or with alpha in a second texture are reported instead |
+| **Sprite atlases** | Settings, list of packed sprites, a source texture for each, their normal maps and masks | Sprites packed turned by 90 degrees or scaled down are reported instead. Alpha kept in a second texture is only tried on invented data |
 | **Shaders** | HLSL inside ShaderLab files, from Direct3D 11, Vulkan, Metal, OpenGL or OpenGL ES | No Direct3D 12, no compute shaders from Metal. Direct3D 11 needs `d3dasm`. See [Not there yet](#not-there-yet) |
 | **Code** | The game's own code as C# source, compiled as a check; third-party code stays as DLLs unless you ask for source; Unity packages go into `Packages/manifest.json` | An assembly that fails stays a DLL, with its source beside it for reading |
 | **Animation** | Clips with the exact shipped keys, controllers with layers, masks, blend trees | |
@@ -117,8 +117,9 @@ ignore rule like `*~` leaves these folders out.
   Every object of that build was compared with the shipped game: 98.8 % of the 309,523 objects in its bundles and 98.5 %
   of the 2,387,157 in its scenes are identical. The mistakes found that way are fixed since (empty sprite
   atlases, lost font fallbacks, shaders listed twice, names that got a number), each proven in a small test game. **The large
-  game has not been built again with these fixes, and nobody has played the build yet.** Unity's own import drops one of its
-  16,070 terrain trees, for a reason not found yet
+  game has not been built again with these fixes, and nobody has played the build yet.** Unity's import dropped one of its
+  16,070 terrain trees, the one that stands exactly on the terrain's far edge. Such a tree is now written the smallest
+  possible step inside, which kept them all in tests
 - **A small released Il2Cpp game** (Unity 2020.3, Universal Render Pipeline, Windows x64, Addressables) comes back as a whole
   project in 75 seconds: scenes, prefabs, sounds, all 29 of its shaders and its own code as C# source. **It was opened and
   built in Unity 2022.3, not in the 2020.3 it was made with, and nobody has played the result yet.**
@@ -162,8 +163,11 @@ Work in progress. This list is meant to be complete; the [issues](https://github
   children are in another order stay plain objects, and a prefab that the game ships only inside others comes back only
   with `--new-prefabs`, when it repeats often enough. Variants were proven object by object in a small test game; in the
   large game 122 of them were found, but that project has not been built in Unity again since
-- **`PropertyName` fields** of scripts come back empty, because a build keeps only a number made from the name. The report
-  lists them. The same goes for the background image of the splash screen
+- **`PropertyName` fields** of scripts: a build keeps only a number made from the name. The name comes back when it is found
+  among the build's texts; otherwise a made-up name with the same number is written, so the rebuilt game finds the same
+  things, and the report lists it
+- **The splash screen's background** comes back as the picture the build keeps, and a rebuild shows the same. Its original
+  name and import settings are lost, and a blur is part of the picture
 - **Shaders**: reduced precision (`min16float`) becomes full precision. Direct3D 12 programs are not read. Geometry and
   tessellation programs come back from Direct3D 11 only; from the other graphics APIs such a shader keeps just its
   properties. A game that ships only OpenGL or OpenGL ES code has OpenGL's depth direction built into some programs (shadow

@@ -14,12 +14,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   [original releases of libraries](docs/originals.md).
 - Script fields of the types `RectInt`, `SphericalHarmonicsL2`, `Hash128` and fixed size buffers are read, and
   `Matrix4x4` values get the names Unity reads.
-- The report names the prefab copies that one unreadable object cost, a splash screen background that has to be chosen
-  again, and script fields of the type `PropertyName`, of which a build keeps only a number.
+- The report names the prefab copies that one unreadable object cost.
+- The background pictures of the splash screen come back and are chosen in Player Settings.
+- `PropertyName` fields of scripts get their name back where the build holds it, and otherwise a made-up one with the same
+  number, which the report lists.
+- Normal maps, masks and other secondary textures of sprites packed in an atlas.
+- Sprites whose atlas keeps their alpha in a second texture (tried on invented data only).
 
 ### Fixed
 
 - Stepped animation keys came back as smooth curves.
+- Pictures cut out of a tightly packed atlas could take pixels of a neighbouring sprite.
+- The exposed references of a `PlayableDirector` came back in a form that Unity read as empty.
+- Unity's import can drop a terrain tree that stands at the far edge. It is now written one step inside, and trees of a kind
+  the terrain does not list are reported.
 - Blend trees without motions were left out of animator controllers.
 - Names with emoji and other characters beyond the first Unicode plane came back empty, and names with combining marks
   kept their whole assembly from becoming source.
