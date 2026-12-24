@@ -17,7 +17,7 @@ UnityPy misread real objects, or nothing at all, or name values as Unity does no
 The nodes are fixed before UnityPy builds its tree: its C reader copies the flags at construction, so
 changing a finished node does nothing.
 """
-import contextlib, ctypes, os, re, struct, sys
+import contextlib, ctypes, os, re, struct, sys, threading
 
 import signatures
 from UnityPy.helpers.TypeTreeGenerator import TypeTreeGenerator
@@ -67,22 +67,26 @@ def registry_last(rows):
     return kept + registry
 
 
+QUIET = threading.Lock()      # the output is the whole process's: two threads putting it back would leave it silenced
+
+
 @contextlib.contextmanager
 def silenced():
     """The library prints its own errors, which name nothing: what fails is raised here, and named by whoever asked."""
-    try:
-        sys.stdout.flush()
-        kept, null = os.dup(1), os.open(os.devnull, os.O_WRONLY)
-    except (OSError, AttributeError, ValueError):               # no output to speak of, as in a windowed program
-        yield
-        return
-    try:
-        os.dup2(null, 1)
-        yield
-    finally:
-        os.dup2(kept, 1)
-        os.close(kept)
-        os.close(null)
+    with QUIET:
+        try:
+            sys.stdout.flush()
+            kept, null = os.dup(1), os.open(os.devnull, os.O_WRONLY)
+        except (OSError, AttributeError, ValueError):           # no output to speak of, as in a windowed program
+            yield
+            return
+        try:
+            os.dup2(null, 1)
+            yield
+        finally:
+            os.dup2(kept, 1)
+            os.close(kept)
+            os.close(null)
 
 
 class ShippedLayouts(TypeTreeGenerator):

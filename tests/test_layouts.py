@@ -1,5 +1,6 @@
 """Layouts from assemblies, on invented metadata."""
-import ctypes, struct, sys, types, unittest
+import ctypes, os, struct, sys, time, types, unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 from pathlib import Path
 
@@ -205,6 +206,17 @@ class Written(unittest.TestCase):
             self.assertEqual(unity_text.field_text(table, {'m_References': []}, None), '  m_ExposedReferences:\n    m_References: []\n')
         finally:
             unity_text.NAME_OF = None
+
+
+class Silence(unittest.TestCase):
+    def test_threads_that_overlap_leave_the_output_as_it_was(self):
+        def quiet(i):
+            with layouts.silenced():
+                time.sleep(0.001 * (i % 3))
+        before = os.fstat(1)
+        with ThreadPoolExecutor(3) as ex:
+            list(ex.map(quiet, range(60)))
+        self.assertTrue(os.path.samestat(before, os.fstat(1)))
 
 
 if __name__ == '__main__':
