@@ -1130,7 +1130,7 @@ index 51473d3..feb4ca3 100644
 +    }
 +}
 diff --git a/crates/decompiler/src/lib.rs b/crates/decompiler/src/lib.rs
-index 6693ad2..dbd0be8 100644
+index 6693ad2..cd102df 100644
 --- a/crates/decompiler/src/lib.rs
 +++ b/crates/decompiler/src/lib.rs
 @@ -8,6 +8,8 @@
@@ -1221,7 +1221,18 @@ index 6693ad2..dbd0be8 100644
  ) -> Result<String, Unsupported> {
      let lifted = lift_program(program)?;
      let structured = |function: &cfglib::ir::rtl::Function<ShaderDialect>| {
-@@ -107,7 +143,7 @@ fn decompile_with_semantics(
+@@ -101,13 +137,17 @@ fn decompile_with_semantics(
+             .map_err(|error| Unsupported(format!("constant materialization: {error}")))?
+             .function;
+         let hlil = cfglib::ir::hlil::lift_function(&function)
+-            .map_err(|error| Unsupported(format!("HLIL lift: {error}")))?;
++            .map_err(|error| {
++                Unsupported(format!(
++                    "its loops, switches and branches could not be put together again (HLIL lift: {error})"
++                ))
++            })?;
+         let hlil = hlil
+             .with_recovered_structure()
              .map_err(|error| Unsupported(format!("HLIL recovery: {error}")))?;
          if !hlil.report.is_fully_structured() {
              return Err(Unsupported(format!(
@@ -2113,7 +2124,7 @@ index 0000000..c8fdf26
 +    }
 +}
 diff --git a/crates/decompiler/src/lift/walk.rs b/crates/decompiler/src/lift/walk.rs
-index 51ac834..b9052c8 100644
+index 51ac834..eedc356 100644
 --- a/crates/decompiler/src/lift/walk.rs
 +++ b/crates/decompiler/src/lift/walk.rs
 @@ -1,13 +1,18 @@
@@ -2154,7 +2165,7 @@ index 51ac834..b9052c8 100644
          // Immediates carry no swizzle: their lanes are the destination
          // lanes themselves.
          let mapped = if matches!(
-@@ -105,6 +118,41 @@ impl Walk {
+@@ -105,12 +118,51 @@ impl Walk {
                      _ => return unsupported("computed control-point index"),
                  }
              }
@@ -2196,7 +2207,18 @@ index 51ac834..b9052c8 100644
              RegisterType::Input if operand.indices.len() == 2 => {
                  // A geometry-shader input: v[vertex][register].
                  let (Some(OperandIndex::Imm32(vertex)), Some(OperandIndex::Imm32(register))) =
-@@ -131,7 +179,7 @@ impl Walk {
+                     (operand.indices.first(), operand.indices.get(1))
+                 else {
+-                    return unsupported("computed geometry input index");
++                    return unsupported(if self.declarations.geometry.is_some() {
++                        "computed geometry input index (a triangle corner picked by a number worked out at run time)"
++                    } else {
++                        "computed control point index (a control point picked by a number worked out at run time)"
++                    });
+                 };
+                 Expr::Apply {
+                     operator: RtlOp::LoadInput {
+@@ -131,7 +183,7 @@ impl Walk {
                  }
              }
          };
@@ -2205,7 +2227,7 @@ index 51ac834..b9052c8 100644
      }
  
      /// Builds an addressable-file reference and its optional relative
-@@ -187,6 +235,26 @@ impl Walk {
+@@ -187,6 +239,26 @@ impl Walk {
          operands: &[Operand],
          span: (u32, u32),
      ) -> Result<(), Unsupported> {
@@ -2232,7 +2254,7 @@ index 51ac834..b9052c8 100644
          match instruction.opcode {
              Opcode::If => self.open_if(instruction, operands, span),
              Opcode::Else => self.open_else(),
-@@ -229,6 +297,8 @@ impl Walk {
+@@ -229,6 +301,8 @@ impl Walk {
                  Ok(())
              }
              Opcode::StoreUavTyped => self.store_uav(instruction, operands, span),
@@ -2241,7 +2263,7 @@ index 51ac834..b9052c8 100644
              Opcode::DclStream => {
                  // Stream declarations carry no code; only stream 0 is
                  // modeled.
-@@ -253,7 +323,7 @@ impl Walk {
+@@ -253,7 +327,7 @@ impl Walk {
              Opcode::Sync => {
                  self.emit(
                      Statement::Effect {
@@ -2250,7 +2272,7 @@ index 51ac834..b9052c8 100644
                          operands: Vec::new(),
                          effects: Vec::new(),
                          may_throw: false,
-@@ -262,6 +332,7 @@ impl Walk {
+@@ -262,6 +336,7 @@ impl Walk {
                  );
                  Ok(())
              }
@@ -2258,7 +2280,7 @@ index 51ac834..b9052c8 100644
              _ => self.alu(instruction, operands, span),
          }
      }
-@@ -296,6 +367,171 @@ impl Walk {
+@@ -296,6 +371,171 @@ impl Walk {
          Ok(())
      }
  
@@ -2430,7 +2452,7 @@ index 51ac834..b9052c8 100644
      /// Lowers one typed UAV store.
      pub(super) fn store_uav(
          &mut self,
-@@ -414,15 +650,22 @@ impl Walk {
+@@ -414,15 +654,22 @@ impl Walk {
  
      pub(super) fn close_loop(&mut self) -> Result<(), Unsupported> {
          let (walk, mut sink) = self.parts();
@@ -2453,7 +2475,7 @@ index 51ac834..b9052c8 100644
          let (walk, mut sink) = self.parts();
          Ok(walk.continue_loop(&mut sink, conditional)?)
      }
-@@ -457,11 +700,17 @@ impl Walk {
+@@ -457,11 +704,17 @@ impl Walk {
          let mut dests: Vec<(&Operand, Vec<u8>, usize)> = Vec::new();
          let mut sources: Vec<&Operand> = Vec::new();
          let mut bindings: Vec<&Operand> = Vec::new();
@@ -2473,7 +2495,7 @@ index 51ac834..b9052c8 100644
                      bindings.push(operand);
                  }
                  RegisterType::Immediate32 | RegisterType::Immediate64 => sources.push(operand),
-@@ -512,7 +761,34 @@ impl Walk {
+@@ -512,7 +765,34 @@ impl Walk {
          let mut assignments: Vec<(Place<ShaderDialect>, LiftExpr)> = Vec::new();
          let mut effects: Vec<(EffectOp, Vec<LiftExpr>)> = Vec::new();
          for (operand, lanes, position) in &dests {
@@ -2509,7 +2531,7 @@ index 51ac834..b9052c8 100644
              match operand.reg_type {
                  RegisterType::IndexableTemp => {
                      let (reference, address) =
-@@ -659,7 +935,13 @@ impl Walk {
+@@ -659,7 +939,13 @@ impl Walk {
                  operands.push(source(self, 1, ScalarType::Bits)?);
                  operands.push(source(self, 2, ScalarType::Bits)?);
              }
@@ -2524,7 +2546,7 @@ index 51ac834..b9052c8 100644
                  let coordinates = coordinate_lanes(bindings, &self.declarations, false);
                  let operand = sources
                      .first()
-@@ -670,6 +952,31 @@ impl Walk {
+@@ -670,6 +956,31 @@ impl Walk {
                      operands.push(scalar_arg(self, 1, ScalarType::F32)?);
                  }
              }
@@ -2556,7 +2578,7 @@ index 51ac834..b9052c8 100644
              Opcode::Ld => {
                  let coordinates = coordinate_lanes(bindings, &self.declarations, true);
                  let operand = sources
-@@ -686,20 +993,54 @@ impl Walk {
+@@ -686,20 +997,54 @@ impl Walk {
                  operands.push(self.source(operand, &[0, 1], ScalarType::I32)?);
                  operands.push(scalar_arg(self, 1, ScalarType::I32)?);
              }
@@ -2613,7 +2635,7 @@ index 51ac834..b9052c8 100644
              _ => {
                  for position in 0..sources.len() {
                      operands.push(source(self, position, operand_scalar)?);
-@@ -713,6 +1054,7 @@ impl Walk {
+@@ -713,6 +1058,7 @@ impl Walk {
              bindings: Self::alu_bindings(bindings, dest_lanes)?,
              tex_offsets: instruction.tex_offsets,
              resinfo_return_type: instruction.resinfo_return_type,
@@ -2621,7 +2643,7 @@ index 51ac834..b9052c8 100644
          };
          Ok(Expr::Apply {
              operator: RtlOp::Alu(head),
-@@ -733,6 +1075,7 @@ impl Walk {
+@@ -733,6 +1079,7 @@ impl Walk {
                  let file = match operand.reg_type {
                      RegisterType::Resource => RegFile::Resource,
                      RegisterType::Sampler => RegFile::Sampler,
@@ -2629,7 +2651,7 @@ index 51ac834..b9052c8 100644
                      _ => RegFile::Uav,
                  };
                  let index = match operand.indices.first() {
-@@ -755,3 +1098,36 @@ impl Walk {
+@@ -755,3 +1102,36 @@ impl Walk {
              .collect()
      }
  }
