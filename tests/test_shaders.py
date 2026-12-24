@@ -692,5 +692,14 @@ class TextureDirection(unittest.TestCase):
         self.assertFalse(gl_depth.fixed_direction('StructuredBuffer<X> p;\nuint m0 : SV_VertexID;\nfloat2 m1 : TEXCOORD0;', False))
 
 
+class Loops(unittest.TestCase):
+    def test_a_continue_at_the_end_of_a_turn_goes_and_others_stay(self):
+        text = '\n'.join(['while (true)', '{', 'if (a)', '{', 'x = 1;', 'continue;', '}', 'else', '{', 'if (b)', '{', 'continue;', '}', 'y = 2;', 'continue;', '}', '}',
+                          'while (true)', '{', 'switch (c)', '{', 'case 0:', '{', 'continue;', '}', '}', '}'])
+        out = rebuild.plain_loops(text).split('\n')
+        self.assertEqual(out.count('continue;'), 2)                  # the one before `y = 2;` and the one inside the switch
+        self.assertEqual(out[out.index('if (b)') + 2], 'continue;')
+
+
 if __name__ == '__main__':
     unittest.main()
