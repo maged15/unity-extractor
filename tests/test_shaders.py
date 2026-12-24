@@ -678,5 +678,19 @@ class IntegerBits(unittest.TestCase):
         self.assertEqual(spirv.Vulkan.real(None, 0x3f800000).text, '1.0')
 
 
+class TextureDirection(unittest.TestCase):
+    def test_a_folded_grab_position_is_named_from_either_side(self):
+        direct3d = 'void vert(out float4 _o0xyzw : SV_POSITION0)\n{\n    o0 = r0_2;\n    r1 = r0_2.xwy * float3(0.5, 0.5, -0.5);\n}'
+        vulkan = 'gl_Position = r1;\nr2.xyz = r1.xwy * float3(0.5, 0.5, -0.5);'
+        opengl = 'gl_Position = u_xlat0;\nu_xlat1.xyz = u_xlat0.xyw * float3(0.5, 0.5, 0.5);'
+        screen = 'gl_Position = r1;\nr3.x = r1.y * _ProjectionParams.x;\nr3.w = r3.x * 0.5;\nr3.xz = r1.xw * float2(0.5, 0.5);'        # ComputeScreenPos
+        reused = 'gl_Position = u_xlat0;\n\tu_xlat0.y = u_xlat0.y * _ProjectionParams.x;\n\tu_xlat1.xzw = u_xlat0.xwy * float3(0.5, 0.5, 0.5);'
+        self.assertFalse(gl_depth.fixed_direction(reused, True))
+        self.assertTrue(gl_depth.fixed_direction(direct3d, False) and gl_depth.fixed_direction(vulkan, False) and gl_depth.fixed_direction(opengl, True))
+        self.assertFalse(gl_depth.fixed_direction(screen, False) or gl_depth.fixed_direction(screen, True) or gl_depth.fixed_direction(opengl, False))
+        self.assertTrue(gl_depth.fixed_direction('uint m0 : SV_VertexID;\nfloat2 m1 : TEXCOORD0;', False))
+        self.assertFalse(gl_depth.fixed_direction('StructuredBuffer<X> p;\nuint m0 : SV_VertexID;\nfloat2 m1 : TEXCOORD0;', False))
+
+
 if __name__ == '__main__':
     unittest.main()

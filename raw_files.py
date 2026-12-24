@@ -222,6 +222,8 @@ def shader(r, sf, pid, f):
             r.stats['shader programs decompiled'] += entry['programs']
             if entry.get('depth_not_recognised'):
                 r.notes['shader that only OpenGL draws in full: a depth use was not recognised'].append(f"{tree['m_ParsedForm']['m_Name']}: {'; '.join(entry['depth_not_recognised'])}")
+            if entry.get('fixed_texture_direction'):
+                r.notes['shader that other graphics APIs may draw upside down: the compiler fixed which way textures run'].append(f"{tree['m_ParsedForm']['m_Name']}: {', '.join(entry['fixed_texture_direction'])}")
             if entry.get('reversed_depth_only'):
                 r.notes['shader that OpenGL and OpenGL ES draw differently: its code is for a reversed depth buffer'].append(f"{tree['m_ParsedForm']['m_Name']}: {', '.join(entry['reversed_depth_only'])}")
             return

@@ -395,3 +395,25 @@ def one_way(text):
     if re.search(rf'\bgl_Position\.z\w* = ' + (rf'|(?<![\w.])(_vertex\.)?o{made[1]}\.z\w* = ' if made else ''), text):
         found.add('a position depth of its own')
     return found
+
+
+def fixed_direction(text, opengl):
+    """Where one program's HLSL has the direction of a texture built in: UNITY_UV_STARTS_AT_TOP, which the compiler folded.
+    A program may also mean such a number as written, so this is only named, never rewritten. `opengl`: what it was made for."""
+    found, sign = set(), 1 if opengl else -1
+    made = re.search(r'\bfloat4 _o(\d+)\w* : SV_POSITION', text)
+    positions = {'gl_Position', *([f'o{made[1]}'] if made else [])}
+    constant = r'(?:float[234]\(([^()]*)\)|(-?\d*\.\d+))'
+    for name in set(re.findall(rf'(?<![\w.])(?:{"|".join(positions)}) = (\w+);', text)) | positions:
+        # the register holds the position until something else is put into its y, as ComputeScreenPos does with _ProjectionParams.x
+        later = re.search(rf'(?<![\w.])(?:{"|".join(positions)}) = {name};', text)
+        changed = re.compile(rf'^\s*{name}(\.[xzw]*y[zw]*)? = ', re.M).search(text, later.end() if later else 0)
+        body = text[:changed.start() if changed and later else len(text)]
+        held = rf'(?<![\w.]){name}\.([xyzw]{{1,4}})'
+        for a, b, c in [m.groups() for m in re.finditer(rf'{held}(?: \*|,) {constant}', body)] + [(m[3], m[1], m[2]) for m in re.finditer(rf'{constant} \* {held}', body)]:
+            values = [float(x) for x in (b or c).split(',')]
+            if 'y' in a and values[min(a.index('y'), len(values) - 1)] == 0.5 * sign and (len(a) == 1 or 'w' in a):
+                found.add('a screen position turned by a fixed number (ComputeGrabScreenPos)')
+    if 'SV_VertexID' in text and re.search(r': TEXCOORD\d', text) and not re.search(r'StructuredBuffer|ByteAddressBuffer|unity_MatrixVP|unity_ObjectToWorld', text):
+        found.add('a texture coordinate made from the vertex number alone (GetFullScreenTriangleTexCoord)')
+    return found

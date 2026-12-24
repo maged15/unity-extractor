@@ -306,6 +306,11 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
         if uses:
             lines.insert(2, f'\t// Made for a reversed depth buffer. OpenGL and OpenGL ES draw it differently: it uses {", ".join(uses)}.')
             whitelist['reversed_depth_only'] = uses
+    turned = sorted(set().union(*(gl_depth.fixed_direction(x, platform in (us.GLCORE, us.GLES3, us.GLES2)) for x in files.values())))
+    if turned:
+        other = 'Direct3D, Vulkan and Metal' if platform in (us.GLCORE, us.GLES3, us.GLES2) else 'OpenGL and OpenGL ES'
+        lines.insert(2, f'\t// {other} may draw this upside down: the compiler fixed which way textures run. It has {", ".join(turned)}.')
+        whitelist['fixed_texture_direction'] = turned
     if pf['m_FallbackName']:
         lines.append(f'\tFallback {sl.quote(pf["m_FallbackName"])}')
     for dep in pf['m_Dependencies']:  # {'from': 'BaseMapShader', 'to': 'Hidden/..._Base...'}
