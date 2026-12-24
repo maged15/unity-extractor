@@ -890,3 +890,31 @@ class Handlers(unittest.TestCase):
         w.enclose()
         self.assertEqual(w.hidden, {hand.index})
         self.assertEqual(w.handlers[t][0][2], read)
+
+
+class Lent(unittest.TestCase):
+    """A variable passed by reference in a try block, which a raising call does not give back."""
+    def wanted(self, hand, after=()):
+        class Node:
+            def __init__(self, term=True):
+                self.term = term
+        first, second = Node(), Node()
+        x = x64.X64.__new__(x64.X64)
+        x.wanted, x.changed = set(), False
+        x.lent = [(SimpleNamespace(hand=first), -48, 8)]
+        x.seen = {first: list(hand), second: list(after)}
+        x.targets = lambda b: [second] if b is first else []
+        x.not_read_back()
+        return x.wanted
+
+    def test_read_after_the_handler(self):
+        self.assertEqual(self.wanted([], [(False, -48, 8)]), {-48})
+
+    def test_written_before_it_is_read(self):
+        self.assertEqual(self.wanted([(True, -48, 8)], [(False, -48, 8)]), set())
+
+    def test_half_written(self):
+        self.assertEqual(self.wanted([(True, -48, 4)], [(False, -44, 4)]), {-48})
+
+    def test_another_place(self):
+        self.assertEqual(self.wanted([(False, -40, 8)]), set())
