@@ -10,7 +10,7 @@ Each shipped assembly becomes one of:
   library   the shipped DLL itself, for anything that could not be proven in source form.
 So the project opens without compile errors either way.
 """
-import collections, json, os, re, shutil, subprocess, tempfile
+import collections, json, os, re, shutil, subprocess, tempfile, unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -81,6 +81,19 @@ CLASHES = {n: (a, b) for n, a, b in (row.split() for row in (
     'ThreadPriority System.Threading UnityEngine', 'Vector2 System.Numerics UnityEngine', 'Vector3 System.Numerics UnityEngine', 'Vector4 System.Numerics UnityEngine'))}
 QUOTED = re.compile(r'//[^\n]*|/\*.*?\*/|@"(?:""|[^"])*"|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])+\'', re.S)
 TABLE_FROM = (2022, 3)         # the Unity version whose packages package_scripts.json was made from
+
+
+def escaped_names(data):
+    """{what the decompiler writes: the name} for the names in an assembly that hold a character C# allows in a name and
+    the decompiler does not know to: combining marks, as in a decomposed é or in Indic scripts, and their like."""
+    plain = lambda c: c == '_' or unicodedata.category(c) in ('Lu', 'Ll', 'Lt', 'Lm', 'Lo', 'Nd')
+    part = lambda c: plain(c) or unicodedata.category(c) in ('Mn', 'Mc', 'Pc', 'Cf', 'Nl')
+    words = set()
+    for s in set(data.split(b'\0')):
+        if not s.isascii():
+            words.update(''.join(c if part(c) else ' ' for c in s.decode('utf-8', 'ignore')).split())
+    out = {''.join(c if plain(c) else f'_{ord(c):04X}' for c in w): w for w in words if not all(map(plain, w))}
+    return {k: w for k, w in out.items() if b'\0' + k.encode() + b'\0' not in data}      # a name that really is written so stays
 
 
 class Scripts:
@@ -174,6 +187,14 @@ class Scripts:
     def tidy(self, a, folder):
         """Remove what Unity's own build steps added, and give every component class a file of its own."""
         import restore_burst
+        names = escaped_names((self.managed / f'{a}.dll').read_bytes())
+        if names:
+            written = re.compile(r'(?<!\w)(' + '|'.join(sorted(names, key=len, reverse=True)) + r')(?!\w)')
+            for f in folder.rglob('*.cs'):
+                t = f.read_text(encoding='utf-8-sig')
+                new = written.sub(lambda m: names[m[1]], t)
+                if new != t:
+                    f.write_text(new, encoding='utf-8')
         notes = restore_burst.restore(folder)
         for pattern in GENERATED:
             for p in folder.glob(pattern):
@@ -206,7 +227,7 @@ class Scripts:
     def split(path, cls):
         lines = path.read_text(encoding='utf-8-sig').split('\n')
         ind = '\t' if any(l.startswith('namespace ') for l in lines) else ''
-        decl = re.compile(rf'^{ind}(?:(?:public|internal|abstract|sealed|static|partial|unsafe)\s+)*class {cls}\b(?!<)')
+        decl = re.compile(rf'^{ind}(?:(?:public|internal|abstract|sealed|static|partial|unsafe)\s+)*class {cls}(?![^\s:{{(])')
         start = next((i for i, l in enumerate(lines) if decl.match(l)), None)
         if start is None:
             return False
@@ -337,12 +358,12 @@ class Scripts:
             more = collections.Counter(now) - collections.Counter(was)
             if gone or more:
                 lost.append((full, sorted({n for _, _, n in gone})[:4], sorted({n for _, _, n in more})[:4]))
-        fields = {m[1] for l in lost if len(l) == 3 for n in l[1] for m in [re.match(r'<(\w+)>k__BackingField$', n)] if m}
+        fields = {m[1] for l in lost if len(l) == 3 for n in l[1] for m in [re.match(r'<([^<>]+)>k__BackingField$', n)] if m}
         for f in folder.rglob('*.cs') if fields else ():
             t = f.read_text(encoding='utf-8-sig')
             new = t
             for name in fields:
-                new = re.sub(rf'(?m)^(?P<i>[ \t]*)(?P<d>(?:public|internal|protected|private)[\w<>\[\], .?]* {name}\s*(?:\{{ get;.*)?)$(?<!SerializeField\]\n)',
+                new = re.sub(rf'(?m)^(?P<i>[ \t]*)(?P<d>(?:public|internal|protected|private)[^=;(){{}}\n]* {name}\s*(?:\{{ get;.*)?)$(?<!SerializeField\]\n)',
                              lambda m: m[0] if t[:m.start()].rstrip().endswith('SerializeField]') or '(' in m['d'] or 'interface' in m['d'] or not self.auto(t, m) else f"{m['i']}[field: UnityEngine.SerializeField]\n{m[0]}", new)
             if new != t:
                 f.write_text(new, encoding='utf-8')
