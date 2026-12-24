@@ -261,14 +261,14 @@ class Writer:
             c, error = b.check
             c = real(c)
             v, which = None, int(error == RANGE)
-            if which:
+            if which:                                       # without a length in it, no later use is known to make the same check
                 v = next((real(w.a[0]) for w in self.inside(c) if w.op == 'len'), None)
-                if v is None:
-                    continue
             elif c.op == 'cmp' and c.a[0] == 'ne' and any(isc(real(y), 0) for y in c.a[1:]):
                 v = next(real(y) for y in c.a[1:] if not isc(real(y), 0))
-                if v.op in ('new', 'newobj', 'newarr', 'box', 'text') or v.w != 64:
+                if v.op in ('new', 'newobj', 'newarr', 'box', 'text'):
                     continue
+                if v.w != 64:                               # a number asked in place of the object that is null when it is zero
+                    v = None
             if v is None or not repeated(b, v, which):
                 e = E('check', (c, error), 0)
                 e.block = b

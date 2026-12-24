@@ -849,3 +849,22 @@ class Lost(unittest.TestCase):
         self.lifter(('return', None), code, ()).nothing_lost()
         with self.assertRaises(Unknown):
             self.lifter(('return', None), code).nothing_lost()
+
+
+class Checks(unittest.TestCase):
+    """A check that was made on another value than the object it is about."""
+    def checked(self, c, error):
+        b = SimpleNamespace(index=0, check=(c, error), stmts=[], term=('return', None), within=())
+        w = il.Writer.__new__(il.Writer)
+        w.blocks, w.x = [b], SimpleNamespace(phis=[], targets=lambda b: [])
+        w.demands()
+        return [q.a[1] for q in b.stmts if q.op == 'check']
+
+    def test_null_asked_with_a_number(self):
+        # s = k == 0 ? null : "x", then s.Length: the compiler asks whether k is zero, and the length is not read
+        c = E('cmp', ('ne', E('param', 0, 32), const(0, 32)), 1)
+        self.assertEqual(self.checked(c, il.NULL), [il.NULL])
+
+    def test_an_index_against_a_known_length(self):
+        c = E('cmp', ('ult', E('param', 0, 32), const(4, 32)), 1)
+        self.assertEqual(self.checked(c, il.RANGE), [il.RANGE])
