@@ -6,13 +6,21 @@ rewritten, in the same number of bytes, as float[][]...[]. Nor does Unity save I
 generator takes for numbers of their own, and nothing of a field whose generic type is given a float[,]
 (as a 2022.3 build writes it): such fields are marked [NonSerialized]. So are fields that are never saved whatever
 their types, because the generator looks those types up first and fails when a build lacks their assembly.
+
+The generator takes [Serializable] as the sign that a class or struct is saved. A 2022.3 build also saves RectInt,
+SphericalHarmonicsL2 and fixed size buffers, which do not carry it, and saves no class or struct of the game's own whose
+namespace is System or below it: those types get the flag set or cleared (layouts.py gives the first ones their form).
 """
-import struct
+import re, struct
 
 ARRAY, SZARRAY = 0x14, 0x1D
 POINTER_SIZED = (0x18, 0x19)                                    # IntPtr, UIntPtr
 NOT_SERIALIZED = 0x80                                           # a bit of a field's flags
 STATIC_OR_READONLY = 0x10 | 0x20 | 0x40                         # static, initonly, literal
+SERIALIZABLE = 0x2000                                           # a bit of a type's flags
+SAVED_ENGINE_STRUCTS = {('UnityEngine', 'RectInt'), ('UnityEngine.Rendering', 'SphericalHarmonicsL2')}
+FIXED_BUFFER = re.compile(r'<.*>e__FixedBuffer')
+FRAMEWORK = re.compile(r'(mscorlib|netstandard|System(\..*)?|Mono\..*)\.dll|CommonLanguageRuntimeLibrary', re.I)
 # the columns of the metadata tables up to TypeSpec: 2/4 are fixed, 'S' 'G' 'B' heaps, int a table, str a coded index
 TABLES = {0: '2SGGG', 1: ('R', 'S', 'S'), 2: ('4', 'S', 'S', 'D', 4, 6), 3: (4,), 4: '2SB', 5: (6,), 6: ('4', '2', '2', 'S', 'B', 8), 7: (8,), 8: '22S', 9: (2, 'D'), 10: ('M', 'S', 'B'),
           11: ('2', 'C', 'B'), 12: ('A', 'T', 'B'), 13: ('F', 'B'), 14: ('2', 'P', 'B'), 15: ('2', '4', 2), 16: ('4', 4), 17: ('B',), 18: (2, 20), 19: (20,),
@@ -101,9 +109,10 @@ def never_saved(sig, flags, names):
     return sig[inside] in (ARRAY, SZARRAY) or sig[inside] == 0x15 and framework(inside) == 'List`1'
 
 
-def blobs(data, names=None):
+def blobs(data, names=None, types=None):
     """Where in the file the signatures of fields and type specifications are: [(start, length, where a field's flags are)].
-    `names`, a dict, is filled with the names of the types referred to."""
+    `names`, a dict, is filled with the names of the types referred to, and `types`, a list, with the types defined:
+    (where the flags are, namespace, name, the module's name)."""
     u2, u4 = lambda o: struct.unpack_from('<H', data, o)[0], lambda o: struct.unpack_from('<I', data, o)[0]
     pe = u4(0x3C)
     optional = pe + 24
@@ -152,10 +161,17 @@ def blobs(data, names=None):
         at = row + sum(widths[:column])
         start = strings + int.from_bytes(data[at:at + widths[column]], 'little')
         return bytes(data[start:data.index(b'\0', start)]).decode('utf-8', 'replace')
+    module = ''
     for t in sorted(rows):
         if t > 27:
             break
         widths = [width(c) for c in TABLES[t]]
+        if t == 0 and strings is not None:
+            module = text(at, 1, widths)
+        if t == 2 and types is not None and strings is not None:
+            for i in range(rows[t]):
+                row = at + i * sum(widths)
+                types.append((row, text(row, 2, widths), text(row, 1, widths), module))
         if t == 1 and names is not None and strings is not None:
             for i in range(rows[t]):
                 row = at + i * sum(widths)
@@ -171,16 +187,26 @@ def blobs(data, names=None):
 
 
 def saved_only(dll):
-    """The assembly's bytes with what Unity does not save made into what the generator leaves out."""
+    """The assembly's bytes with what Unity does not save made into what the generator leaves out, and the reverse."""
     out = bytearray(dll)
-    names = {}
-    for start, length, flags in blobs(dll, names):
+    names, types = {}, []
+    for start, length, flags in blobs(dll, names, types):
         sig = bytearray(dll[start:start + length])
         flatten(sig, 0 if flags is None else 1)
         out[start:start + length] = sig
         if flags is None:
             continue
-        generic_of_one = sig[1:2] == b'\x15' and sig != dll[start:start + length]        # Name<float[,]>: a build saves nothing of it
+        at = 1
+        while sig[at] in (0x1F, 0x20):
+            at = number(sig, at + 1)[1]
+        at += sig[at] == SZARRAY
+        generic_of_one = sig[at] == 0x15 and sig != dll[start:start + length]    # Name<float[,]>, [] of it too: nothing is saved
         if generic_of_one or pointer_sized(sig) or never_saved(dll[start:start + length], dll[flags], names):
             out[flags] |= NOT_SERIALIZED
+    for row, space, name, module in types:
+        value = struct.unpack_from('<I', dll, row)[0]
+        if (space, name) in SAVED_ENGINE_STRUCTS or FIXED_BUFFER.match(name):
+            struct.pack_into('<I', out, row, value | SERIALIZABLE)
+        elif (space == 'System' or space.startswith('System.')) and not FRAMEWORK.fullmatch(module):
+            struct.pack_into('<I', out, row, value & ~SERIALIZABLE)
     return bytes(out)

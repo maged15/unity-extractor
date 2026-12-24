@@ -4,24 +4,36 @@ from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import layouts, signatures  # noqa: E401,E402
+import layouts, project_text, signatures, unity_text  # noqa: E401,E402
 
 
-def assembly(fields, specs):
-    """The smallest .NET file that signatures can be read from: a Field and a TypeSpec table."""
+def assembly(fields, specs, types=(), module='Game.dll'):
+    """The smallest .NET file that signatures can be read from: a Field and a TypeSpec table, and for `types`,
+    [(flags, namespace, name)], the module's and the type definitions'."""
     blob, at = b'\0', []
     for s in fields + specs:
         at.append(len(blob))
         blob += bytes([len(s)]) + s
-    tables = struct.pack('<IBBBBQQ', 0, 2, 0, 0, 1, 1 << 4 | 1 << 27, 0) + struct.pack('<II', len(fields), len(specs))
-    tables += b''.join(struct.pack('<HHH', 6, 0, a) for a in at[:len(fields)]) + b''.join(struct.pack('<H', a) for a in at[len(fields):])
+    strings = bytearray(b'\0')
+
+    def word(s):
+        strings.extend(s.encode() + b'\0')
+        return len(strings) - len(s.encode()) - 1
+    rows = {0: [struct.pack('<HHHHH', 0, word(module), 0, 0, 0)] if types else [],
+            2: [struct.pack('<IHHHHH', flags, word(name), word(space), 0, 1, 1) for flags, space, name in types],
+            4: [struct.pack('<HHH', 6, 0, a) for a in at[:len(fields)]], 27: [struct.pack('<H', a) for a in at[len(fields):]]}
+    there = [t for t in rows if rows[t] or t in (4, 27)]
+    tables = struct.pack('<IBBBBQQ', 0, 2, 0, 0, 1, sum(1 << t for t in there), 0) + b''.join(struct.pack('<I', len(rows[t])) for t in there)
+    tables += b''.join(b''.join(rows[t]) for t in there)
     tables += bytes(-len(tables) % 4)
+    strings += bytes(-len(strings) % 4)
     version = b'v4.0.30319\0\0'
-    head = struct.pack('<IHHII', 0x424A5342, 1, 1, 0, len(version)) + version + struct.pack('<HH', 0, 2)
-    start = len(head) + 12 + 16
+    head = struct.pack('<IHHII', 0x424A5342, 1, 1, 0, len(version)) + version + struct.pack('<HH', 0, 3)
+    start = len(head) + 12 + 16 + 20
     head += struct.pack('<II', start, len(tables)) + b'#~\0\0'
     head += struct.pack('<II', start + len(tables), len(blob)) + b'#Blob\0\0\0'
-    metadata = head + tables + blob
+    head += struct.pack('<II', start + len(tables) + len(blob), len(strings)) + b'#Strings\0\0\0\0'
+    metadata = head + tables + blob + bytes(strings)
     cli = struct.pack('<IHHII', 72, 2, 5, 0x2000 + 72, len(metadata)) + bytes(56)
     body = cli + metadata
     optional = bytearray(224)
@@ -69,11 +81,48 @@ class ArraysOfSeveralDimensions(unittest.TestCase):
         self.assertEqual([saved(x) for x in (bytes([0x1D]) + array, bytes([0x1D]) + of(1, number_), MULTI, of(1, array), of(1, of(1, number_)), of(2, number_, number_))], [False] * 6)
         self.assertFalse(saved(number_, 0x16))                                # static
 
+    def test_an_array_of_a_generic_type_given_one_is_not_saved_either(self):
+        of = lambda inner: bytes([0x15, 0x12, 5, 1]) + inner
+        old = assembly([bytes([FIELD, 0x1D]) + of(MULTI), bytes([FIELD, 0x1D]) + of(bytes([R4])), bytes([FIELD]) + of(MULTI)], [])
+        new = signatures.saved_only(old)
+        self.assertEqual([new[row] & 0x80 for _, _, row in signatures.blobs(old)], [0x80, 0, 0x80])
+
     def test_an_element_that_is_an_array_itself(self):
         sig = bytearray([FIELD, 0x14, 0x14, R4, 2, 0, 0, 2, 0, 0])
         self.assertEqual(signatures.flatten(sig, 1), len(sig))
         self.assertNotIn(0x14, sig[1:])
         self.assertEqual(sig[-1], R4)
+
+
+class TypesThatAreSavedOrNot(unittest.TestCase):
+    def flags(self, types, module='Game.dll'):
+        old = assembly([], [], types, module)
+        found = []
+        signatures.blobs(old, types=found)
+        new = signatures.saved_only(old)
+        return [struct.unpack_from('<I', new, row)[0] & 0x2000 != 0 for row, *_ in found]
+
+    def test_engine_structs_and_fixed_buffers_are_saved_without_the_attribute(self):
+        types = [(0, 'UnityEngine', 'RectInt'), (0, 'UnityEngine.Rendering', 'SphericalHarmonicsL2'), (0, '', '<cells>e__FixedBuffer'),
+                 (0, 'Game', 'RectInt'), (0, 'UnityEngine', 'Ray'), (0x2000, 'Game', 'Plain')]
+        self.assertEqual(self.flags(types), [True, True, True, False, False, True])
+
+    def test_a_type_of_the_game_in_a_namespace_of_the_framework_is_not_saved(self):
+        types = [(0x2000, 'System', 'A'), (0x2000, 'System.Mine', 'B'), (0x2000, 'SystemX', 'C'), (0x2000, 'Game.System', 'D')]
+        self.assertEqual(self.flags(types), [False, False, True, True])
+        self.assertEqual(self.flags(types, 'mscorlib.dll'), [True] * 4)          # the framework's own are left alone
+
+
+class Completed(unittest.TestCase):
+    def test_what_the_library_leaves_empty_gets_the_form_unity_saves(self):
+        rows = [(0, 'MonoBehaviour', 'Base', 0), (1, 'RectInt', 'r', 0), (1, 'Hash128', 'h', 0), (1, '<b>e__FixedBuffer', 'b', 0),
+                (2, 'UInt16', 'FixedElementField', 0x4000), (1, 'RectInt', 'many', 0), (2, 'Array', 'Array', 0x4000), (3, 'int', 'size', 0), (3, 'RectInt', 'data', 0)]
+        got = layouts.completed(rows)
+        self.assertEqual([r[1:3] for r in got[2:6]], [('int', 'x'), ('int', 'y'), ('int', 'width'), ('int', 'height')])
+        at = got.index((1, 'vector', 'b', 0))
+        self.assertEqual(got[at + 1:at + 4], [(2, 'Array', 'Array', 0x4000), (3, 'int', 'size', 0), (3, 'UInt16', 'data', 0)])
+        self.assertEqual(sum(r[1] == 'UInt8' for r in got), 16)
+        self.assertEqual([r[0] for r in got[-8:]], [1, 2, 3, 3, 4, 4, 4, 4])          # the elements of a list are filled, not the list
 
 
 class Names(unittest.TestCase):
@@ -93,6 +142,20 @@ class Names(unittest.TestCase):
         with mock.patch.dict(sys.modules, {'TypeTreeGeneratorAPI.TypeTreeGenerator': native}):
             got = layouts.ShippedLayouts.get_nodes(types.SimpleNamespace(ptr=None), 'Spiel.dll', 'Игра.Танк')
         self.assertEqual((asked, got), ([('Spiel.dll', 'Игра.Танк')], [('Данные', '速度', 0, 4)]))
+
+
+class Written(unittest.TestCase):
+    def test_a_character_beyond_the_first_plane_is_one_escape(self):
+        for name in ('Box \U0001F600', '\U00020BB7\u540d', 'a\\ud83d \u00e9'):
+            written = unity_text.text(name)
+            self.assertNotRegex(written, r'(?<!\\)\\ud[89ab]')
+            self.assertEqual(project_text.unquote(written), name)
+        self.assertEqual(unity_text.text('\U0001F600'), '"\\U0001F600"')
+
+    def test_a_hash_is_one_word(self):
+        node = unity_text.Node('Hash128', 'h', 1, [unity_text.Node('UInt8', f'bytes[{i}]', 1, []) for i in range(16)])
+        value = {f'bytes[{i}]': i for i in range(16)}
+        self.assertEqual(unity_text.field_text(node, value, None), '  h:\n    serializedVersion: 2\n    Hash: 000102030405060708090a0b0c0d0e0f\n')
 
 
 if __name__ == '__main__':

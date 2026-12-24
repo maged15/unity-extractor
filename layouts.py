@@ -3,8 +3,11 @@
 TypeTreeGeneratorAPI builds a class's layout from the game's assemblies, with four mistakes that make
 UnityPy misread real objects, or nothing at all:
   - its wrapper sends and reads names as ASCII, so a class or field in another script fails;
-  - a float[,] field is laid out as a float and an IntPtr as a type of its own, though Unity saves neither
-    (signatures.py takes them out of the assemblies before the library reads them);
+  - a float[,] field is laid out as a float and an IntPtr as a type of its own, though Unity saves neither, and a
+    RectInt or a fixed size buffer is left out, though Unity saves both (signatures.py settles that in the assemblies
+    before the library reads them);
+  - RectInt, SphericalHarmonicsL2 and Hash128 then come without their contents, and a fixed size buffer in the form of
+    the C# compiler rather than as the array Unity writes;
   - a string[] / List<string> field is typed "string" instead of a vector, so the reader takes the
     array for one string and loses everything after it (WeaponAudio, Rewired joystick maps, ...);
   - m_Enabled is not marked aligned, though the data pads it to 4 bytes, so m_Script reads three
@@ -12,7 +15,7 @@ UnityPy misread real objects, or nothing at all:
 The nodes are fixed before UnityPy builds its tree: its C reader copies the flags at construction, so
 changing a finished node does nothing.
 """
-import ctypes, os, struct, sys
+import ctypes, os, re, struct, sys
 
 import signatures
 from UnityPy.helpers.TypeTreeGenerator import TypeTreeGenerator
@@ -22,6 +25,27 @@ ALIGN = 0x4000
 # The library is a .NET one, and workers are forked with it loaded. A child has no background garbage collector thread, and
 # one that then makes a layout can wait for it for ever; read when the library starts, so it is set before that.
 os.environ.setdefault('DOTNET_gcConcurrent', '0')
+
+CONTENTS = {'RectInt': [('int', n) for n in ('x', 'y', 'width', 'height')], 'Hash128': [('UInt8', f'bytes[{i}]') for i in range(16)],
+            'SphericalHarmonicsL2': [('float', f'sh[{i:2}]') for i in range(27)]}
+BUFFER = re.compile(r'<.*>e__FixedBuffer')
+
+
+def completed(rows):
+    """[(level, type, name, flag)] of a layout, with what the library leaves empty or in the compiler's form made as Unity saves it."""
+    out, i = [], 0
+    while i < len(rows):
+        level, kind, name, flag = rows[i]
+        leaf = i + 1 == len(rows) or rows[i + 1][0] <= level
+        if BUFFER.match(kind) and not leaf:                      # a struct with one element: saved as an array of it
+            out += [(level, 'vector', name, flag), (level + 1, 'Array', 'Array', ALIGN), (level + 2, 'int', 'size', 0), (level + 2, rows[i + 1][1], 'data', 0)]
+            i += 2
+            continue
+        out.append(rows[i])
+        if leaf and kind in CONTENTS:
+            out += [(level + 1, t, n, 0) for t, n in CONTENTS[kind]]
+        i += 1
+    return out
 
 
 class ShippedLayouts(TypeTreeGenerator):
@@ -56,8 +80,8 @@ class ShippedLayouts(TypeTreeGenerator):
                 if kind == 'string' and i + 3 < len(raw) and raw[i + 1].m_Name == 'Array' \
                         and raw[i + 3].m_Name == 'data' and raw[i + 3].m_Type == 'string':
                     kind = 'vector'
-                nodes.append(TypeTreeNode(n.m_Level, kind, n.m_Name, 0, 0, m_MetaFlag=flag))
-            self.cache[key] = TypeTreeNode.from_list(nodes)
+                nodes.append((n.m_Level, kind, n.m_Name, flag))
+            self.cache[key] = TypeTreeNode.from_list([TypeTreeNode(level, kind, name, 0, 0, m_MetaFlag=flag) for level, kind, name, flag in completed(nodes)])
         return self.cache[key]
 
 

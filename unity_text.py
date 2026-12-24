@@ -6,7 +6,7 @@ editor-only: it is left out and Unity fills in its default, rather than being gi
 Data is written losslessly: textures and meshes as the shipped bytes, floats in shortest form that
 reads back to the same bits.
 """
-import collections, functools, json, math, struct
+import collections, functools, json, math, re, struct
 
 import broken
 from UnityPy.helpers import Tpk
@@ -19,6 +19,8 @@ INTS = {'bool': '?', 'char': 'b', 'UInt8': 'B', 'SInt8': 'b', 'UInt16': 'H', 'SI
 FLOATS = {'float', 'double'}
 FLOW = {'Vector2f', 'Vector3f', 'Vector4f', 'Quaternionf', 'float2', 'float3', 'float4', 'ColorRGBA', 'Vector2Int',
         'Vector3Int', 'Vector2', 'Vector3', 'Vector4', 'Quaternion', 'Color', 'int2_storage', 'int3_storage'}
+
+ASTRAL = re.compile('([\U00010000-\U0010FFFF])')
 
 SEQUENCE_MAPS = {'m_TexEnvs', 'm_Ints', 'm_Floats', 'm_Colors'}      # material properties: "- _MainTex: {...}"
 
@@ -125,7 +127,10 @@ def text(s):
         return ''
     plain = all(c.isalnum() or c in '_./()- ' for c in s) and s[0] not in '- .' and s[-1] != ' ' and s.isascii() \
         and not s[0].isdigit() and s.lower() not in ('null', 'true', 'false', 'yes', 'no', 'on', 'off', 'y', 'n', 'nan')
-    return s if plain else json.dumps(s, ensure_ascii=True)
+    if plain:
+        return s
+    # Unity reads a character beyond the BMP as one \U escape; as the two surrogates of JSON, it drops the whole string
+    return '"' + ''.join('\\U%08X' % ord(p) if i % 2 else json.dumps(p, ensure_ascii=True)[1:-1] for i, p in enumerate(ASTRAL.split(s))) + '"'
 
 
 def guid_text(v):
@@ -148,6 +153,8 @@ class Emitter:
         el = n.array
         if n.type == 'GUID' and (isinstance(v, str) or 'data[0]' in v):      # a script may have a GUID class of its own
             return guid_text(v)
+        if n.type == 'Hash128' and 'bytes[0]' in v:                     # the editor writes it as one word, not as its bytes
+            return None
         if n.type == 'string' or (el is not None and el.type == 'char' and isinstance(v, (str, bytes))):
             return text(v)
         if n.type in INTS or n.type in FLOATS:
@@ -238,6 +245,10 @@ class Emitter:
             self.out[at] = f'{" " * indent}- ' + self.out[at][indent + 2:]
 
     def members(self, indent, n, v):
+        if n.type == 'Hash128' and 'bytes[0]' in v:
+            self.put(indent, 'serializedVersion', '2')
+            self.put(indent, 'Hash', bytes(v[f'bytes[{i}]'] for i in range(16)).hex())
+            return
         if n.version > 1:
             self.put(indent, 'serializedVersion', str(n.version))
         if n.type == 'pair' and isinstance(v, (tuple, list)):
