@@ -87,12 +87,12 @@ def stamp_of_editor(data):
     return f'{data} {s.st_size} {s.st_mtime_ns}'
 
 
-def build(case, work, data, jobs):
+def build(case, work, data, jobs, keep=False):
     """case/{Lib,T}.cs -> original DLLs, GameAssembly.so and global-metadata.dat."""
     sources = [p for p in (case / 'Lib.cs', case / 'T.cs') if p.exists()]
     out = work / 'cases' / case.name
     stamp = digest_of(*sources, HERE / 'run.py') + ' ' + stamp_of_editor(data)
-    if (out / 'stamp').exists() and (out / 'stamp').read_text() == stamp:
+    if not keep and (out / 'stamp').exists() and (out / 'stamp').read_text() == stamp:
         return out
     for tool in ('clang', 'clang++', 'strip', 'dotnet'):
         if not shutil.which(tool):
@@ -127,9 +127,10 @@ def build(case, work, data, jobs):
     # never run, only read: what the engine would supply stays unresolved
     call(['clang++', '-shared', '-o', out / 'full.so', *objects, '-Wl,--gc-sections', '-Wl,--unresolved-symbols=ignore-all', '-lpthread', '-ldl', '-lrt'])
     call(['strip', '--strip-all', '-o', out / 'GameAssembly.so', out / 'full.so'])
-    (out / 'full.so').unlink()
-    for d in ('il', 'obj', 'cpp'):
-        shutil.rmtree(out / d)
+    if not keep:
+        (out / 'full.so').unlink()
+        for d in ('il', 'obj', 'cpp'):
+            shutil.rmtree(out / d)
     (out / 'stamp').write_text(stamp)
     return out
 
@@ -310,7 +311,8 @@ def main():
     common.add_argument('--jobs', type=int, default=4)
     top = argparse.ArgumentParser(description=__doc__)
     sub = top.add_subparsers(dest='command', required=True)
-    sub.add_parser('build', parents=[common], help='only compile the cases with Il2Cpp')
+    p = sub.add_parser('build', parents=[common], help='only compile the cases with Il2Cpp')
+    p.add_argument('--keep', action='store_true', help='build anew and leave the generated C++ and the binary with symbols (full.so)')
     for name, text in (('recover', 'build and recover'), ('run', 'build, recover and compare behaviour')):
         p = sub.add_parser(name, parents=[common], help=text)
         p.add_argument('--tool', type=Path, default=HERE.parents[1], help='folder of the version to test (default: this one)')
@@ -332,7 +334,7 @@ def main():
             return check(a)
         data = editor(a.editor)
         for case in cases(a.case):
-            built = build(case, a.work, data, a.jobs)
+            built = build(case, a.work, data, a.jobs, getattr(a, 'keep', False))
             print(built if a.command == 'build' else recover(built, a.tool, a.jobs))
         return 0
     except Failed as e:

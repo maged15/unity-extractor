@@ -63,7 +63,11 @@ stub is counted as not recovered (`--strict` fails on it). The editor is searche
 `check` needs only `dotnet`: it shows that the comparison itself still reports each kind of change in `fooled/T.cs`.
 
 A new case is a folder with `T.cs` and, if it needs a second assembly, `Lib.cs`; `T.cs` puts whatever it tests behind
-static methods `M0000`, `M0001`, ... of `T` that take one `int`. `diff` also takes two recovered DLLs or folders of them.
+static methods `M0000`, `M0001`, ... of `T` that take one `int`. `diff` also takes two recovered DLLs or folders of them. `build --keep`
+leaves the generated C++ and a binary with symbols, to see that a case really compiles to what it is meant to test.
+
+The original that runs is the C# source, not the Il2Cpp build. Where Il2Cpp itself behaves otherwise, a difference is not
+the tool's: it writes a NaN literal as the positive NaN, so a case takes NaN from its bits (`Int64BitsToDouble`).
 
 ## Rules of this project
 
