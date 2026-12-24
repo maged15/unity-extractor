@@ -115,6 +115,12 @@ def main():
     r = subprocess.run([str(app / f'bundled/d3dasm/d3dasm{exe}'), str(work / 'ret.dxbc'), '--emit', 'hlsl', '-o', str(work / 'ret.hlsl')], capture_output=True, text=True, timeout=120)
     check('shader decompiler', r.returncode == 0 and 'main(' in (work / 'ret.hlsl').read_text(), r.stdout + r.stderr)
 
+    sys.path[:0] = [str(app / 'shader_rebuild'), str(app / 'tests')]
+    import dxil, dxil_samples, unity_shader  # noqa: E401
+    given = os.environ.pop('DXIL_SPIRV', None)
+    names = unity_shader.Parameters(buffers_srv={'_In': 0}, uavs={'_Out': 0})
+    check('Direct3D 12 shader reader', app in (dxil.library_path() or Path()).parents and 'WaveActiveSum(' in dxil.Dxil(dxil_samples.COMPUTE, names).finish(), given)
+
     small_game(work / 'game')
     out = work / 'project'
     r = start(release, 'recover', work / 'game', out)

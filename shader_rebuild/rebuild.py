@@ -323,7 +323,7 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
                 unused = []
                 first = True
                 translated, fallback = linked(plan) if is_translated(plan) else ({}, {})
-                for stage, variants in plan.stages.items():
+                for stage, variants in sorted(plan.stages.items(), key=lambda s: s[0] == 'progVertex'):       # last: with `use_dxc` on Vulkan its macro is there in every stage
                     inner.append(f'#{"if" if first else "elif"} defined({sl.STAGE_MACRO[stage]})')
                     first = False
                     chosen = {}

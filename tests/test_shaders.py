@@ -3,8 +3,8 @@ import base64, collections, struct, sys, tempfile, types, unittest, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path[:0] = [str(ROOT), str(ROOT / 'shader_rebuild')]
-import bits, cross, naming, plan, rebuild, rebuild_compute, shaderlab, smolv, spirv, unity_shader as us  # noqa: E401,E402
+sys.path[:0] = [str(ROOT), str(ROOT / 'shader_rebuild'), str(ROOT / 'tests')]
+import bits, cross, dxil, dxil_samples, naming, plan, rebuild, rebuild_compute, shaderlab, smolv, spirv, unity_shader as us  # noqa: E401,E402
 import gl_depth
 
 GLSL = '''#ifdef VERTEX
@@ -78,6 +78,76 @@ class Direct3D12(unittest.TestCase):
         self.assertEqual(us._program_dxbc(b'head' + plain + b'tail'), plain)
         with self.assertRaisesRegex(rebuild.RebuildError, 'DXIL'):
             rebuild.decompile(us._program_dxbc(b'head' + container(b'ISG1', b'DXIL')), 'unused')
+        self.assertEqual([dxil.is_dxil(x) for x in (plain, container(b'ISG1', b'DXIL'), dxil_samples.PIXEL)], [False, True, True])
+
+    @unittest.skipUnless(dxil.library_path(), 'needs dxil-spirv')
+    def test_a_pixel_program_comes_back_with_names_and_exact_constants(self):
+        tones = constants(112, _Before=(0, 2), _Tones=(32, 4), _After=(96, 0, 1))
+        program = dxil.Dxil(dxil_samples.PIXEL, us.Parameters(buffers={'Look': tones}, bindings={'Look': 0}, textures={'_MainTex': {'index': 0, 'sampler': 0, 'dim': 2, 'multisampled': False}}))
+        text = program.finish()
+        for part in ('_MainTex.Sample(sampler_MainTex, ', '_Tones[n', 'QuadReadAcrossX(in_TEXCOORD0.x)', ': SV_IsFrontFace;', '_Look_at((0u - n', ' + 1).x'):      # `_Tones[i - 1]` is compiled as a register of `_Before`
+            self.assertIn(part, text)
+        self.assertNotIn('_Before[n', text)
+        self.assertEqual(program.needs, {'quadshuffle'})
+
+    @unittest.skipUnless(dxil.library_path(), 'needs dxil-spirv')
+    def test_a_hull_program_keeps_settings_the_library_drops(self):
+        hull = dxil.Dxil(dxil_samples.HULL, us.Parameters())
+        self.assertEqual((hull.tess, hull.points), ({'shape': 'triangles', 'spacing': 'pow2', 'winding': 'cw', 'most': '16.0'}, 3))
+
+    @unittest.skipUnless(dxil.library_path(), 'needs dxil-spirv')
+    def test_a_compute_program_with_wave_operations(self):
+        program = dxil.Dxil(dxil_samples.COMPUTE, us.Parameters(buffers_srv={'_In': 0}, uavs={'_Out': 0}))
+        text = program.finish()
+        for part in ('RWStructuredBuffer<u0_item> _Out', 'WaveActiveSum(', 'WavePrefixSum(', 'WaveActiveAnyTrue(', '[numthreads(64, 1, 1)]'):
+            self.assertIn(part, text)
+        self.assertEqual(program.needs, {'wavemath', 'wavevote'})
+
+
+def constants(size, **fields):
+    """Unity's record of a constant buffer named Look: {field: (offset, elements, components, columns of a matrix)}."""
+    params = {}
+    for name, (offset, count, *more) in fields.items():
+        columns = more[1] if len(more) > 1 else 0
+        params[name] = us.Param(name, offset, 'float', more[0] if columns else 1, columns or (more[0] if more else 4), count, bool(columns))
+    return us.ConstantBuffer('Look', size, params)
+
+
+class ComputedConstants(unittest.TestCase):
+    """Which field a constant at a computed place belongs to: the number beside the index does not prove it."""
+    def read(self, look, *reads):
+        body = f'cbuffer cb0_buffer : register(b0)\n{{\n    float4 cb0[{look.size // 16}];\n}};\n' + ''.join(f'x = {r};\n' for r in reads)
+        text, _ = naming.name_program(body, us.Parameters(buffers={'Look': look}, bindings={'Look': 0}))
+        return [line[4:-1].strip('()') for line in text.splitlines() if line.startswith('x = ')], text
+
+    def test_only_a_certain_field_is_named(self):
+        look = constants(176, _A=(0, 4), _One=(64, 0), _B=(80, 4), _Last=(144, 0))
+        got, text = self.read(look, 'cb0[i].x', 'cb0[i + 5].x', 'cb0[i + 7].x', 'cb0[i + 4].x', 'cb0[i + 3].x', 'cb0[(0u - i) + 3].x', 'cb0[(0u - i) + 8].x')
+        self.assertEqual(got, ['_A[i].x', '_B[i].x', '_B[i + 2].x', '_Look_at(i + 4).x', '_Look_at(i + 3).x', '_A[(0u - i) + 3].x', '_Look_at((0u - i) + 8).x'])
+        self.assertIn('if (i == 4u) return _One.xyzw;', text)
+
+    def test_a_matrix_is_not_taken_for_the_array_behind_it(self):
+        look = constants(128, _M=(0, 0, 4, 4), _A=(64, 4))
+        got, text = self.read(look, 'cb0[i + 3].y')
+        self.assertEqual(got, ['_Look_at(i + 3).y'])
+        self.assertIn('return float4(_M._m03, _M._m13, _M._m23, _M._m33);', text)
+
+    def test_what_shares_the_last_register_of_an_array_is_read_too(self):
+        look = constants(48, _A=(0, 2, 1), _Packed=(20, 0, 2), _B=(32, 1, 4))
+        _, text = self.read(look, 'cb0[i + 1].y')
+        self.assertIn('if (i == 1u) return float4(_A[1], _Packed.x, _Packed.y, ', text)
+
+    def test_an_array_of_matrices_keeps_its_element(self):
+        look = constants(192, _Ms=(0, 3, 4, 4))
+        got, _ = self.read(look, 'cb0[(i * 4) + 2].xyz', 'cb0[(i * 4) + 5].x')
+        self.assertEqual(got, ['_Ms[i]._m02_m12_m22', '_Ms[i + 1]._m01'])
+
+
+class InterfaceArrays(unittest.TestCase):
+    def test_an_array_between_stages_is_taken_apart(self):
+        ports = cross.spread([cross.Port('in_TEXCOORD2', 'TEXCOORD2', cross.T('float', 2, (3,)), 'centroid')])
+        self.assertEqual([(p.name, p.semantic, p.t.dims, p.how) for p in ports], [(f'in_TEXCOORD2[{k}]', f'TEXCOORD{k + 2}', (), 'centroid') for k in range(3)])
+        self.assertEqual([cross.of_point(n, 'id') for n in ('a', 'a[2]')], ['a[id]', 'a[id][2]'])
 
 
 GEOMETRY = '''#ifdef VERTEX
