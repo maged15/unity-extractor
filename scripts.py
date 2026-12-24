@@ -83,6 +83,18 @@ QUOTED = re.compile(r'//[^\n]*|/\*.*?\*/|@"(?:""|[^"])*"|"(?:\\.|[^"\\\n])*"|\'(
 TABLE_FROM = (2022, 3)         # the Unity version whose packages package_scripts.json was made from
 
 
+def file_names(folder, names):
+    """Gives files and folders back the names that the decompiler wrote with '-' for such a character."""
+    dashed = collections.defaultdict(set)
+    for written, name in names.items():
+        dashed[re.sub(r'_[0-9A-F]{4}', '-', written)].add(name)
+    for path in sorted(folder.rglob('*'), key=lambda p: -len(p.parts)):          # the contents before their folder
+        stem, suffix = (path.name[:-3], '.cs') if path.name.endswith('.cs') else (path.name, '')
+        new = '.'.join(next(iter(dashed[x])) if len(dashed.get(x, ())) == 1 else x for x in stem.split('.')) + suffix
+        if new != path.name and not path.with_name(new).exists():
+            path.rename(path.with_name(new))
+
+
 def escaped_names(data):
     """{what the decompiler writes: the name} for the names in an assembly that hold a character C# allows in a name and
     the decompiler does not know to: combining marks, as in a decomposed é or in Indic scripts, and their like."""
@@ -195,6 +207,7 @@ class Scripts:
                 new = written.sub(lambda m: names[m[1]], t)
                 if new != t:
                     f.write_text(new, encoding='utf-8')
+            file_names(folder, names)
         notes = restore_burst.restore(folder)
         for pattern in GENERATED:
             for p in folder.glob(pattern):
