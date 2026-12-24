@@ -2026,7 +2026,7 @@ class Recovery:
             from x64 import X64 as Machine
         else:
             Machine = None                                  # declarations only
-        self.machine, self.lifted, self.makers, self.fields = Machine, {}, {}, {}
+        self.machine, self.lifted, self.makers, self.fields, self.heirs = Machine, {}, {}, {}, None
         self.good, self.bad, self.reasons = 0, {}, collections.Counter()
         self.border, self.unclear = Border(self), {}
 
@@ -2162,21 +2162,58 @@ class Recovery:
         return sorted(rows)
 
     def returns_field(self, k, f):
-        """True when a method does nothing but return a field of its object."""
+        """True when a method does nothing but return a field of its object: all of it, as what it is, and never anything else."""
+        d = self.m.methods[k]
+        if not self.same(self.p.type(self.m.fields[f].type), self.p.type(d.returns)) or self.overridable(k):
+            return False
         try:
             x = self.lift(k)
         except Unknown:
             return False
-        e = self.result(x)
+        dropped = []
+        e = self.result(x, dropped)
+        t = self.p.type(self.m.fields[f].type)
+        if self.s.simple(t) and any(w < 8 * self.s.measure(t)[0] for w in (*dropped, *([e.w] if e is not None and e.op in ('load', 'part') else ()))):
+            return False                                                # only some of its bits
         if e is not None and e.op == 'make':                          # a large struct, copied piece by piece
             rows = [(p, real(v)) for p, v in e.a[1]]
             return all(sum(leaf[2][:len(p)] == p for p, _ in rows) == 1 for leaf in self.s.leaves(e.a[0])) and all(v.op == 'load' and v.a[0] in ('obj', 'ref', 'statics') and (v.a[0] == 'statics' or real(v.a[1]).op == 'param') and v.a[3][:1] and v.a[3][0][0] == f and v.a[3][1:] == p for p, v in rows)
         return e is not None and (e.op == 'load' and (e.a[0] in ('obj', 'ref') and real(e.a[1]).op == 'param' or e.a[0] == 'statics') and [p[0] for p in e.a[3]] == [f]
                                   or e.op == 'part' and real(e.a[0]).op == 'param' and [p[0] for p in e.a[1]] == [f])
 
+    def same(self, give, take):
+        """True when what is declared as `give` is, unchanged, a value of the type `take`."""
+        give, take = self.s.regular(give), self.s.regular(take)
+        return give == take or self.s.reference(give) and self.s.reference(take) and self.s.derives(give, take)
+
+    def overridable(self, k):
+        """True when a call of this method through an object may run another one."""
+        d = self.m.methods[k]
+        if not d.flags & 0x40 or d.flags & 0x20 or self.m.types[d.declaring].flags & 0x100:
+            return False
+        if self.heirs is None:
+            self.heirs = collections.defaultdict(list)
+            for i in range(len(self.m.types)):
+                up = self.p.type(self.m.types[i].parent) if self.m.types[i].parent >= 0 else None
+                if up is not None and up.kind in ('def', 'inst'):
+                    self.heirs[up.index].append(i)
+        name, todo, seen = self.m.string(d.name), [d.declaring], set()
+        while todo:
+            for i in self.heirs.get(todo.pop(), ()):
+                if i in seen:
+                    continue
+                seen.add(i)
+                todo.append(i)
+                t = self.m.types[i]
+                for q in (self.m.methods[n] for n in range(t.methodStart, t.methodStart + t.methodCount)):
+                    if q.flags & 0x40 and not q.flags & 0x100 and self.m.string(q.name) == name and q.parameterCount == d.parameterCount:
+                        return True
+        return False
+
     @staticmethod
-    def result(x):
-        """What a method returns that goes straight to its end and changes nothing on the way."""
+    def result(x, dropped=None):
+        """What a method returns that goes straight to its end and changes nothing on the way. The widths of the
+        conversions taken off it are added to `dropped`."""
         b, kept, parts = x.blocks[0], {}, {}
         for _ in range(8):
             for q in b.stmts:
@@ -2195,17 +2232,23 @@ class Recovery:
         elif kept or parts:
             return None
         while e is not None and e.op in ('zx', 'sx', 'tr'):
+            if dropped is not None:
+                dropped.append(e.w)
             e = real(e.a[0])
         return e
 
     def sets_field(self, k, f):
-        """True when a method does nothing but keep its argument in a field."""
+        """True when a method does nothing but keep its argument in a field, the whole of it."""
+        d = self.m.methods[k]
+        given = self.p.type(self.m.params[d.parameterStart].type)
+        if not self.same(self.p.type(self.m.fields[f].type), given) or not self.same(given, self.p.type(self.m.fields[f].type)) or self.overridable(k):
+            return False
         try:
             x = self.lift(k)
         except Unknown:
             return False
         rows = [q for q in x.blocks[0].stmts if q.op != 'load'] if len(x.reached) == 1 else ()
-        return len(rows) == 1 and rows[0].op == 'store' and rows[0].a[0] in ('obj', 'ref') and real(rows[0].a[1]).op == 'param' and real(rows[0].a[1]).a == 0 and [p[0] for p in rows[0].a[3]] == [f] and real(rows[0].a[4]).op == 'param'
+        return len(rows) == 1 and rows[0].op == 'store' and rows[0].a[0] in ('obj', 'ref') and real(rows[0].a[1]).op == 'param' and real(rows[0].a[1]).a == 0 and [p[0] for p in rows[0].a[3]] == [f] and real(rows[0].a[4]).op == 'param' and real(rows[0].a[4]).a == 1
 
     def ignores(self, k, i):
         """True when a method does not look at one of its arguments."""
