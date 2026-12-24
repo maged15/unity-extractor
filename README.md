@@ -123,7 +123,7 @@ ignore rule like `*~` leaves these folders out.
 - **A small released Il2Cpp game** (Unity 2020.3, Universal Render Pipeline, Windows x64, Addressables) comes back as a whole
   project in 75 seconds: scenes, prefabs, sounds, all 29 of its shaders and its own code as C# source. **It was opened and
   built in Unity 2022.3, not in the 2020.3 it was made with, and nobody has played the result yet.**
-- **A small released Mono game** (Unity 2019.4, Built-in Render Pipeline, Windows x64) was recovered, opened and built in Unity
+- **A small released Mono game** (Unity 2019.4, Built-in Render Pipeline, Linux x64) was recovered, opened and built in Unity
   2022.3 without errors or missing scripts, and compared object by object with the shipped game. Most differences come from the
   newer Unity version; the mistakes found that way are fixed since. Its shaders come back as property lists only, and nobody
   has played the build yet
