@@ -129,8 +129,13 @@ ignore rule like `*~` leaves these folders out.
 - **A small released Mono game** (Unity 2019.4, Built-in Render Pipeline, Linux x64) was recovered, opened and built in Unity
   2022.3 without errors or missing scripts, and compared object by object with the shipped game. Most differences come from the
   newer Unity version; the mistakes found that way are fixed since. All 47 of its
-  shaders and 12 compute shaders come back as code and compile without an error, but were not drawn beside the originals, and
-  nobody has played the build yet
+  shaders and 12 compute shaders come back as code and compile without an error. **The same script then played the original
+  and the rebuilt game side by side**, both on Linux with Vulkan: menu, making a world, walking, chopping, mining, crafting,
+  building, eating and a fight. The world was the same, object for object, and up to the fight everything the script recorded
+  went the same way, hit by hit, with positions a few centimetres apart; pictures without moving parts in them look the same.
+  In the fight the two drift apart. One thing had to be set aside for that: Unity 2022.3 ignores a script that moves an
+  interpolated physics object in the frame it is made in, so what the game drops lands in the wrong place, and the report now
+  warns of it. On OpenGL its picture is wrong. Multiplayer, saving and longer play were not tried
 
 The three-way update was tried on a small game made for it, in two versions and with edits of every kind in between; the
 result was opened and built in Unity and compared with the real newer version. Editing in place was used to bring the
