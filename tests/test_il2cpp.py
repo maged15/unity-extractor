@@ -13,6 +13,7 @@ import native  # noqa: E402
 import program  # noqa: E402
 import x64  # noqa: E402
 from machine import E, Block, binary, const  # noqa: E402
+from program import prim  # noqa: E402
 from shapes import BYTES, Shapes, Type, Unknown  # noqa: E402
 
 BASE = 0x10000
@@ -935,3 +936,50 @@ class Vacated(unittest.TestCase):
 
     def test_not_once_it_has_another_use(self):
         self.assertEqual(self.spilled({-48: (0, 3)}), 1)
+
+
+class Accessors(unittest.TestCase):
+    """A public accessor stands in for a hidden field only when it is that field."""
+    VIRTUAL, FINAL, NEWSLOT = 0x40, 0x20, 0x100
+
+    def recovery(self, returns='int', conversion=None, flags=0, heir=None, sealed=0, stored=1):
+        types = {1: prim('int'), 2: prim(returns)}
+        method = lambda flags, declaring: SimpleNamespace(flags=flags, declaring=declaring, returns=2, name=7, parameterCount=1, parameterStart=0)
+        methods = [method(flags, 0), method(heir or 0, 1)]
+        r = il.Recovery.__new__(il.Recovery)
+        r.p = SimpleNamespace(type=lambda i: types.get(i, Type('def', 'C', 0) if i == 0 else None))
+        r.m = SimpleNamespace(methods=methods, fields=[SimpleNamespace(type=1)], params=[SimpleNamespace(type=2)], string=lambda n: 'Value',
+                              types=[SimpleNamespace(flags=sealed, parent=-1, methodStart=0, methodCount=1),
+                                     SimpleNamespace(flags=0, parent=0, methodStart=1, methodCount=1 if heir is not None else 0)])
+        r.s, r.heirs = Shapes.__new__(Shapes), None
+        r.s.p = SimpleNamespace(w=8)
+        this = E('param', 0, 64)
+        load = E('load', ('obj', this, None, ((0, Type('def', 'C', 0)),)), 32)
+        if conversion:
+            load = E('zx', (E('tr', (load,), conversion),), 32)
+        keep = E('store', ('obj', this, None, ((0, Type('def', 'C', 0)),), E('param', stored, 32)), 0)
+        r.lift = lambda k: SimpleNamespace(blocks=[SimpleNamespace(stmts=[keep] if k == 'set' else [], term=('return', load))], reached={0})
+        return r
+
+    def test_the_field_itself(self):
+        self.assertTrue(self.recovery().returns_field(0, 0))
+
+    def test_another_type(self):
+        self.assertFalse(self.recovery(returns='byte').returns_field(0, 0))
+
+    def test_part_of_the_bits(self):
+        self.assertFalse(self.recovery(conversion=16).returns_field(0, 0))
+
+    def test_overridden(self):
+        v = self.VIRTUAL
+        self.assertFalse(self.recovery(flags=v | self.NEWSLOT, heir=v).returns_field(0, 0))
+        self.assertTrue(self.recovery(flags=v | self.NEWSLOT, heir=v | self.NEWSLOT).returns_field(0, 0))
+        self.assertTrue(self.recovery(flags=v | self.NEWSLOT).returns_field(0, 0))
+        self.assertTrue(self.recovery(flags=v | self.FINAL, heir=v).returns_field(0, 0))
+
+    def test_a_setter_keeps_its_argument(self):
+        for stored, expected in ((1, True), (0, False)):
+            r = self.recovery(stored=stored)
+            lift_ = r.lift
+            r.lift = lambda k: lift_('set')
+            self.assertEqual(r.sets_field(0, 0), expected)
