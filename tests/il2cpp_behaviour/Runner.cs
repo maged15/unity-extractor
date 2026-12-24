@@ -19,42 +19,53 @@ class Side : AssemblyLoadContext
 static class Compare
 {
     const BindingFlags Statics = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
-    [ThreadStatic] static bool stubbed;
+    [ThreadStatic] static bool stubbed, cut;
 
     // Every value with its type, so that a boxed int and a boxed long differ; references are numbered, so that shared objects show
     static void Show(StringBuilder s, object o, Dictionary<object, int> seen, int depth)
     {
-        if (s.Length > 100000) return;
+        if (s.Length > 4000000 || depth > 500) { cut = true; return; }   // what is left out cannot be called equal
         if (o == null) { s.Append("null"); return; }
         var t = o.GetType();
         s.Append(t).Append(':');
         if (o is float f) s.Append(BitConverter.SingleToInt32Bits(f).ToString("x8"));
         else if (o is double d) s.Append(BitConverter.DoubleToInt64Bits(d).ToString("x16"));
-        else if (o is string || o is StringBuilder || o is Type || o is decimal || t.IsPrimitive) s.Append(Regex.Escape(Convert.ToString(o, System.Globalization.CultureInfo.InvariantCulture)));
+        else if (o is decimal m) s.Append(string.Join(",", decimal.GetBits(m)));   // -0 and the scale
+        else if (o is string || o is StringBuilder || o is Type || t.IsPrimitive) s.Append(Regex.Escape(Convert.ToString(o, System.Globalization.CultureInfo.InvariantCulture)));
         else if (t.IsEnum) s.Append(Convert.ChangeType(o, Enum.GetUnderlyingType(t)));
         else
         {
             if (!t.IsValueType) { if (seen.TryGetValue(o, out var at)) { s.Append('@').Append(at); return; } seen[o] = seen.Count; }
-            if (depth > 12) { s.Append("..."); return; }
+            if (o is Array grid && grid.Rank > 1) for (int i = 0; i < grid.Rank; i++) s.Append(grid.GetLength(i)).Append('x');
             if (o is Delegate g) foreach (var one in g.GetInvocationList()) { s.Append(one.Method.DeclaringType).Append('.').Append(one.Method.Name).Append(' '); Show(s, one.Target, seen, depth + 1); }
             else if (o is IEnumerable all && (o is Array || t.Namespace?.StartsWith("System") == true)) { s.Append('['); foreach (var x in all) { Show(s, x, seen, depth + 1); s.Append(','); } s.Append(']'); }
-            else
-            {
-                s.Append('{');
-                for (var b = t; b != null && b != typeof(object); b = b.BaseType)
-                    foreach (var q in b.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly).OrderBy(q => q.Name, StringComparer.Ordinal))
-                        if (!q.FieldType.IsPointer) { s.Append(q.Name).Append('='); Show(s, q.GetValue(o), seen, depth + 1); s.Append(' '); }
-                s.Append('}');
-            }
+            else Fields(s, o, seen, depth, _ => true);
         }
     }
 
+    static void Fields(StringBuilder s, object o, Dictionary<object, int> seen, int depth, Func<Type, bool> of)
+    {
+        s.Append('{');
+        for (var b = o.GetType(); b != null && b != typeof(object); b = b.BaseType)
+            if (of(b))
+                foreach (var q in b.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly).OrderBy(q => q.Name, StringComparer.Ordinal))
+                    if (!q.FieldType.IsPointer) { s.Append(q.Name).Append('='); Show(s, q.GetValue(o), seen, depth + 1); s.Append(' '); }
+        s.Append('}');
+    }
+
+    // With the fields the case's own exception types declare: the message alone does not tell two of them apart
     static string Thrown(Exception e)
     {
-        var s = "";
-        for (; e != null; e = e.InnerException) s += " " + e.GetType().FullName + ": " + Regex.Escape(e.Message);
-        return "threw" + s;
+        var s = new StringBuilder("threw");
+        for (; e != null; e = e.InnerException)
+        {
+            s.Append(' ').Append(e.GetType().FullName).Append(": ").Append(Regex.Escape(e.Message));
+            Fields(s, e, new Dictionary<object, int>(ReferenceEqualityComparer.Instance), 0, t => t.Assembly != typeof(object).Assembly);
+        }
+        return s.ToString();
     }
+
+    const string TooMuch = "too much to compare: ", Hung = "did not return";
 
     // One call in a fresh load of the assemblies: what it returned or threw, what it printed, and every static field afterwards
     static (string, bool) Call(string dll, string dir, string[] types, string name, int k)
@@ -62,8 +73,8 @@ static class Compare
         var side = new Side(dir); var s = new StringBuilder(); var print = new StringWriter(); var stub = false;
         var thread = new Thread(() =>
         {
-            stubbed = false;
-            Console.SetOut(print);
+            stubbed = cut = false;
+            Console.SetOut(print); Console.SetError(print);
             var seen = new Dictionary<object, int>(ReferenceEqualityComparer.Instance);
             var files = new List<Assembly>();
             try
@@ -90,11 +101,12 @@ static class Compare
                 }
                 catch (Exception e) { s.Append(" | ").Append(type).Append(' ').Append(Thrown(e)); }
             stub = stubbed;
+            if (cut) s.Insert(0, TooMuch);
         }, 8 << 20) { IsBackground = true };
         thread.Start();
         var done = thread.Join(4000);
         if (done) side.Unload();
-        return done ? (s.ToString(), stub) : ("did not return", false);
+        return done ? (s.ToString(), stub) : (Hung, false);
     }
 
     public static int Run(string originals, string dll, string libs, int from, int[] inputs)
@@ -111,24 +123,34 @@ static class Compare
         var entries = mine.Select(a => a.GetType("T")).First(t => t != null).GetMethods(Statics)
             .Where(m => Regex.IsMatch(m.Name, @"^M\d+$") && m.GetParameters().Select(p => p.ParameterType).SequenceEqual(new[] { typeof(int) }))
             .Select(m => m.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray();
+        var odd = mine.Select(a => a.GetType("T")).First(t => t != null).GetMethods(Statics | BindingFlags.Instance)
+            .Where(m => Regex.IsMatch(m.Name, @"^M\d+$") && !entries.Contains(m.Name)).Select(m => m.Name).ToArray();
+        if (odd.Length > 0) { Console.Error.WriteLine("never called, an entry is `static M<number>(int)`: " + string.Join(" ", odd)); return 2; }
+        var stderr = Console.Error;
         for (int i = from; i < entries.Length; i++)
         {
-            var name = entries[i]; string differ = null; var stub = false;
+            var name = entries[i]; string differ = null; var stub = false; var hung = false;
             o.WriteLine($"AT {i} {name}"); o.Flush();
             foreach (var k in inputs)
             {
+                o.WriteLine($"IN original k={k}"); o.Flush();
                 var (want, _) = Call(main, originals, types, name, k);
+                o.WriteLine($"IN recovered k={k}"); o.Flush();
                 var (got, reached) = Call(dll, libs, types, name, k);
+                hung = want == Hung || got == Hung;
                 if (reached) stub = true;
-                else if (got != want || want == "did not return")
+                else if (got != want || hung || want.StartsWith(TooMuch))
                 {
                     int at = 0; while (at < want.Length && at < got.Length && want[at] == got[at]) at++;
                     int lo = Math.Max(0, at - 60);
                     string Cut(string x) => x.Substring(lo, Math.Min(200, x.Length - lo));
-                    differ = $"k={k}\t{Cut(want)}\t{Cut(got)}"; break;
+                    differ = $"k={k}\t{Cut(want)}\t{Cut(got)}";
                 }
+                if (differ != null || hung) break;
             }
             o.WriteLine(differ != null ? $"DIFF {name}\t{differ}" : stub ? $"STUB {name}" : $"SAME {name}"); o.Flush();
+            // a call that hangs runs on: it would take time and print into the next one's output, so start a new process
+            if (hung) { o.WriteLine($"NEXT {i + 1}"); o.Flush(); Console.SetError(stderr); return 3; }
         }
         o.WriteLine($"END {entries.Length}");
         return 0;

@@ -46,15 +46,15 @@ def runner(work):
                             key=lambda r: [int(x) for x in r[1].split('-')[0].split('.')])
     at = Path(at.strip('[]'))
     out = work / f'runner-{digest_of(HERE / "Runner.cs")}-{version}'
+    sdk = sorted(glob.glob(str(at.parent.parent / 'sdk/*/Roslyn/bincore/csc.dll')))
+    csc = ['dotnet', sdk[-1] if sdk else editor(None) / 'DotNetSdkRoslyn/csc.dll', '-nologo', '-nostdlib', '-noconfig', '-optimize+',
+           *(f'-r:{f}' for f in (at / version).glob('*.dll') if f.name.startswith(('System.', 'netstandard', 'mscorlib')))]
     if not (out / 'Runner.runtimeconfig.json').exists():
-        sdk = sorted(glob.glob(str(at.parent.parent / 'sdk/*/Roslyn/bincore/csc.dll')))
-        csc = sdk[-1] if sdk else editor(None) / 'DotNetSdkRoslyn/csc.dll'
         out.mkdir(parents=True, exist_ok=True)
-        call(['dotnet', csc, '-nologo', '-nostdlib', '-noconfig', '-optimize+', f'-out:{out / "Runner.dll"}',
-              *(f'-r:{f}' for f in (at / version).glob('*.dll') if f.name.startswith(('System.', 'netstandard', 'mscorlib'))), HERE / 'Runner.cs'])
+        call([*csc, f'-out:{out / "Runner.dll"}', HERE / 'Runner.cs'])
         options = {'tfm': f'net{version.split(".")[0]}.0', 'framework': {'name': name, 'version': version}}
         (out / 'Runner.runtimeconfig.json').write_text(json.dumps({'runtimeOptions': options}))
-    return out / 'Runner.dll'
+    return out / 'Runner.dll', csc
 
 
 def digest_of(*files):
@@ -65,15 +65,15 @@ def digest_of(*files):
 
 
 def compile_native(jobs, sources, objects, flags, include):
-    """Objects named after their source's path; those already there are kept."""
+    """Objects named after their source and the command; those already there are kept."""
     objects.mkdir(parents=True, exist_ok=True)
 
     def one(src):
-        o = objects / f'{hashlib.md5(str(src).encode()).hexdigest()[:12]}_{src.name}.o'
+        compiler = ['clang', '-std=c11'] if src.suffix == '.c' else ['clang++', '-std=c++11']
+        command = [*compiler, '-O2', '-fwrapv', '-fPIC', '-fvisibility=hidden', '-fno-strict-aliasing', '-ffunction-sections', '-w', '-c', *flags, *include, src]
+        o = objects / f'{hashlib.md5(" ".join(map(str, command)).encode()).hexdigest()[:12]}_{src.name}.o'
         if not o.exists():
-            compiler = ['clang', '-std=c11'] if src.suffix == '.c' else ['clang++', '-std=c++11']
-            call([*compiler, '-O2', '-fwrapv', '-fPIC', '-fvisibility=hidden', '-fno-strict-aliasing', '-ffunction-sections', '-w', '-c',
-                  *flags, *include, src, '-o', o.with_suffix('.part')])
+            call([*command, '-o', o.with_suffix('.part')])
             o.with_suffix('.part').rename(o)
         return o
 
@@ -81,11 +81,17 @@ def compile_native(jobs, sources, objects, flags, include):
         return list(pool.map(one, sources))
 
 
+def stamp_of_editor(data):
+    """Path, and size and time of the converter: an editor updated in place builds anew."""
+    s = (data / 'il2cpp/build/deploy/il2cpp').stat()
+    return f'{data} {s.st_size} {s.st_mtime_ns}'
+
+
 def build(case, work, data, jobs):
     """case/{Lib,T}.cs -> original DLLs, GameAssembly.so and global-metadata.dat."""
     sources = [p for p in (case / 'Lib.cs', case / 'T.cs') if p.exists()]
     out = work / 'cases' / case.name
-    stamp = digest_of(*sources, HERE / 'run.py') + ' ' + str(data)
+    stamp = digest_of(*sources, HERE / 'run.py') + ' ' + stamp_of_editor(data)
     if (out / 'stamp').exists() and (out / 'stamp').read_text() == stamp:
         return out
     for tool in ('clang', 'clang++', 'strip', 'dotnet'):
@@ -115,7 +121,7 @@ def build(case, work, data, jobs):
     include = [f'-I{il2cpp / d}' for d in ('libil2cpp', 'libil2cpp/pch', 'external/baselib/Include', 'external/bdwgc/include', 'external/xxHash',
                                           'external/zlib', 'external/google', 'external/baselib/Platforms/Linux/Include')]
     runtime = sorted(f for f in (il2cpp / 'libil2cpp').rglob('*.cpp') if not {'Win32', 'OSX', 'Android'} & set(f.parts))
-    objects = compile_native(jobs, runtime, work / f'runtime-{hashlib.md5(str(data).encode()).hexdigest()[:8]}', flags, include)
+    objects = compile_native(jobs, runtime, work / f'runtime-{hashlib.md5(stamp_of_editor(data).encode()).hexdigest()[:8]}', flags, include)
     generated = sorted([*(out / 'cpp').glob('*.cpp'), *(out / 'cpp').glob('*.c')])
     objects += compile_native(jobs, generated, out / 'obj', flags, [f'-I{out / "cpp"}', *include])
     # never run, only read: what the engine would supply stays unresolved
@@ -139,15 +145,15 @@ def recover(built, tool, jobs):
     names = sorted(f.name for f in (built / 'orig').glob('*.dll'))
     said = call([sys.executable, '-I', '-B', script, built / 'data/Metadata/global-metadata.dat', built / 'GameAssembly.so', out, jobs, *names],
                 log=out / 'recover.log', cwd=out)
-    problems = said.partition('\nproblems\n')[2].strip().splitlines()[:-1]
-    if problems or any(not (out / n).exists() for n in names):
+    _, listed, tail = said.partition('\nproblems\n')
+    if not listed or tail.strip().splitlines()[:-1] or any(not (out / n).exists() for n in names):
         raise Failed(f'the tool reports problems, see {out / "recover.log"}')
     return out
 
 
 def digest(dll, work):
     """{method: hash of its code, or 'STUB why'}."""
-    return dict(l.rsplit('\t', 1) for l in call(['dotnet', runner(work), 'digest', dll]).split('\n') if l)
+    return dict(l.rsplit('\t', 1) for l in call(['dotnet', runner(work)[0], 'digest', dll]).split('\n') if l)
 
 
 def stubbed(hashes, method):
@@ -158,13 +164,17 @@ def compare(built, work, dll, libs, inputs):
     """{entry: ('SAME' | 'STUB' | 'DIFF', detail)} for one recovered Assembly-CSharp beside the original."""
     results, start = {}, 0
     while True:
-        p = subprocess.run(['dotnet', str(runner(work)), 'compare', str(built / 'orig'), str(dll), str(libs), str(start), ','.join(map(str, inputs))],
+        p = subprocess.run(['dotnet', str(runner(work)[0]), 'compare', str(built / 'orig'), str(dll), str(libs), str(start), ','.join(map(str, inputs))],
                            capture_output=True, text=True, errors='replace', env=ENV)
-        at, ended = None, False
+        at, side, after, ended = None, '', None, False
         for line in p.stdout.split('\n'):
             kind, _, rest = line.partition(' ')
             if kind == 'AT':
                 at = rest.split()
+            elif kind == 'IN':
+                side = rest
+            elif kind == 'NEXT':
+                after = int(rest)
             elif kind in ('SAME', 'STUB', 'DIFF'):
                 name, _, detail = rest.partition('\t')
                 results[name], at = (kind, detail), None
@@ -172,9 +182,12 @@ def compare(built, work, dll, libs, inputs):
                 ended = True
         if ended and not p.returncode:
             return results
+        if p.returncode == 3 and after is not None:
+            start = after
+            continue
         if not at:
             raise Failed(f'runner exit {p.returncode}: {p.stderr[-2000:]}')
-        results[at[1]] = 'DIFF', 'the process died, in the original or the recovered method: ' + p.stderr.strip().split('\n')[0][:200]  # a stack overflow
+        results[at[1]] = 'DIFF', f'the process died in the {side or "?"}: ' + p.stderr.strip().split('\n')[0][:200]  # a stack overflow
         start = int(at[0]) + 1
 
 
@@ -240,6 +253,22 @@ def run(a):
     return status if total else 2
 
 
+def check(a):
+    """That the comparison is not fooled: fooled/T.cs against itself with CHANGED, without editor or Il2Cpp."""
+    out = a.work / 'fooled'
+    _, csc = runner(a.work)
+    for side, flags in (('orig', []), ('changed', ['-define:CHANGED'])):
+        (out / side).mkdir(parents=True, exist_ok=True)
+        call([*csc, '-target:library', '-nowarn:0162', *flags, f'-out:{out / side / "Assembly-CSharp.dll"}', HERE / 'fooled/T.cs'])
+    results = compare(out, a.work, out / 'changed/Assembly-CSharp.dll', out / 'orig', [1, -2147483648])
+    want = lambda name: {'8': 'STUB', '9': 'SAME'}.get(name[1], 'DIFF')
+    wrong = {n: k for n, (k, _) in results.items() if k != want(n)}
+    for name, (kind, detail) in sorted(results.items()):
+        print(name, kind, detail.replace('\t', '  ')[:150])
+    print(f'{len(results)} entries, {len(wrong)} judged wrongly', *(f'{n} is {k}, not {want(n)}' for n, k in wrong.items()), sep='\n' if wrong else '')
+    return 1 if wrong or not results else 0
+
+
 def digests(place, work):
     """{dll: method: hash} of a recovered DLL or a folder of them."""
     files = sorted(place.glob('*.dll')) if place.is_dir() else [place]
@@ -287,6 +316,7 @@ def main():
         p.add_argument('--tool', type=Path, default=HERE.parents[1], help='folder of the version to test (default: this one)')
     p.add_argument('--strict', action='store_true', help='fail on any method that is not recovered')
     p.add_argument('--inputs', type=lambda s: [int(x) for x in s.split(',')], default=INPUTS, help='the numbers every entry is called with')
+    sub.add_parser('check', parents=[common], help='that the comparison reports what it must (only needs dotnet)')
     p = sub.add_parser('diff', parents=[common], help='methods whose code two versions write differently')
     p.add_argument('old', type=Path, help='a recovered DLL, a folder of them, or a folder of the tool')
     p.add_argument('new', type=Path)
@@ -298,6 +328,8 @@ def main():
             return run(a)
         if a.command == 'diff':
             return diff(a)
+        if a.command == 'check':
+            return check(a)
         data = editor(a.editor)
         for case in cases(a.case):
             built = build(case, a.work, data, a.jobs)
