@@ -6,7 +6,7 @@ import machine as mc
 from machine import E, Block, as_float, as_int, binary, compare, const, fconst, high, insert, isc, join, low, negate, real, select, sx, tr, zx
 from lift import Lifter, same
 from program import prim
-from shapes import Unknown
+from shapes import CAST, NULL, RANGE, Unknown
 
 WHOLE, PART = {}, {}
 for n, (d, w, b) in {'rax': ('eax', 'ax', 'al'), 'rbx': ('ebx', 'bx', 'bl'), 'rcx': ('ecx', 'cx', 'cl'), 'rdx': ('edx', 'dx', 'dl'), 'rsi': ('esi', 'si', 'sil'), 'rdi': ('edi', 'di', 'dil'), 'rbp': ('ebp', 'bp', 'bpl'), 'rsp': ('esp', 'sp', 'spl'),
@@ -17,6 +17,8 @@ HIGH = {'ah': 'rax', 'bh': 'rbx', 'ch': 'rcx', 'dh': 'rdx'}
 SIZE = {'byte': 1, 'word': 2, 'dword': 4, 'qword': 8, 'xmmword': 16, 'ymmword': 32, 'tbyte': 10}
 JUMPS = {'je', 'jne', 'jl', 'jle', 'jg', 'jge', 'jb', 'jbe', 'ja', 'jae', 'js', 'jns', 'jp', 'jnp', 'jo', 'jno'}
 IDLE = {'nop', 'int3', 'endbr64', 'ud2', 'hlt', 'data16'}
+OWN = {NULL, RANGE, CAST, 'System.ArrayTypeMismatchException'}              # the errors that instructions of IL raise themselves
+NULL_TARGET = b"Delegate to an instance method cannot have null 'this'."                    # and the one of making a delegate
 FLOAT = {'add': 'fadd', 'sub': 'fsub', 'mul': 'fmul', 'div': 'fdiv'}
 MEM = re.compile(r'(?:(\w+) ptr )?\[([^\]]+)\]')
 READS = {'cmp', 'test', 'ucomiss', 'ucomisd', 'comiss', 'comisd', 'push', 'bt', 'mul', 'div', 'idiv', 'call', 'jmp', 'nop'}
@@ -582,7 +584,8 @@ class X64(Lifter):
             return self.only_throws(b.next[0])                        # only the way to such a block
         if b.end != ('stop',):
             return False
-        made, last = False, next((c[0] for c in b.code[::-1] if c[2] not in IDLE), None)
+        made = thrown = False
+        last = next((c[0] for c in b.code[::-1] if c[2] not in IDLE), None)
         for pc, size, op, args in b.code:
             if op in IDLE:
                 continue
@@ -592,26 +595,35 @@ class X64(Lifter):
                 to = int(args, 16)
                 role = self.r.what(to)
                 if self.r.thrower(to):
+                    thrown = True
                     continue
                 if self.candidates(to) or role in ('new', 'newarr', 'box', 'metadata') or role != 'raise' and not self.r.ends_here(to) and pc == last:
                     return False
-                if role == 'raise' and not made:                       # an exception the runtime made itself is a check, too
-                    return False
-                if role is None and self.guard and not made and self.handed(b, pc) and self.r.error(to) is None:
-                    return False                                          # it passes on an exception that was put aside
-                made = True
+                if role == 'raise':
+                    if not made:                                  # what is raised was not made here: it passes an exception on
+                        return False
+                elif role != 'init':
+                    error = self.r.error(to)
+                    if error is not None:
+                        if error not in OWN and not (error == 'System.ArgumentException' and self.says(b, NULL_TARGET)):      # no instruction of IL raises it by itself: the way has to stay
+                            return False
+                        made = True
+                    elif pc == last and not thrown:               # it raises what it was handed, such as the exception of a finally block
+                        return False
             elif op not in ('mov', 'lea', 'xor', 'push', 'pop', 'sub', 'add', 'movaps', 'movups') or op != 'lea' and '[' in operands(args)[0] and '[rsp' not in args:
                 return False
         return True
 
-    def handed(self, b, pc):
-        """True when a register is moved into the first argument's place right before a call."""
-        a = None
-        for c in b.code:
-            if c[0] == pc:
-                return a is not None and a[2] == 'mov' and operands(a[3])[0] == self.conv.ints[0] and (operands(a[3])[1] in PART or '[rsp' in a[3])
-            if c[2] not in IDLE:
-                a = c
+    def says(self, b, text):
+        """True when a block mentions a message."""
+        for pc, size, op, args in b.code:
+            m = re.search(r'\[rip ([+-]) (0x[0-9a-f]+)\]', args) if op == 'lea' else None
+            try:
+                if m and bytes(self.p.l.bytes(pc + size + int(m[1] + m[2], 16), len(text))) == text:
+                    return True
+            except KeyError:
+                pass
+        return False
 
     # ---- operands ------------------------------------------------------------------------------
     def address(self, text):

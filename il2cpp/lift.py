@@ -694,8 +694,40 @@ class Lifter:
         else:
             raise Unknown('types of a loop did not settle')
         self.settle()
+        self.nothing_lost()
         self.placed = True                                              # what is read where is decided now
         return self
+
+    def passes_on(self, to):
+        """True for a function that raises what it is handed: `throw`, or what sends an exception on."""
+        role = self.r.what(to)
+        return role == 'raise' or role is None and self.r.ends_here(to) and self.r.error(to) is None and not self.r.thrower(to) and not self.candidates(to)
+
+    def nothing_lost(self):
+        """Every call of the machine code that passes an exception on is still a way out of the result, unless it is
+        part of a check that the instructions of IL make themselves. A way that was lost would end as if nothing had happened."""
+        shown = {c[0] for b in self.blocks if b.index in self.reached and b.term[0] in ('throw', 'rethrow', 'fail') for c in b.code}
+        own = {b.at for b in self.blocks}                             # a jump to one of these is no call of a function
+        for b in self.blocks:
+            for pc, size, op, args in b.code:
+                to = args.lstrip('#')
+                if pc not in shown and op in ('call', 'bl', 'jmp', 'b') and to.startswith('0x') and int(to, 16) not in own and self.passes_on(int(to, 16)) and not self.only_throws(b) and not self.none_waits(b):
+                    raise Unknown('a way that passes an exception on is lost')
+
+    def none_waits(self, b):
+        """True for passing on what a finally block was told to, in a method that has no try block: the C++ compiler
+        saw that the block in front of it cannot raise and took it out, but not the question behind the finally block."""
+        second = {'rdx': 'edx, edx', 'rsi': 'esi, esi'}.get(self.conv.ints[1])          # `throw` says here where it is, passing on says nothing
+        return not self.trys and any(c[2] == 'xor' and c[3] == second for c in b.code)
+
+    def put_aside(self, x):
+        """Give an exception that waited for a finally block its type again: caught on one way, nothing on the other."""
+        x = real(x)
+        if x.t is None and x.op == 'phi' and isinstance(x.a, dict):
+            rows = [real(v) for _, v in x.a['args']]
+            if any(v.op == 'caught' for v in rows) and all(v.op == 'caught' or isc(v, 0) or v is x for v in rows):
+                x.t = Type('def', 'System.Exception', self.p.find['System.Exception'])
+        return x
 
     def pair(self, k, cls, own, depth):
         """Remember what generic code refers to by its type parameters: code made for one set of types only shows the result."""
@@ -3476,7 +3508,7 @@ class Lifter:
                 return False
             self.b.term = ('rethrow',)
             return True
-        name, x = self.r.name(a), real(self.get(self.conv.ints[0]))
+        name, x = self.r.name(a), self.put_aside(self.get(self.conv.ints[0]))
         if name == guards.CATCH and x.op == 'flying':
             self.clobber()
             self.b.defs['rax'] = E('wrapper', x.a, 64)
