@@ -32,6 +32,8 @@ def sprite_key(text, tree):
 # A build keeps an atlas as its packed page and throws away what it packed. The editor form lists the sprites again, and a
 # sprite that only had the atlas gets its source texture cut out of the page, so that Unity can pack it again.
 FLIPS = {0: (False, False), 1: (True, False), 2: (False, True), 3: (True, True)}          # SpritePackingRotation: (mirrored, upside down)
+# 4 is a quarter turn. The packer of Unity 2022.3 never makes it and its runtime gives such a sprite no UVs, so which way it
+# turns could not be measured: those are reported, not cut out.
 NO_REF = {'m_FileID': 0, 'm_PathID': 0}
 
 
