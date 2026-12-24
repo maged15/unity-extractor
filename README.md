@@ -106,6 +106,9 @@ ignore rule like `*~` leaves these folders out.
 | **Large released game** (Mono, 166 scenes) | 2022.3 | Recovered, built again in Unity, every object compared with the shipped game | **98.5 %** of 2,387,157 scene objects and 98.8 % of 309,523 bundled objects identical |
 | **Small released game** (Il2Cpp) | 2020.3 | Recovered, opened and built in Unity 2022.3 | **97.0 %** of the 6,534 methods the project needs come back, all 29 shaders |
 | **Small released game** (Mono) | 2019.4 | Recovered, opened and built in Unity 2022.3, compared | No errors or missing scripts. All shaders come back as code |
+| **Two more released games** (Il2Cpp) | 2022.3 | Recovered, not opened in Unity yet | 74.6 % and 89.8 % of the methods the project needs. The first is obfuscated |
+| **Small released game** (Mono) | 2019.4 | Recovered, not opened in Unity yet | Complete, all 34 shaders as code, no reference that leads nowhere |
+| **Released game** (Il2Cpp) | 6000.3 | Recovered without its code | Scenes and assets come back, script values do not |
 | **Test game** made for this | 2022.3 | Recovered, built again, compared | Used for every change |
 
 **Nobody has played any of these builds yet**, and the large game has not been built again since the last fixes. In detail:

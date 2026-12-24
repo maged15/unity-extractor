@@ -100,7 +100,8 @@ class Side:
         """Addressables' bundles, and the game's own asset bundles, which have any name or none."""
         root = self.data / 'StreamingAssets'
         addressed = sorted((root / 'aa').rglob('*.bundle'))
-        own = [p for p in sorted(root.rglob('*')) if p not in set(addressed) and p.is_file() and starts_like_a_bundle(p)]
+        listed = set(addressed)
+        own = [p for p in sorted(root.rglob('*')) if p not in listed and p.is_file() and starts_like_a_bundle(p)]
         game = {p.name.lower() for d in (self.data, self.data / 'Resources') if d.is_dir() for p in d.iterdir() if p.is_file()}
         for p in addressed + own:
             rel = p.relative_to(root).as_posix()
@@ -129,7 +130,7 @@ class Side:
                     self.env.cabs[n] = before[n]
             if why:
                 self.bundles_left.append((rel, why))
-            elif p in own and any(o.type.name not in ('AssetBundle', 'AssetBundleManifest') for o in objects):
+            elif p not in listed and any(o.type.name not in ('AssetBundle', 'AssetBundleManifest') for o in objects):
                 self.own_bundles.append(rel)
 
     def file(self, name: str):
