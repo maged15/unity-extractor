@@ -24,6 +24,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 
 ### Fixed
 
+- Il2Cpp: most recovered methods that gave a wrong result without an error are now right or refused with the reason
+  ([issue 26](https://github.com/maged15/unity-extractor/issues/26)): an exception lost on its way out of a `finally` or
+  `catch` block, a struct taken for its first field, a property that gives only part of a number read as the whole number, and
+  `ref` and `out` variables that lost what was written before an exception. Some library methods that came back before are
+  refused for it.
 - Stepped animation keys came back as smooth curves.
 - Pictures cut out of a tightly packed atlas could take pixels of a neighbouring sprite.
 - The exposed references of a `PlayableDirector` came back in a form that Unity read as empty.

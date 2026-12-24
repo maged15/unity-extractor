@@ -104,7 +104,7 @@ ignore rule like `*~` leaves these folders out.
 | Game | Unity | What was done | Result |
 |---|---|---|---|
 | **Large released game** (Mono, 166 scenes) | 2022.3 | Recovered, built again in Unity, every object compared with the shipped game | **98.5 %** of 2,387,157 scene objects and 98.8 % of 309,523 bundled objects identical |
-| **Small released game** (Il2Cpp) | 2020.3 | Recovered, opened and built in Unity 2022.3 | **98.2 %** of the 6,534 methods the project needs come back, all 29 shaders |
+| **Small released game** (Il2Cpp) | 2020.3 | Recovered, opened and built in Unity 2022.3 | **97.0 %** of the 6,534 methods the project needs come back, all 29 shaders |
 | **Small released game** (Mono) | 2019.4 | Recovered, opened and built in Unity 2022.3, compared | No errors or missing scripts. Shaders keep only their properties |
 | **Test game** made for this | 2022.3 | Recovered, built again, compared | Used for every change |
 
@@ -147,15 +147,17 @@ Work in progress. This list is meant to be complete; the [issues](https://github
 - **Il2Cpp** games are experimental. Their C# was turned into machine code; it is read back from there and from
   `global-metadata.dat`, for 64-bit x86 built by Clang or by Microsoft's compiler.
   - *How much comes back:* 97 % of the methods of the main assembly in a game converted for this test (Clang, Unity 2022.3). In
-    the small released game (Microsoft, Unity 2020.3), 6,418 of the 6,534 methods the project needs; the 116 others are all in
+    the small released game (Microsoft, Unity 2020.3), 6,335 of the 6,534 methods the project needs; the 199 others are all in
     third-party libraries. Another 11,633 belong to Unity packages, which the project gets from Unity itself; of those 96.7 %
-    would come back. A method that does not come back throws an exception that says why.
+    would come back. **It can be much less:** in another released game (Clang, Unity 2022.3) only 37,266 of 49,956 needed
+    methods did (75 %), a quarter of the game's own code among the lost. A method that does not come back throws an exception
+    that says why.
   - ***Wrong results:*** **a few recovered methods run without an error and still give a wrong result**
-    ([issue 26](https://github.com/maged15/unity-extractor/issues/26)). Of 3,280 random, deliberately difficult methods 1,050 came
-    back, and 60 of those were wrong for some inputs, nearly all because an exception was lost on its way out of a `finally`
-    block. A [test of small cases](CONTRIBUTING.md#il2cpp-behaviour-test) found another kind: where a public property gives only
-    part of a private number, that part can be read in place of the whole number. In the converted game, some 9,800 recovered methods were run side by side with the originals and none gave a wrong
-    value.
+    ([issue 26](https://github.com/maged15/unity-extractor/issues/26)). They are searched for with random C# methods, made to be
+    difficult, that are compiled with Il2Cpp, recovered and run next to the originals: of the last 5,600, 2,405 came back, and
+    21 of those were wrong for some inputs. Version 0.1.0 gets 828 of 2,414 wrong, so for an Il2Cpp game use the code on
+    `main` until the next release. A [test of small cases](CONTRIBUTING.md#il2cpp-behaviour-test) finds none any more. In the
+    converted game, some 9,800 recovered methods were run side by side with the originals and none gave a wrong value.
   - *What looks different:* a `finally` block, also the hidden one of `using` and many `foreach` loops, comes back as a `catch`
     that does the same and throws the error on. Generic methods that nothing in the game used are not in a build at all; the
     report names them.
