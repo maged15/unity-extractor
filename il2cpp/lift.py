@@ -648,7 +648,7 @@ class Lifter:
         again = copies = opened = 0
         while again < 16:
             again += 1
-            self.changed, stopped = False, None
+            self.changed, stopped, left = False, None, len(self.homeless)
             try:
                 self.run()
             except TooLong:
@@ -682,6 +682,8 @@ class Lifter:
                     b.waiting = {}
             self.learn()
             self.not_read_back()
+            if len(self.homeless) > left:
+                again -= 1                      # a place given up as a variable is learned once, however many there are
             if not self.changed:
                 if stopped:
                     e = getattr(stopped, 'ways', None)                  # nothing more to learn: now the ways are worth taking apart
@@ -696,8 +698,31 @@ class Lifter:
             raise Unknown('types of a loop did not settle')
         self.settle()
         self.nothing_lost()
+        self.still_ends()
         self.placed = True                                              # what is read where is decided now
         return self
+
+    def still_ends(self):
+        """A loop the machine code can leave has to be one the result can leave: where a condition was taken for
+        settled although memory changes it, the loop would go on for ever."""
+        def leaving(follow):
+            back, todo = collections.defaultdict(list), []
+            for b in self.blocks:
+                if b.index in self.reached:
+                    ways = follow(b)
+                    if not ways:
+                        todo.append(b)
+                    for q in ways:
+                        back[q].append(b)
+            seen = set(todo)
+            while todo:
+                for q in back[todo.pop()]:
+                    if q not in seen:
+                        seen.add(q)
+                        todo.append(q)
+            return seen
+        if leaving(lambda b: b.next) - leaving(self.targets):
+            raise Unknown('a loop that would never end')
 
     def passes_on(self, to):
         """True for a function that raises what it is handed: `throw`, or what sends an exception on."""
@@ -2298,6 +2323,8 @@ class Lifter:
                 return 0
             return self.occupied(v.a[0]) & self.occupied(v.a[1])
         all_of_it = (1 << (v.w + 7) // 8) - 1
+        if v.op == 'tr':
+            return self.occupied(v.a[0]) & all_of_it
         if v.op == 'shl' and isc(real(v.a[1])) and not real(v.a[1]).a % 8:
             return self.occupied(v.a[0]) << real(v.a[1]).a // 8 & all_of_it
         return all_of_it

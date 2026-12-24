@@ -813,6 +813,25 @@ class SmallNumbers(unittest.TestCase):
         self.assertTrue(x.follows((reused, 2)))
 
 
+class Ending(unittest.TestCase):
+    def method(self, last):
+        x = object.__new__(lift.Lifter)
+        head, body, out = (Block(n) for n in range(3))
+        head.next, body.next = [body], [head, out]
+        head.term, body.term, out.term = ('jump', body), last(head, out), ('return', None)
+        x.blocks, x.reached = [head, body, out], {0, 1, 2}
+        for n, b in enumerate(x.blocks):
+            b.index = n
+        return x
+
+    def test_a_loop_that_lost_its_way_out_is_refused(self):
+        with self.assertRaises(Unknown):
+            self.method(lambda head, out: ('jump', head)).still_ends()
+
+    def test_a_loop_with_its_way_out_is_fine(self):
+        self.method(lambda head, out: ('if', const(1, 1), head, out)).still_ends()
+
+
 class HiddenBesideOpen(unittest.TestCase):
     def test_open_fields_go_with_the_hidden_one_beside_them(self):
         """A value made for the hidden field alone would be written over the other fields of the struct."""
