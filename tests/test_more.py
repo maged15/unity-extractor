@@ -1,10 +1,10 @@
 """More checks that need no game. Everything here is made up on the spot. Belongs in tests/."""
-import os, struct, sys, tempfile, unittest
+import collections, os, struct, sys, tempfile, types, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / 'shader_rebuild'), str(ROOT / 'il2cpp')]
-import animation_clips, project_text, restore_burst, smolv, unpack  # noqa: E401,E402
+import animation_clips, project_text, recover, restore_burst, smolv, unpack  # noqa: E401,E402
 import assembly  # noqa: E402
 
 
@@ -55,6 +55,23 @@ class GameFolders(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'unsafe name'):
                 unpack.archive(a, to)
             self.assertFalse(Path(d, 'outside').exists())
+
+
+class UnreadableCode(unittest.TestCase):
+    def test_metadata_the_tool_cannot_read_costs_the_code_and_not_the_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            meta = Path(d, 'Invented_Data', 'il2cpp_data', 'Metadata')
+            meta.mkdir(parents=True)
+            (meta / 'global-metadata.dat').write_bytes(struct.pack('<Ii', 0xFAB11BAF, 99) + bytes(600))
+            Path(d, 'GameAssembly.so').write_bytes(b'')
+            r = object.__new__(recover.Recover)
+            r.shipped, r.data, r.a, said = Path(d), meta.parents[1], types.SimpleNamespace(jobs=1), []
+            r.notes, r.codeless, r.log = collections.defaultdict(list), False, said.append
+            folder = r.from_il2cpp()
+            self.assertEqual((r.codeless, list(folder.glob('*'))), (True, []))
+            why, = r.notes['code not recovered']
+            self.assertRegex(why, 'metadata version 99 .*reads Il2Cpp metadata of versions .*Scenes, prefabs and assets')
+            self.assertEqual(len(said), 1)
 
 
 class TextAssets(unittest.TestCase):

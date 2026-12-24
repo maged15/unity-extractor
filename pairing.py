@@ -50,7 +50,12 @@ class Build:
             return base                      # script missing in the shipped game: only the common fields exist
         c = self.side.script_of(sf, obj)
         if c not in self.layout:
-            src = obj.serialized_type.node if getattr(obj.serialized_type, 'node', None) else obj.generate_monobehaviour_node()
+            try:
+                src = obj.serialized_type.node if getattr(obj.serialized_type, 'node', None) else obj.generate_monobehaviour_node()
+            except Exception:  # noqa: BLE001
+                if not self.codeless:
+                    raise
+                return base
             have = {k.name for k in base.children}
             s = ut.script_layout(src)
             self.layout[c] = ut.Node(base.type, base.name, base.version, base.children + [k for k in s.children if k.name not in have])

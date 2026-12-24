@@ -106,6 +106,23 @@ def install():
     ObjectReader.read_typetree = read_typetree
 
 
+def headers_only():
+    """For a game whose code cannot be had: a MonoBehaviour whose data nothing lays out is read as the fields every one has,
+    so that its name and place come back. Data that carries its own layout is still read in full."""
+    before = ObjectReader.read_typetree
+
+    def read_typetree(self, *a, **k):
+        try:
+            return before(self, *a, **k)
+        except Exception:  # noqa: BLE001
+            if a or k or self.type.name != 'MonoBehaviour':
+                raise
+            h = self.parse_monobehaviour_head()
+            g = lambda p: {'m_FileID': p.m_FileID, 'm_PathID': p.m_PathID}
+            return {'m_GameObject': g(h.m_GameObject), 'm_Enabled': h.m_Enabled, 'm_Script': g(h.m_Script), 'm_Name': h.m_Name}
+    ObjectReader.read_typetree = read_typetree
+
+
 def unlisted(text, gone):
     """A GameObject's document without the components that could not be written, so that Unity finds what it lists."""
     for fid in gone:

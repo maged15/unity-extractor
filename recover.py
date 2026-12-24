@@ -89,15 +89,18 @@ class Recover:
         ut.set_version(self.version)
         self.il2cpp = any((self.shipped / n).exists() for n in ('GameAssembly.dll', 'GameAssembly.so', 'Contents/Frameworks/GameAssembly.dylib')) or (self.data / 'il2cpp_data').exists()
         self.log(f'{self.name}: Unity {self.version}, {"Il2Cpp" if self.il2cpp else "Mono"}')
-        self.managed, self.methods = self.data / 'Managed', {}
+        self.managed, self.methods, self.codeless = self.data / 'Managed', {}, False
+        self.missing, self.stats, self.notes = collections.Counter(), collections.Counter(), collections.defaultdict(list)
         if self.il2cpp:
             self.step(0.01, 'Recovering code from the machine code')
             self.managed = self.from_il2cpp()
         self.b = Build(self.game, None, True, self.version, self.managed if self.il2cpp else None)
+        if self.codeless:
+            broken.headers_only()
+            self.b.codeless, a.no_join = True, True         # without their values, different assets would pass for copies
         self.at, self.files, self.taken, self.same = {}, {}, set(), {}
         self.folders = {f.lower(): f for f in ('Assets', 'Assets/Editor', 'Assets/Plugins', 'Assets/Resources', 'Assets/Scripts', 'Assets/StreamingAssets')}
         self.h, self.script_refs, self.words, self.field_names = {}, {}, {}, {}
-        self.missing, self.stats, self.notes = collections.Counter(), collections.Counter(), collections.defaultdict(list)
         self.overrides = {k.lower(): v for k, v in json.loads(Path(a.paths).read_text(encoding='utf-8-sig')).items()} if a.paths else {}
         self.names = ef.PathNames()
         ut.NAME_OF = self.property_name
@@ -110,12 +113,23 @@ class Recover:
         """DLLs like those of a Mono build, made from the game's metadata and machine code."""
         sys.path.insert(0, str(Path(__file__).resolve().parent / 'il2cpp'))
         import managed
-        where = managed.find(self.shipped, self.data)
-        if where is None:
-            raise SystemExit('this is an Il2Cpp game, but its GameAssembly library or global-metadata.dat is missing')
         folder = Path(tempfile.mkdtemp(prefix='recover-il2cpp-'))
         atexit.register(shutil.rmtree, folder, True)
-        self.methods, problems = managed.rebuild(*where, folder, self.a.jobs, self.log)
+        where = managed.find(self.shipped, self.data)
+        try:
+            if where is None:
+                raise ValueError('its GameAssembly library or global-metadata.dat is missing')
+            self.methods, problems = managed.rebuild(*where, folder, self.a.jobs, self.log)
+        except Exception as e:  # noqa: BLE001 -- the assets do not depend on the code
+            why = str(e) if isinstance(e, ValueError) else f'{type(e).__name__} {e}'
+            why = f'{why}; this tool reads Il2Cpp metadata of versions {managed.READS}. Scenes, prefabs and assets are recovered without it: ' \
+                  'MonoBehaviours keep their name and place, but have no script and none of their values, unless the game\'s data says itself how they are laid out'
+            self.log(f'Il2Cpp: no code, as {why}')
+            self.notes['code not recovered'].append(why)
+            self.codeless = True
+            shutil.rmtree(folder, True)
+            folder.mkdir()
+            return folder
         for p in problems:
             self.notes['assembly not rebuilt'].append(p)
         return folder
@@ -748,7 +762,7 @@ class Recover:
                         seen.add(k)
                         monos.append((*k, x['m_ExecutionOrder']))
         self.code = None
-        if self.managed:
+        if self.managed and not self.codeless:
             self.code = scripts.Scripts(self.managed, self.b.side.generator, monos, self.w, scripts.find_editor(self.version, self.a.editor), self.a.scripts,
                                         json.loads(Path(self.a.manifest).read_text(encoding='utf-8-sig'))['dependencies'] if self.a.manifest else None, self.log)
             self.code.names = game_settings.product(self.b)
