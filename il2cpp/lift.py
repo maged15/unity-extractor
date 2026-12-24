@@ -1603,6 +1603,8 @@ class Lifter:
             b = next((x for x in (meets(v) for _, v in rows) if x is not None), None)
             if b is None or depth > 6 or b.index not in self.reached:
                 return
+            if time.monotonic() > self.late:                               # each round makes new values, so `done` does not end it where many ways meet
+                raise TooLong('a method that takes too long to work out')
             key = b.index, self.s.regular(t), tuple(id(real(v)) for _, v in rows)
             if key in done:
                 if done[key] is not None:
