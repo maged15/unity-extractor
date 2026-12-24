@@ -9,6 +9,7 @@ import bisect, collections, copy, functools, re, struct, sys, time
 
 import guards
 import machine as mc
+import roles
 from machine import alike as same
 from machine import E, Block, as_float, as_int, binary, compare, const, fconst, high, insert, isc, join, low, negate, real, select, sx, tr, zx
 from program import Type, prim
@@ -44,7 +45,7 @@ class Runtime:
             a = program.l.symbols.get(name)
             if a:
                 self.role.setdefault(self.thunk(a), role)
-        self.votes()
+        roles.votes(self)
 
     def code(self, a, end=None):
         if a not in self.cache:
@@ -72,57 +73,6 @@ class Runtime:
             else:
                 return a
         return a
-
-    def votes(self):
-        """Helpers without a name, recognised by how methods use them."""
-        init, null, new = collections.Counter(), collections.Counter(), collections.Counter()
-        m = self.p.m
-        makers = {a for k, a in self.p.code_of.items() if m.string(m.methods[k].name) == '.ctor' and not m.types[m.methods[k].declaring].bits & 1}
-        usages = self.p.usages
-        x64 = self.p.l.arch == 'x64'
-        starts = list(self.p.at_code)
-        depth, flags = collections.Counter(), collections.Counter()
-        for a in starts[::max(len(starts) // 2500, 1)]:
-            code = self.code(a)
-            if x64:
-                self.layout(code, depth, flags)
-            where = {c[0]: i for i, c in enumerate(code)}
-            page = {}
-            for i, (at, size, op, args) in enumerate(code):
-                if op in ('call', 'bl') and args.lstrip('#').startswith('0x') and i:
-                    to = int(args.lstrip('#'), 16)
-                    if to in makers:                                       # the call before a constructor's makes the object
-                        last = next((c for c in code[i - 1:max(i - 7, 0):-1] if c[2] in ('call', 'bl', 'blr')), None)
-                        if last and last[3].lstrip('#').startswith('0x'):
-                            new[self.thunk(int(last[3].lstrip('#'), 16))] += 1
-                    if x64:
-                        m = re.search(r'\[rip ([+-]) (0x[0-9a-f]+)\]', code[i - 1][3])
-                        if code[i - 1][2] == 'lea' and m and at + (1 if m[1] == '+' else -1) * int(m[2], 16) in usages:
-                            init[to] += 1
-                    elif code[i - 1][2] == 'add' and i > 1:
-                        m, q = re.fullmatch(r'(x\d+), (x\d+), #(0x[0-9a-f]+|\d+)', code[i - 1][3]), page.get(code[i - 1][3].split(', ')[1])
-                        if m and q is not None and q + int(m[3], 0) in usages:
-                            init[to] += 1
-                elif op == 'adrp':
-                    r, v = args.split(', ')
-                    page[r] = int(v.lstrip('#'), 16)
-                elif op == 'je' and i and code[i - 1][2] == 'test' and len(set(code[i - 1][3].split(', '))) == 1 and code[i - 1][3][0] == 'r' or op == 'cbz' and args[0] == 'x':
-                    j = where.get(int(args.split(', ')[-1].lstrip('#'), 16))
-                    if j is not None and code[j][2] in ('call', 'bl') and code[j][3].lstrip('#').startswith('0x'):
-                        null[int(code[j][3].lstrip('#'), 16)] += 1
-        if depth and depth.most_common(1)[0][1] > 2:                   # the class structure changed between versions: casts show where its parts are
-            d = depth.most_common(1)[0][0]
-            self.at.update(depth=d, count=d - 2, flags=d + 5)
-        if flags and flags.most_common(1)[0][1] > 2:
-            self.at['flags'] = flags.most_common(1)[0][0] - 1
-        known = {self.thunk(a) for a, n in init.items() if n > 2}
-        new = collections.Counter({a: n for a, n in new.items() if a not in self.p.at_code and a not in known})
-        if new and new.most_common(1)[0][1] >= 3:
-            self.role[new.most_common(1)[0][0]] = 'new'
-        for votes, role in ((init, 'metadata'), (null, 'null')):
-            for a, n in votes.most_common(3):
-                if n >= max(3, votes.most_common(1)[0][1] // 5) and a not in self.p.at_code:
-                    self.role[a] = role
 
     def layout(self, code, depth, flags):
         """Where a class keeps its depth in the hierarchy (two of them are compared) and its flags (tested before its constructor state)."""
@@ -182,7 +132,7 @@ class Runtime:
             if m:
                 to = at + size + (1 if m[1] == '+' else -1) * int(m[2], 16)
                 args = args.replace(m[0], '[flag]' if self.p.l.writable(to) and to not in self.p.usages and args.startswith('byte ptr') else f'[{to:x}]')
-            elif args.startswith('0x') and op != 'push':
+            elif re.fullmatch(r'0x[0-9a-f]+', args) and op != 'push':
                 to = int(args, 16)
                 args = f'+{to - a:x}' if to in inside else f'{self.thunk(to):x}'
             out.append((op, args))
