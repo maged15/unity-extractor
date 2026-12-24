@@ -1130,7 +1130,7 @@ index 51473d3..feb4ca3 100644
 +    }
 +}
 diff --git a/crates/decompiler/src/lib.rs b/crates/decompiler/src/lib.rs
-index 6693ad2..805e8e7 100644
+index 6693ad2..dbd0be8 100644
 --- a/crates/decompiler/src/lib.rs
 +++ b/crates/decompiler/src/lib.rs
 @@ -8,6 +8,8 @@
@@ -1164,14 +1164,14 @@ index 6693ad2..805e8e7 100644
 +            dxbc::shex::MinPrecision::from_u32(p.to_u32())
 +        }),
 +    };
-+    // Several integer elements may share a register: its lanes are their union.
++    // Several elements may share a register: its lanes are their union, and it holds raw bits if any of
++    // them is an integer. Typed from the first alone, a `uint2` register had no lane for the float behind it.
 +    let merge = |rows: &mut BTreeMap<u32, render::SemanticRow>,
 +                 element: &dxbc::chunks::SignatureElement<'_>| {
 +        let new = row(element);
 +        let held = rows.entry(element.register).or_insert_with(|| new.clone());
-+        if held.integral && new.integral {
-+            held.mask |= new.mask;
-+        }
++        held.integral |= new.integral;
++        held.mask |= new.mask;
 +    };
      if let Some(signature) = shader.input_signature() {
          for element in &signature.elements {
