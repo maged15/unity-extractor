@@ -13,7 +13,7 @@ asset in a different sharedassets file.
 Stream offsets into .resS/.resource files are dropped (sizes kept); large arrays are hashed.
 Shaders are skipped (tools/shader-rebuild/compare_player.py proves those).
 
-With --bundles it compares the Addressables bundles instead (StreamingAssets/aa, one pool: vehicles,
+With --bundles it compares the asset bundles under StreamingAssets instead (one pool: vehicles,
 ammo clips, localization, fools2025), whose MonoBehaviours carry their own type trees.
 --prefix limits the comparison to objects under one hierarchy path or with one name (`/T55A`).
 
@@ -33,9 +33,10 @@ from pathlib import Path
 
 import UnityPy
 import newer_unity  # noqa: F401
+import unpack
 from unpack import data_dir  # noqa: F401
 from UnityPy.helpers import TypeTreeHelper
-from UnityPy.helpers.TypeTreeGenerator import TypeTreeGenerator
+from layouts import ShippedLayouts as TypeTreeGenerator
 
 SKIP_TYPES = {'Shader'}
 BUILTIN_FILES = {'unity default resources', 'unity_builtin_extra'}
@@ -44,6 +45,21 @@ HASH_LEN = 64
 EXAMPLES = 12
 
 BOOST = TypeTreeHelper.read_typetree_boost
+
+
+def starts_like_a_bundle(path):
+    with open(path, 'rb') as f:
+        return f.read(8) == b'UnityFS\0'
+
+
+def whole(path):
+    """Refuse a bundle shorter than its header says: the library reads what is there and reports nothing."""
+    with open(path, 'rb') as f:
+        r = unpack.Reader(f)
+        r.text(), r.get('I'), r.text(), r.text()
+        size, = r.get('q')
+    if path.stat().st_size < size:
+        raise ValueError(f'cut short: {path.stat().st_size} of {size} bytes')
 
 
 def settings_tree(obj):
@@ -75,11 +91,47 @@ class Side:
         self.index: dict[int, dict] = {}      # id(SerializedFile) -> index
         self.names: dict[tuple, tuple] = {}   # (id(sf), path_id) -> canonical name
         self.scripts: dict[tuple, str] = {}
-        self.bundle_files = []
+        self.bundle_files, self.own_bundles, self.bundles_left = [], [], []
         if bundles:
-            for bundle in sorted((self.data / 'StreamingAssets/aa').rglob('*.bundle')):
-                self.env.load_file(str(bundle))
+            self.load_bundles()
             self.bundle_files = [f for f in self.env.cabs.values() if hasattr(f, 'objects')]
+
+    def load_bundles(self):
+        """Addressables' bundles, and the game's own asset bundles, which have any name or none."""
+        root = self.data / 'StreamingAssets'
+        addressed = sorted((root / 'aa').rglob('*.bundle'))
+        listed = set(addressed)
+        own = [p for p in sorted(root.rglob('*')) if p not in listed and p.is_file() and starts_like_a_bundle(p)]
+        game = {p.name.lower() for d in (self.data, self.data / 'Resources') if d.is_dir() for p in d.iterdir() if p.is_file()}
+        for p in addressed + own:
+            rel = p.relative_to(root).as_posix()
+            before = dict(self.env.cabs)
+            try:
+                whole(p)
+                files = self.env.load_file(str(p)).files
+                objects = [o for f in files.values() for o in getattr(f, 'objects', {}).values()]
+            except Exception as e:  # noqa: BLE001 -- encrypted or damaged: named, and the others are read
+                self.bundles_left.append((rel, f'{type(e).__name__} {str(e)[:120]}'))
+                continue
+            names = {UnityPy.environment.simplify_name(n) for n in files}
+            why = None
+            if names & game:                        # a build of its own: its files must not stand in for the game's
+                why = 'it has files with the names of files of the game itself'
+                drop = names
+            else:
+                drop = names & before.keys()
+                if drop:
+                    why = 'another bundle has a file of the same name, and only the first of the two is read'
+                elif any(not hasattr(f, 'objects') and not n.lower().endswith(('.ress', '.resource')) for n, f in files.items()):
+                    why = 'a file in it is not one Unity\'s format can be read from (damaged or encrypted)'
+            for n in drop:                          # the first of a name stays
+                self.env.cabs.pop(n, None)
+                if n in before:
+                    self.env.cabs[n] = before[n]
+            if why:
+                self.bundles_left.append((rel, why))
+            elif p not in listed and any(o.type.name not in ('AssetBundle', 'AssetBundleManifest') for o in objects):
+                self.own_bundles.append(rel)
 
     def file(self, name: str):
         cab = self.env.get_cab(name)
@@ -189,7 +241,14 @@ class Side:
             script = obj.parse_monobehaviour_head().m_Script
         except Exception:
             return '?'
-        return self.script_class(sf, {'m_FileID': script.m_FileID, 'm_PathID': script.m_PathID})
+        name = self.script_class(sf, {'m_FileID': script.m_FileID, 'm_PathID': script.m_PathID})
+        if name.startswith('unity default resources:'):               # one of the engine's own, whose record says what it is
+            try:
+                s = script.deref_parse_as_object()
+                return f'{s.m_Namespace}.{s.m_ClassName}'.lstrip('.')
+            except Exception:  # noqa: BLE001 -- the file is not in this build: the number stays its name
+                pass
+        return name
 
     def name(self, sf, pid: int) -> tuple:
         """What an object is, in terms that do not depend on file layout or path ids."""
@@ -384,7 +443,8 @@ def main():
     ap.add_argument('--prefix')
     ap.add_argument('--out', type=Path)
     args = ap.parse_args()
-    van, built = Side(args.vanilla, args.bundles), Side(args.built, args.bundles)
+    import game_settings                             # it imports this module, so only here
+    van, built = (Side(g, args.bundles, game_settings.unity_version(data_dir(g))) for g in (args.vanilla, args.built))     # each player's layouts by its own version's rules
     only = set(args.only.split(',')) if args.only else None
     report = {}
 

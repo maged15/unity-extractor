@@ -1,0 +1,67 @@
+name: A game does not recover
+description: The run stops, crashes or leaves a large part out.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not attach or paste game files or anything taken out of them, and do not name the game.
+        [What to remove from the report and the output](https://github.com/maged15/unity-extractor/blob/main/CONTRIBUTING.md#report-a-game-that-does-not-recover-without-sending-its-files)
+  - type: input
+    id: unity
+    attributes:
+      label: Unity version of the game
+      placeholder: 2022.3.62f2
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Mono or Il2Cpp
+      options: [Mono, Il2Cpp, I do not know]
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Your system
+      placeholder: Windows 11, Ubuntu 24.04, ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version of the tool
+      description: '"tool" in recovery-report.json, the name of the release archive, or the git commit.'
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what came out.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output of the run
+      description: The last lines and any traceback, with names and paths removed.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Parts of recovery-report.json
+      description: '"problems" and "assemblies", with names and paths removed. Leave empty if no report was written.'
+      render: json
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Before you send
+      options:
+        - label: I attached and pasted no game files or extracted content.
+          required: true
+        - label: I own this game.
+          required: true

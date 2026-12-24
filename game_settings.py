@@ -1,10 +1,10 @@
 """Project settings, scene list, lighting data and loose files of a recovered project."""
-import json, re, shutil
+import io, json, re, shutil
 from pathlib import Path
 
 import UnityPy
 
-import compare_player_data as cpd
+import broken, compare_player_data as cpd
 import project_files as pf
 import unity_text as ut
 
@@ -71,7 +71,12 @@ def unity_version(data):
 
 
 def product(b):
-    p, _ = cpd.settings_tree(next(o for o in b.side.file('globalgamemanagers').objects.values() if o.type.name == 'PlayerSettings'))
+    o = next(o for o in b.side.file('globalgamemanagers').objects.values() if o.type.name == 'PlayerSettings')
+    try:
+        p, _ = cpd.settings_tree(o)
+    except Exception as e:  # noqa: BLE001 -- the names only help to tell the game's own code apart
+        broken.note(o, e)
+        return ()
     return (p['productName'], p['companyName'], p['companyName'].split(' ')[0])
 
 
@@ -80,35 +85,61 @@ def scene_guids(files):
     out = {}
     for sf in files:
         for o in sf.objects.values():
-            if o.type.name == 'TextAsset' and 'SceneGuidToPathMap' in (o.peek_name() or ''):
+            if o.type.name == 'TextAsset':
                 try:
-                    out.update({v: k for k, v in json.loads(o.read_typetree()['m_Script']).items()})
-                except ValueError:
-                    pass
+                    if 'SceneGuidToPathMap' in (o.peek_name() or ''):
+                        out.update({v: k for k, v in json.loads(o.read_typetree()['m_Script']).items()})
+                except Exception as e:  # noqa: BLE001 -- a table that cannot be read only costs the scenes their original ids
+                    broken.note(o, e)
     return out
+
+
+def probe_hash(t):
+    """A terrain's light probe set hash (player data only; 16 numbers), or None when it has none."""
+    h = t.get('m_ExplicitProbeSetHash')
+    return h if h and any(h.values()) else None
+
+
+def lit(t, kind, lightmapped):
+    """Whether the bake has an entry for a renderer: it is on a lightmap, or a terrain whose tree probes have a hash."""
+    return lightmapped and t.get('m_LightmapIndex', 65535) not in (65535, 65534) or kind == 'Terrain' and probe_hash(t) is not None
 
 
 def lighting(b, sf, sky, settings, guid):
     """LightingData fields of a scene, from what the shipped scene keeps of its bake."""
-    baked = {o.read_typetree()['m_GameObject']['m_PathID']: p for p, o in sf.objects.items() if o.type.name in ('MeshRenderer', 'Terrain')
-             and o.read_typetree().get('m_LightmapIndex', 65535) not in (65535, 65534)} if settings.get('m_Lightmaps') else {}
+    renderers = [(p, o.type.name, broken.tree(o)) for p, o in sf.objects.items() if o.type.name in ('MeshRenderer', 'Terrain')]
+    baked = {t['m_GameObject']['m_PathID']: p for p, kind, t in renderers if t and lit(t, kind, bool(settings.get('m_Lightmaps')))}
     data, ids = [], []
     for p in baked.values():
         t = sf.objects[p].read_typetree()
         data.append({'uvMesh': t.get('m_AdditionalVertexStreams', NONE), 'terrainDynamicUVST': dict.fromkeys('xyzw', 0.0), 'terrainChunkDynamicUVST': dict.fromkeys('xyzw', 0.0),
-                     'lightmapIndex': t['m_LightmapIndex'], 'lightmapIndexDynamic': t.get('m_LightmapIndexDynamic', 65535), 'lightmapST': t.get('m_LightmapTilingOffset', t.get('m_LightmapTilingOffset')),
-                     'lightmapSTDynamic': t.get('m_LightmapTilingOffsetDynamic'), 'explicitProbeSetHash': {f'bytes[{i}]': 0 for i in range(16)}})
+                     'lightmapIndex': t['m_LightmapIndex'], 'lightmapIndexDynamic': t.get('m_LightmapIndexDynamic', 65535), 'lightmapST': t.get('m_LightmapTilingOffset'),
+                     'lightmapSTDynamic': t.get('m_LightmapTilingOffsetDynamic'), 'explicitProbeSetHash': probe_hash(t) or {f'bytes[{i}]': 0 for i in range(16)}})
         ids.append({'targetObject': p, 'targetPrefab': 0})
     cube = sky.get('m_GeneratedSkyboxReflection') or NONE
-    probes = [(p, o.read_typetree()) for p, o in sf.objects.items() if o.type.name == 'ReflectionProbe']
+    probes = [(p, broken.tree(o, {})) for p, o in sf.objects.items() if o.type.name == 'ReflectionProbe']
     held = [(p, t['m_BakedTexture']) for p, t in probes if (t.get('m_BakedTexture') or NONE)['m_PathID']]
     return {'m_ObjectHideFlags': 0, 'm_CorrespondingSourceObject': NONE, 'm_PrefabInstance': NONE, 'm_PrefabAsset': NONE, 'm_Name': 'LightingData',
             'm_Scene': {'raw': '{fileID: 102900000, guid: %s, type: 3}' % guid}, 'm_Lightmaps': settings.get('m_Lightmaps', []), 'm_AOTextures': [], 'm_LightmapsCacheFiles': [], 'm_LightProbes': NONE,
-            'm_LightmapsMode': settings.get('m_LightmapsMode', 1), 'm_BakedAmbientProbeInLinear': sky['m_AmbientProbe'], 'm_LightmappedRendererData': data, 'm_LightmappedRendererDataIDs': ids,
+            'm_LightmapsMode': settings.get('m_LightmapsMode', 1), 'm_BakedAmbientProbeInLinear': sky.get('m_AmbientProbe', {}), 'm_LightmappedRendererData': data, 'm_LightmappedRendererDataIDs': ids,
             'm_EnlightenSceneMapping': {'m_Renderers': [], 'm_Systems': [], 'm_Probesets': [], 'm_SystemAtlases': [], 'm_TerrainChunks': []}, 'm_EnlightenSceneMappingRendererIDs': [], 'm_Lights': [],
             'm_LightBakingOutputs': [], 'm_BakedReflectionProbeCubemapCacheFiles': [], 'm_BakedReflectionProbeCubemaps': ([cube] if cube['m_PathID'] else []) + [t for _, t in held],
             'm_BakedReflectionProbes': ([{'targetObject': 0, 'targetPrefab': 0}] if cube['m_PathID'] and held else []) + [{'targetObject': p, 'targetPrefab': 0} for p, _ in held],
             'm_EnlightenData': [], 'm_EnlightenDataVersion': 112}
+
+
+# The shaders a 2022.3 build adds to the list of always included ones by itself (their numbers in unity_builtin_extra), in
+# its order. It adds them again when the project lists them too.
+ADDED_BY_BUILDS = (19, 65, 66, 67, 109, 110, 107, 111, 9000, 9001, 9002, 9003, 9004, 9007, 9100, 9102, 9101, 68, 10757, 15309, 15308, 19011, 15304, 15312, 113, 16000, 16001)
+
+
+def own_shaders(listed, builtin):
+    """The always included shaders without the block the build added. builtin(reference): it points into unity_builtin_extra.
+    Only the whole block in its order is recognised; anything else stays as shipped."""
+    ids = [p['m_PathID'] if builtin(p) else None for p in listed]
+    n = len(ADDED_BY_BUILDS)
+    at = next((i for i in range(len(ids) - n + 1) if tuple(ids[i:i + n]) == ADDED_BY_BUILDS), None)
+    return listed if at is None else listed[:at] + listed[at + n:]
 
 
 def editor_form(t, tree):
@@ -127,8 +158,74 @@ def lightmap_quality(ggm):
     """Lightmap encoding of the build (0 low, 1 normal, 2 high): shaders are compiled for one, and it shows in their defines."""
     for o in ggm.objects.values():
         if o.type.name == 'GraphicsSettings':
-            for d in o.read_typetree().get('m_ShaderDefinesPerShaderCompiler') or ():
+            for d in broken.tree(o, {}).get('m_ShaderDefinesPerShaderCompiler') or ():
                 return next((q for q, bit in enumerate((25, 26, 27)) if d['defines_Tier1'][0] >> bit & 1), None)
+
+
+def darkening(peak, opacity):
+    """In 256ths, what the build leaves of every colour of a splash background. peak: the highest colour value anywhere in the
+    picture. Measured in builds: a picture that stays in the darker half is kept as it is, a brighter one is darkened until
+    its peak is down by the overlay's share of 127.5."""
+    return 256 - int(opacity * 32640 / peak) if peak > 128 else 256
+
+
+def splash_source(image, opacity):
+    """(a picture the build makes this kept texture from, its peak) by taking the darkening back; (the texture, None) when no
+    picture with a colour in the brighter half gives it."""
+    image = image if image.mode in ('RGB', 'RGBA') else image.convert('RGBA')
+    kept = max(high for _, high in image.getextrema()[:3])
+    peak = next((m for m in range(255, 128, -1) if m * darkening(m, opacity) >> 8 == kept), None)
+    if peak is None:
+        return image, None
+    k = darkening(peak, opacity)
+    back = {v * k >> 8: v for v in range(peak, -1, -1)}                # the smallest colour that gives each kept one
+    back[kept] = peak                                                   # the peak itself decides how much is taken
+    colours = [back.get(n, n) for n in range(256)]
+    return image.point(colours * 3 + list(range(256)) * (len(image.getbands()) - 3)), peak
+
+
+def splash_backgrounds(r, ggm, tree):
+    """The PlayerSettings fields that select the splash screen's background pictures, written from what the build keeps: the
+    texture Unity made of each, already blurred if the game asked for that, so the project must not blur it again. The
+    texture stays whole, with the sprite on the part shown: the darkening depends on every pixel of it."""
+    out, pictures = {}, {}
+    opacity = tree.get('m_SplashScreenOverlayOpacity', 1)
+    for side in ('Landscape', 'Portrait'):
+        p = tree.get(f'm_SplashScreenBackground{side}') or NONE
+        if not p['m_PathID']:
+            continue
+        t = r.b.target(ggm, p)
+        if not t or t[1] is None or t[2] not in t[1].objects or t[1].objects[t[2]].type.name != 'Texture2D':
+            r.notes['not restored'].append(f'splash screen background image ({side.lower()}): its texture is not in the build')
+            continue
+        image, peak = splash_source(t[1].objects[t[2]].read().image, opacity)
+        kept = max(high for _, high in image.getextrema()[:3])
+        data = io.BytesIO()
+        image.save(data, 'PNG')
+        uv, (w, h) = tree[f'm_SplashScreenBackground{side}Uvs'], image.size
+        rect = tuple(round(v) for v in (uv['x'] * w, uv['y'] * h, uv['width'] * w, uv['height'] * h))
+        pictures.setdefault(data.getvalue(), ((w, h), peak, {}))[2][side] = rect
+        k = (t[1].name, t[2])
+        made = r.at.get(k)
+        if made and made[1] in r.files and [x[:2] for x in r.files[made[1]].objects] == [k] and k not in r.same.values():
+            del r.files[made[1]], r.at[k]                              # the project's build makes its own again
+        if peak is None and kept > 128 and opacity > 0:
+            r.notes['not restored'].append(f'splash screen background image ({side.lower()}): how the build darkened it is not understood, so a rebuild darkens it again')
+    # One file for one picture: of two files that look the same Unity's build keeps one, and the other side gets none.
+    for data, ((w, h), peak, sides) in pictures.items():
+        rel = r.free(f'Assets/Splash/{next(iter(sides))}.png')
+        guid = pf.guid_for(rel)
+        rects = list(dict.fromkeys(sides.values()))
+        meta, sprites = pf.sprite_image(guid, () if rects == [(0, 0, w, h)] else rects)
+        r.w.put(rel, data, meta)
+        for side, rect in sides.items():
+            out[f'splashScreenBackgroundSource{side}'] = {'raw': '{fileID: %d, guid: %s, type: 3}' % (sprites[rects.index(rect)], guid)}
+        r.notes['splash screen background written from the texture the build keeps'].append(
+            f"{rel}: the original picture's name, compression and import settings are lost, and blur, if it had it, is now part of the picture" +
+            ('; the darkening of the overlay is taken back (a picture that never left the darker half was not darkened, and is then brighter here; it builds the same)' if peak else ''))
+    if pictures:
+        out['blurSplashScreenBackground'] = False
+    return out
 
 
 def write(r):
@@ -148,6 +245,10 @@ def write(r):
         if name:
             try:
                 tree, left = cpd.settings_tree(o)
+                if t == 'GraphicsSettings' and 'm_AlwaysIncludedShaders' in tree:
+                    tree = {**tree, 'm_AlwaysIncludedShaders': own_shaders(tree['m_AlwaysIncludedShaders'], lambda p: (b.target(ggm, p) or ('',))[0] == 'unity_builtin_extra')}
+                if t == 'PlayerSettings':
+                    more[t].update(splash_backgrounds(r, ggm, tree))
                 if left:
                     r.notes['project settings partly read'].append(f'{t}: {left} bytes at the end are newer than the known layout')
                 w.put(f'ProjectSettings/{name}.asset', ut.HEADER + ut.document(o.type.value, 1, ut.editor_layout(o.type.value), {**editor_form(t, tree), **more.get(t, {})}, ref) + tail.get(t, ''))
@@ -166,7 +267,7 @@ def write(r):
 def written_by_packages(project):
     """Streaming files that a package adds to every build itself: with the same file in the project, Unity refuses to build."""
     f = project / 'Packages/manifest.json'
-    names = json.loads(f.read_text())['dependencies'] if f.exists() else ()
+    names = json.loads(f.read_text(encoding='utf-8-sig'))['dependencies'] if f.exists() else ()
     return {'UnityServicesProjectConfiguration.json'} if any(n.startswith('com.unity.services.') for n in names) else set()
 
 
@@ -180,7 +281,7 @@ def loose(r):
             to = f'Assets/StreamingAssets/{rel}'
             w.folder(Path(to).parent)
             shutil.copyfile(f, w.root / to)
-            Path(f'{w.root / to}.meta').write_text(pf.default(pf.guid_for(to)), newline='\n')
+            Path(f'{w.root / to}.meta').write_text(pf.default(pf.guid_for(to)), encoding='utf-8', newline='\n')
             r.stats['streaming files'] += 1
     plugins = data / 'Plugins'
     for f in sorted(plugins.rglob('*')) if plugins.exists() else ():
@@ -191,7 +292,7 @@ def loose(r):
         w.folder(Path(to).parent)
         shutil.copyfile(f, w.root / to)
         g = pf.guid_for(to)
-        Path(f'{w.root / to}.meta').write_text(pf.native_library(g, 'x86' if rel.parts[0] == 'x86' else 'x86_64') if f.suffix == '.dll' else pf.default(g), newline='\n')
+        Path(f'{w.root / to}.meta').write_text(pf.native_library(g, 'x86' if rel.parts[0] == 'x86' else 'x86_64') if f.suffix == '.dll' else pf.default(g), encoding='utf-8', newline='\n')
         r.stats['native plugins'] += 1
     if r.catalog:
         rows = {(c.get('project'), c['address'], c['group'], '|'.join(c['labels']), c['guid']) for c in r.catalog if c.get('project')}

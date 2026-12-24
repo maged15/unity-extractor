@@ -12,6 +12,7 @@ On request, objects that repeat without a shipped prefab get a new one, made fro
 """
 import collections, hashlib, re
 
+import broken
 import unity_text as ut
 
 STRUCTURE = {'m_Component', 'm_Father', 'm_Children', 'm_GameObject', 'm_Script', 'm_RootOrder', 'm_LocalEulerAnglesHint'}
@@ -22,6 +23,7 @@ FEW_CANDIDATES = 12
 WORD = re.compile(r'[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+|[^\W\d_a-zA-Z]+')
 REFERENCE = re.compile(r'\{fileID: -?\d+, guid: \w+, type: \d\}')
 ADDING = (2022, 2)          # the first version whose instances list what was added or removed
+UNREADABLE = 'an object cannot be read'
 
 
 class Unlike(Exception):
@@ -70,14 +72,20 @@ class Tree:
             return '?'
         if o.type.name != 'MonoBehaviour':
             return o.type.name
-        s = o.parse_monobehaviour_head().m_Script
+        try:
+            s = o.parse_monobehaviour_head().m_Script
+        except Exception as e:  # noqa: BLE001 -- like no other component, so no copy is made of it
+            broken.note(o, e)
+            return '?'
         t = r.b.target(sf, {'m_FileID': s.m_FileID, 'm_PathID': s.m_PathID})
         if not (t and t[1] and s.m_PathID in t[1].objects):
             return f'{t[1].name if t and t[1] else ""}:{s.m_PathID}'
         known = r.__dict__.setdefault('script_classes', {})        # each bundle has its own copy of a script: the class counts
         k = t[1].name, t[2]
         if k not in known:
-            x = t[1].objects[t[2]].read_typetree()
+            x = broken.tree(t[1].objects[t[2]])
+            if x is None:
+                return '?'
             known[k] = '/'.join((x['m_AssemblyName'].removesuffix('.dll'), x['m_Namespace'], x['m_ClassName']))
         return known[k]
 
@@ -297,6 +305,11 @@ def compare(r, sf, tree, top, s, read, loose=False):
         if total < 3 or len(pairs) * 2 < total:               # too little of the prefab is left to call it a copy
             raise Unlike('too different')
     limit, changes = PER_OBJECT * len(pairs) + 8, []
+    added = [p for _, _, p in out.added] + [q for _, _, t in out.added_objects for q in (tree.tr[t][0], *tree.go[tree.tr[t][0]])]
+    gone = [*out.removed, *(q for g in out.removed_objects for q in (g, *s.tree.go.get(g, ())))]
+    if not all(readable(r, sf, p) for p in (*pairs, *added) if p in sf.objects) or \
+            s.sf is not None and not all(readable(r, s.sf, q) for q in gone if q in s.sf.objects):     # an instance cannot say that one of its objects is missing, nor remove it
+        raise Unlike(UNREADABLE)
 
     def key(home, v):
         t = r.b.target(home, v)
@@ -336,7 +349,10 @@ def compare(r, sf, tree, top, s, read, loose=False):
             if (p in sf.objects) != s.has(q):
                 raise Unlike('missing component')
             continue
-        a, b, node = read(p), s.read(r, q), r.b.node(sf, p)
+        try:
+            a, b, node = read(p), s.read(r, q), r.b.node(sf, p)
+        except Exception:  # noqa: BLE001 -- whatever is wrong with one object, the rest of the game still comes back; it is reported when written
+            raise Unlike(UNREADABLE) from None
         found = []
         for c in node.children:
             if c.name in STRUCTURE:
@@ -361,16 +377,29 @@ def compare(r, sf, tree, top, s, read, loose=False):
     return out
 
 
+def readable(r, sf, pid):
+    if (sf.name, pid) in broken.bad:
+        return False
+    try:
+        r.plain(sf, pid)
+    except Exception:  # noqa: BLE001 -- it is named when it is written
+        return False
+    return True
+
+
 def adds(r):
     return tuple(int(x) for x in re.findall(r'\d+', r.version)[:2]) >= ADDING
 
 
-def try_copy(r, sf, tree, p, s, read, loose=False, count=True):
-    """compare(), with a refusal counted unless it was only a question about a variant."""
+def try_copy(r, sf, tree, p, s, read, loose=False, count=True, lost=None):
+    """compare(), with a refusal counted unless it was only a question about a variant. A prefab refused only because
+    an object cannot be read is added to `lost`."""
     before = collections.Counter(r.missing)
     try:
         return compare(r, sf, tree, p, s, read, loose)
     except Unlike as e:
+        if lost is not None and str(e) == UNREADABLE:
+            lost.append(s)
         if count:
             r.stats[f'prefab copies left as objects: {str(e).split(" only")[0] if " only" in str(e) else e}'] += 1
     finally:
@@ -395,11 +424,21 @@ def best_copy(r, sf, tree, p, read, fits=lambda s: True):
     named = [s for s in candidates if COPY.sub('', s.name) == name]
     if not named and tree.size[p] >= 3:
         named = [s for s in candidates if s.below == tree.below[p]]
-    found = [c for c in (try_copy(r, sf, tree, p, s, read) for s in named[:FEW_CANDIDATES]) if c]
+    lost = []
+    found = [c for c in (try_copy(r, sf, tree, p, s, read, lost=lost) for s in named[:FEW_CANDIDATES]) if c]
     if not found and adds(r):
         other = [s for s in by_name(r).get(name, ()) if fits(s) and s.tree.shape[s.root] != tree.shape[p]]
-        found = [c for c in (try_copy(r, sf, tree, p, s, read, True) for s in other[:FEW_CANDIDATES]) if c]
+        found = [c for c in (try_copy(r, sf, tree, p, s, read, True, lost=lost) for s in other[:FEW_CANDIDATES]) if c]
+    if not found:                               # an unreadable GameObject has a name that nothing is called
+        lost += [s for s in candidates if tree.name[tree.tr[p][0]].startswith(broken.STAND_IN) or s.name.startswith(broken.STAND_IN)]
+        unlinked(r, sf, lost)
     return min(found, key=Copy.cost, default=None)
+
+
+def unlinked(r, sf, lost):
+    """The report says which instances an unreadable object cost."""
+    for s in lost[:1]:
+        r.notes['prefab copies written as plain objects'].append(f'{sf.name}: of prefab "{s.name}", because an object of the copy or of the prefab cannot be read')
 
 
 def words(name):
@@ -433,13 +472,16 @@ def variant(r, outer, index, fits):
     named = {s for n in range(1, len(name)) for i in range(len(name) - n + 1) for s in by_words.get(tuple(name[i:i + n]), ())}
     holding = {s for child in own for s in by_child.get(child, ())
                if s.size < outer.size and items(s.tree, s.root) < size and not named_after(s.name, outer.name) and not collections.Counter(inner_names(s.tree, s.root)) - own}
+    lost = []
     for s in sorted(named | holding, key=lambda s: (s.name, s.guid, s.root)):
         same = s.tree.shape[s.root] == tree.shape[p]
         if not fits(s) or s.size > 2 * outer.size or not same and not adds(r):
             continue
-        c = try_copy(r, sf, tree, p, s, read, not same, False)
+        c = try_copy(r, sf, tree, p, s, read, not same, False, lost)
         if c and (s in named or not (c.removed or c.removed_objects or any(x[1] == 'm_Name' and x[0] != s.tree.tr[s.root][0] for x in c.changes))):
             found.append(c)
+    if not found:
+        unlinked(r, sf, lost)
     # the fewest changes, then the nearest name: that is what makes a chain of variants
     return min(found, key=lambda c: (c.source not in named, c.cost(), -len(words(c.source.name)), c.source.name, c.source.guid), default=None)
 
@@ -685,6 +727,8 @@ def make(r, job):
             if t and t[1] is sf and r.at.get((sf.name, t[2]), (0, None))[1] == home:      # another object of the scene or prefab cannot be part of this one
                 return {'raw': '{fileID: %d}' % (t[2] if t[2] in own else 0)}
             return {'raw': outer(v)}
+        if not all(readable(r, sf, q) for q in own):                        # no new prefab of a copy that is not whole
+            continue
         for q in sorted(own, key=lambda q: (sf.objects[q].type.name != 'GameObject', q)):
             o = sf.objects[q]
             v = resolved(r.plain(sf, q), ref)

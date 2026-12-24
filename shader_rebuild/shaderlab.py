@@ -160,12 +160,12 @@ def state_lines(state: dict) -> list[str]:
         out.append(f'ZClip {"True" if state["zClip"]["val"] else "False"}' if state['zClip']['name'] == NONINIT
                    else f'ZClip [{state["zClip"]["name"]}]')
     if not _is(state['zTest'], 4):
-        out.append(f'ZTest {value(state["zTest"], COMPARE)}')
+        out.append(f'ZTest {value(state["zTest"], ["Off", *COMPARE[1:]])}')      # ShaderLab does not know `ZTest Disabled`
     if not _is(state['zWrite'], 1):
         out.append(f'ZWrite {value(state["zWrite"], ["Off", "On"])}')
     if not _is(state['culling'], 2):
         out.append(f'Cull {value(state["culling"], CULL)}')
-    if not _is(state['conservative'], 0):
+    if 'conservative' in state and not _is(state['conservative'], 0):        # since Unity 2020
         out.append(f'Conservative {value(state["conservative"], ["False", "True"])}')
     if not (_is(state['offsetFactor'], 0) and _is(state['offsetUnits'], 0)):
         out.append(f'Offset {value(state["offsetFactor"])}, {value(state["offsetUnits"])}')

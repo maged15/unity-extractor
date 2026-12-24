@@ -1,5 +1,5 @@
 """Assets Unity imports from a file format of their own: sound, fonts, text, video and shaders."""
-import collections, json, os, re, struct, subprocess, sys, zlib
+import collections, json, os, re, shutil, struct, subprocess, sys, zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -62,7 +62,28 @@ EXTENSION = {'TextAsset': text_ext, 'Font': font_ext, 'AudioClip': audio_ext, 'V
 
 # ---- sound --------------------------------------------------------------------------------------
 # sample rate/channels/CRC32 of the Vorbis setup header -> the import quality that makes Unity write it, measured by importing noise with every setting
-QUALITY = json.loads(Path(__file__).with_name('vorbis_quality.json').read_text())
+QUALITY = json.loads(Path(__file__).with_name('vorbis_quality.json').read_text(encoding='utf-8'))
+
+
+def fmod_setups(wanted):
+    """{CRC32: (setup header, None, None)} for those the FMOD library holds, which comes with UnityPy to decode sound.
+
+    Its encoder is older than today's libvorbis, and some of its headers only it still has. The CRC32 proves a find."""
+    out = {}
+    try:
+        import fmod_toolkit
+    except ImportError:
+        return out
+    for lib in sorted(Path(fmod_toolkit.__file__).parent.joinpath('libfmod').rglob('*fmod*')):
+        data, at = lib.read_bytes() if lib.is_file() else b'', 0
+        while wanted - out.keys() and (at := data.find(b'\x05vorbis', at)) >= 0:
+            crc = zlib.crc32(data[at:at + 7])
+            for end in range(at + 7, min(at + 9000, len(data))):
+                crc = zlib.crc32(data[end:end + 1], crc)
+                if crc in wanted:
+                    out[crc] = data[at:end + 1], None, None
+            at += 1
+    return out
 
 
 def make_setups(wanted):
@@ -81,12 +102,13 @@ def make_setups(wanted):
     rates = [44100, 48000, 22050, 24000, 32000, 16000, 11025, 12000, 8000]
     with ThreadPoolExecutor(8) as ex:
         for rate in rates:
-            if wanted <= out.keys():
+            if wanted <= out.keys() or not shutil.which('ffmpeg'):
                 break
             for r in ex.map(one, [(ch, rate, q) for ch in (1, 2) for q in range(-10, 101)]):
                 if r:
                     out.setdefault(r[0], r[1:])
-    return {c: v for c, v in out.items() if c in wanted}
+    out = {c: v for c, v in out.items() if c in wanted}
+    return {**out, **fmod_setups(wanted - out.keys())}
 
 
 PCM = {1: 1, 2: 2, 3: 3, 4: 4, 5: 4}
@@ -152,26 +174,36 @@ def wav(data):
     return b'RIFF' + struct.pack('<I', 36 + len(body)) + b'WAVEfmt ' + struct.pack('<IHHIIHH', 16, tag, ch, rate, rate * ch * width, ch * width, width * 8) + b'data' + struct.pack('<I', len(body)) + body
 
 
+def quality(rate, channels, crc, made_with=None):
+    """The import quality for a header: as measured, else the one it was made with, else as measured at another rate."""
+    key = f'{rate}/{channels}/{crc:08x}'
+    if key in QUALITY:
+        return QUALITY[key]
+    if made_with is not None:
+        return max(0.0, min(1.0, made_with))
+    return next((v for k, v in QUALITY.items() if k.endswith(f'/{channels}/{crc:08x}')), 0.7)
+
+
 def sound(r, sf, pid, f):
     tree = sf.objects[pid].read_typetree()
     data = resource(r.b, sf, tree)
     if f.rel.endswith('.ogg'):
-        crc = ac.fsb(data)[3]
-        if crc not in r.setups:
+        channels, rate, _, crc, _ = ac.fsb(data)
+        setup, blocks, q = r.setups.get(crc, (None, None, None))
+        blocks = blocks or setup and ac.fitting_blocks(data)
+        if not blocks:
             try:                                                     # not a header libvorbis makes: decode it instead
                 import fmod_toolkit
-                ch, rate = ac.fsb(data)[:2]
-                sound, = fmod_toolkit.raw_to_wav(data, 'sound', ch, rate, False).values()
+                sound, = fmod_toolkit.raw_to_wav(data, 'sound', channels, rate, False).values()
             except Exception as e:  # noqa: BLE001
-                r.notes['sound not recovered'].append(f'{f.rel}: Vorbis header {crc:08x} could not be made, decoding failed ({type(e).__name__})')
+                why = 'could not be made' if shutil.which('ffmpeg') else 'cannot be made without ffmpeg'
+                r.notes['sound not recovered'].append(f'{f.rel}: Vorbis header {crc:08x} {why}, decoding failed ({type(e).__name__})')
                 return
             r.notes['sound decoded to WAV'].append(f.rel)
             f.rel = r.free(f.rel[:-4] + '.wav')
-            r.w.put(f.rel, bytes(sound), pf.audio(f.guid, tree, QUALITY.get(f'{rate}/{ch}/{crc:08x}', 0.7)))
+            r.w.put(f.rel, bytes(sound), pf.audio(f.guid, tree, quality(rate, channels, crc)))
             return
-        setup, blocks, q = r.setups[crc]
-        channels, rate = ac.fsb(data)[:2]
-        r.w.put(f.rel, ac.rebuild(data, {crc: setup}, blocks), pf.audio(f.guid, tree, QUALITY.get('/'.join((str(rate), str(channels), f'{crc:08x}')), max(0.0, min(1.0, q)))))
+        r.w.put(f.rel, ac.rebuild(data, {crc: setup}, blocks), pf.audio(f.guid, tree, quality(rate, channels, crc, q)))
     elif f.rel.endswith('.mp3'):
         r.w.put(f.rel, bank(data)[4], pf.audio(f.guid, tree, 1.0, 1))
     else:
@@ -213,16 +245,27 @@ def shader(r, sf, pid, f):
                     raise
                 r.notes['shader variants of another copy left out'].append(f"{tree['m_ParsedForm']['m_Name']}: {type(e).__name__} {str(e)[:160]}")
                 entry = tool.rebuild(tree, path, r.out / 'Assets', r.d3dasm, visible=visible)
-            Path(f'{path}.meta').write_text(pf.shader(f.guid), newline='\n')
+            Path(f'{path}.meta').write_text(pf.shader(f.guid), encoding='utf-8', newline='\n')
             (r.out / '.unity-extractor/shaders').mkdir(parents=True, exist_ok=True)
-            (r.out / f'.unity-extractor/shaders/{f.guid}.json').write_text(json.dumps({**entry, 'guid': f.guid}))
+            (r.out / f'.unity-extractor/shaders/{f.guid}.json').write_text(json.dumps({**entry, 'guid': f.guid}), encoding='utf-8')
             r.stats['shader programs decompiled'] += entry['programs']
+            if entry.get('depth_not_recognised'):
+                r.notes['shader that only OpenGL draws in full: a depth use was not recognised'].append(f"{tree['m_ParsedForm']['m_Name']}: {'; '.join(entry['depth_not_recognised'])}")
+            if entry.get('precision_widened'):
+                r.notes[WIDENED].append(tree['m_ParsedForm']['m_Name'])
+            if entry.get('sampler_states_lost'):
+                r.notes['shader that other graphics APIs may draw differently: the shipped OpenGL code names no sampler states'].append(tree['m_ParsedForm']['m_Name'])
+            if entry.get('fixed_texture_direction'):
+                r.notes['shader that other graphics APIs may draw upside down: the compiler fixed which way textures run'].append(f"{tree['m_ParsedForm']['m_Name']}: {', '.join(entry['fixed_texture_direction'])}")
+            if entry.get('reversed_depth_only'):
+                r.notes['shader that OpenGL and OpenGL ES draw differently: its code is for a reversed depth buffer'].append(f"{tree['m_ParsedForm']['m_Name']}: {', '.join(entry['reversed_depth_only'])}")
             return
         except Exception as e:  # noqa: BLE001
             r.notes['shader kept as property list'].append(f"{tree['m_ParsedForm']['m_Name']}: {type(e).__name__} {str(e)[:160]}")
     r.w.put(f.rel, property_list(tree), pf.shader(f.guid))
 
 
+WIDENED = 'shader with values of reduced precision that are computed at full precision in the recovered code'
 PASS_TYPE = {'': 0, 'ALWAYS': 0, 'VERTEX': 1, 'VERTEXLM': 2, 'FORWARDBASE': 4, 'FORWARDADD': 5, 'SHADOWCASTER': 8, 'DEFERRED': 10, 'META': 11, 'MOTIONVECTORS': 12}
 
 
@@ -241,14 +284,14 @@ def finish(r):
     """After the workers: one list of the shipped shader variants, and the build step that keeps to it."""
     found = sorted((r.out / '.unity-extractor/shaders').glob('*.json')) if (r.out / '.unity-extractor/shaders').is_dir() else []
     if found:
-        shaders = [json.loads(p.read_text()) for p in found]
+        shaders = [json.loads(p.read_text(encoding='utf-8')) for p in found]
         home = 'Assets/Editor/UnityExtractor'
         r.w.put(f'{home}/shipped-variants.json', json.dumps({'shaders': shaders}, indent=0), pf.text_asset(pf.guid_for(f'{home}/shipped-variants.json')))
         svc, at = collection(shaders), 'Assets/Resources/ShippedShaderVariants.shadervariants'        # in Resources: a build only compiles what it can reach
         if svc:
             r.w.put(at, svc, pf.native(pf.guid_for(at), 20000000))
         for name in ('ShippedShaderVariants.cs', 'ShaderPrograms.cs'):
-            r.w.put(f'{home}/{name}', (Path(__file__).resolve().parent / 'editor' / name).read_text(), pf.script(pf.guid_for(f'{home}/{name}')))
+            r.w.put(f'{home}/{name}', (Path(__file__).resolve().parent / 'editor' / name).read_text(encoding='utf-8'), pf.script(pf.guid_for(f'{home}/{name}')))
 
 
 def compute(r, sf, pid, f):
@@ -259,8 +302,10 @@ def compute(r, sf, pid, f):
         r.w.folder(Path(f.rel).parent)
         try:
             got = rebuild_compute.rebuild_compute(tree, r.out / f.rel, r.out / 'Assets', r.d3dasm)
-            Path(f'{r.out / f.rel}.meta').write_text(pf.compute(f.guid), newline='\n')
+            Path(f'{r.out / f.rel}.meta').write_text(pf.compute(f.guid), encoding='utf-8', newline='\n')
             r.stats['compute programs decompiled'] += got['programs']
+            if got.get('precision_widened'):
+                r.notes[WIDENED].append(tree['m_Name'])
             return
         except Exception as e:  # noqa: BLE001
             r.notes['compute shader not decompiled'].append(f"{tree['m_Name']}: {type(e).__name__} {str(e)[:160]}")
@@ -282,7 +327,9 @@ def write(r, sf, pid, f):
         r.w.put(f.rel, raw_text(sf.objects[pid].read_typetree()), pf.text_asset(f.guid))
     elif t == 'Font':
         tree = sf.objects[pid].read_typetree()
-        r.w.put(f.rel, bytes(x & 255 for x in tree['m_FontData']), pf.font(f.guid, tree))
+        ref = r.refs(sf, f.guid)
+        fallbacks = [x for x in (ref(p) for p in tree.get('m_FallbackFonts') or ()) if x != '{fileID: 0}']
+        r.w.put(f.rel, bytes(x & 255 for x in tree['m_FontData']), pf.font(f.guid, tree, fallbacks))
     elif t == 'VideoClip':
         r.w.put(f.rel, resource(r.b, sf, sf.objects[pid].read_typetree()), pf.video(f.guid))
 
@@ -299,6 +346,8 @@ def prepare(r):
             except Exception as e:  # noqa: BLE001
                 r.notes['sound not recovered'].append(f'{f.rel}: {e}')
     r.setups = make_setups(set(wanted)) if wanted else {}
+    if wanted and not shutil.which('ffmpeg'):
+        r.log('sounds: ffmpeg not found, so most Vorbis sounds can only be decoded, or are left out where that is not possible either')
     if wanted:
         r.log(f'sounds: {len(r.setups)} of {len(wanted)} Vorbis headers made, for {sum(n for c, n in wanted.items() if c in r.setups)} of {sum(wanted.values())} sounds')
     r.d3dasm = None

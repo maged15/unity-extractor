@@ -1,0 +1,16 @@
+unity-extractor, ready to run. Python is inside; nothing has to be installed to open it.
+
+Start
+  Windows: double-click unity-extractor.bat, or drop the game's folder on it
+  Linux:   run ./unity-extractor.sh (in a file manager: right-click, "Run as a program")
+With arguments it is the command line:  unity-extractor.bat recover "<game folder>" "<new project folder>"
+
+Not inside, because they may not be passed on or are too large. Without one the rest still works.
+  A Unity editor, or the .NET SDK (https://dotnet.microsoft.com/download): recovering the game's code as source.
+  ffmpeg with libvorbis on your PATH (https://ffmpeg.org): most Vorbis sounds.
+  fmod_toolkit, only for Vorbis sounds that ffmpeg cannot make again. It holds FMOD, which has a licence of its own:
+      Windows: python\python.exe -m pip install fmod_toolkit==0.1.3
+      Linux:   python/bin/python3 -m pip install fmod_toolkit==0.1.3
+
+Everything about the tool: app/README.md. Licences: LICENSE and THIRD-PARTY-LICENSES.txt.
+Use it only on games you own, and don't share what you extract.

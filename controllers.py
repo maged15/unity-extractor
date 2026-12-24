@@ -103,7 +103,10 @@ class Controller:
         n = nodes[i]
         if not n['m_ChildIndices']:
             clip = n['m_ClipID']
-            return '{fileID: 0}' if clip in (-1, 0xffffffff) else self.ref(self.tree['m_AnimationClips'][clip])
+            if clip not in (-1, 0xffffffff):
+                return self.ref(self.tree['m_AnimationClips'][clip])
+            if n['m_BlendEventID'] in (0, -1, 0xffffffff):                    # no clip and no parameter: no motion. With a parameter it is a tree without motions
+                return '{fileID: 0}'
         kind = n['m_BlendType']
         data = lambda k: (n[k]['data'] if n.get(k) else {})
         edges, spots, direct = data('m_Blend1dData').get('m_ChildThresholdArray', []), data('m_Blend2dData').get('m_ChildPositionArray', []), data('m_BlendDirectData')
@@ -119,7 +122,7 @@ class Controller:
                     line('    m_DirectBlendParameter', self.name(events[k]) if k < len(events) else '') + f"    m_Mirror: {int(child['m_Mirror'])}\n"
         me = self.fid('blend', *at)
         none = lambda e: '' if e in (0xffffffff, -1) else self.name(e)
-        self.out.append((me, f'--- !u!206 &{me}\nBlendTree:\n' + BASE % 1 + line('  m_Name', title) + '  m_Childs:\n' + rows + line('  m_BlendParameter', none(n['m_BlendEventID'])) +
+        self.out.append((me, f'--- !u!206 &{me}\nBlendTree:\n' + BASE % 1 + line('  m_Name', title) + ('  m_Childs:\n' + rows if rows else '  m_Childs: []\n') + line('  m_BlendParameter', none(n['m_BlendEventID'])) +
                          line('  m_BlendParameterY', none(n['m_BlendEventYID'])) + f"  m_MinThreshold: {self.num(min(edges, default=0.0))}\n  m_MaxThreshold: {self.num(max(edges, default=1.0))}\n"
                          f"  m_UseAutomaticThresholds: 0\n  m_NormalizedBlendValues: {int(direct.get('m_NormalizedBlendValues', 0))}\n  m_BlendType: {kind}\n"))
         return '{fileID: %d}' % me

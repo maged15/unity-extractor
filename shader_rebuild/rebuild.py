@@ -29,6 +29,7 @@ import UnityPy
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import cross  # noqa: E402
+import gl_depth  # noqa: E402
 import naming  # noqa: E402
 import plan as planning  # noqa: E402
 import shaderlab as sl  # noqa: E402
@@ -49,11 +50,11 @@ CUBE_SHADOWS = '''#if !defined(SHADER_API_D3D11) && defined(SHADER_STAGE_FRAGMEN
 #endif
 '''
 
-PLAIN_BUFFERS = '''#if defined(SHADER_API_D3D11) || defined(SHADER_API_VULKAN)
+PLAIN_BUFFERS = '''#if defined(SHADER_API_D3D11)
 #define BUFFER(name, slot) cbuffer name : register(slot) {
 #define AT(place) : packoffset(place)
 #define END_BUFFER };
-#else // as in Unity's own shaders: OpenGL wants a buffer declared the same in all programs of a pass, and these hold only what each uses
+#else // OpenGL and Vulkan want a buffer laid out the same in all programs of a pass, and these hold only what each uses
 #define BUFFER(name, slot)
 #define AT(place)
 #define END_BUFFER
@@ -80,6 +81,8 @@ def without_names(dxbc: bytes) -> bytes:
     from there would be used instead of the plain registers that `naming` replaces with Unity's own names."""
     count = struct.unpack_from('<I', dxbc, 28)[0]
     chunks = [dxbc[at:at + 8 + struct.unpack_from('<I', dxbc, at + 4)[0]] for at in struct.unpack_from(f'<{count}I', dxbc, 32)]
+    if any(c[:4] == b'DXIL' for c in chunks):          # the same container, with LLVM bitcode inside
+        raise RebuildError('a program compiled to DXIL (#pragma use_dxc or shader model 6), which cannot be decompiled')
     kept = [c for c in chunks if c[:4] not in (b'RDEF', b'SDBG', b'SPDB', b'STAT')]
     if len(kept) == count:
         return dxbc
@@ -88,6 +91,39 @@ def without_names(dxbc: bytes) -> bytes:
         offsets.append(at)
         at += len(c)
     return dxbc[:24] + struct.pack(f'<II{len(kept)}I', at, len(kept), *offsets) + b''.join(kept)
+
+
+def plain_loops(text: str) -> str:
+    """Without the `continue`s after which nothing of the loop's turn is left anyway. Unity's translator to GLSL and SPIR-V writes
+    broken code for some of them; the program is the same without. Braces are on lines of their own, as d3dasm writes them."""
+    lines = text.split('\n')
+    code = [x.strip() for x in lines]
+    opened, stack = {}, []                              # line of a `}` -> line of its `{`
+    for i, x in enumerate(code):
+        if x == '{':
+            stack.append(i)
+        elif x.startswith('}') and stack:
+            opened[i] = stack.pop()
+    closes = {a: b for b, a in opened.items()}
+
+    def last(i):
+        j = i + 1
+        while j < len(code):
+            if not code[j]:
+                j += 1
+                continue
+            if j not in opened:
+                return False
+            head = code[opened[j] - 1]
+            if re.match(r'(\[\w+(\(\w+\))?\] )?(while|for)\b|do$', head):
+                return True
+            if not (head.startswith(('if', 'else')) or head == '{' or head.endswith((';', '}'))):
+                return False                            # a switch or one of its cases: it would fall through
+            j += 1
+            while j < len(code) and code[j].startswith('else'):     # the other ways of the same `if`
+                j = closes.get(j + 1, len(code)) + 1
+        return False
+    return '\n'.join(x for i, x in enumerate(lines) if code[i] != 'continue;' or not last(i))
 
 
 def decompile(dxbc: bytes, stamp: str) -> str:
@@ -111,6 +147,23 @@ def decompile(dxbc: bytes, stamp: str) -> str:
     text = out.read_text()
     if 'not decompiled' in text:
         raise RebuildError(f'{sha[:12]}: ' + re.search(r'not decompiled: (.*)', text).group(1))
+    return plain_loops(text)
+
+
+READ_MODE = re.compile(r'\b(nointerpolation|noperspective centroid|noperspective sample|noperspective|centroid|sample) \w+ _i\w+ : (\w+)')
+
+
+def interpolated(text: str, readers) -> str:
+    """The program in front of the fragment program, its outputs interpolated as `readers`, the fragment programs, declare
+    them. Only values of one mode share a register and a compiled output says none, so fxc would pack them in another way
+    than the next stage reads them."""
+    modes = {}
+    for reader in readers:
+        for mode, semantic in READ_MODE.findall(reader):
+            modes.setdefault(semantic, set()).add(mode)
+    for semantic, found in modes.items():
+        if len(found) == 1 and not semantic.startswith('SV_'):          # a system value has its own register
+            text = re.sub(rf'(?<!\w)(?:nointerpolation )?((?:min\d+)?(?:float|int|uint)[234]? _o\w+ : {semantic})\b', rf'{min(found)} \1', text)
     return text
 
 
@@ -143,6 +196,37 @@ def meta_shader(guid: str) -> str:
 
 def guid_for(path: str) -> str:
     return hashlib.md5(('unity-extractor/' + path).encode()).hexdigest()
+
+
+def linked(plan) -> tuple[dict, dict]:
+    """({stage: [(keywords, all keywords they are picked from, variant, text)]}, {stage: fallback text}) of translated programs.
+    The varyings between stages are agreed for each keyword combination by itself, so a program carries only what its partners there
+    use: all of a pass together can be more than a geometry program may write. A program that comes out the same in every combination
+    of its stage's keywords is picked by those, else by the whole combination."""
+    own = {s: {} for s in plan.stages}
+    for s, variants in plan.stages.items():
+        for v in variants:
+            own[s].setdefault(v.keywords, v)
+    every = set().union(*plan.relevant.values())
+    written, texts, fallback = {}, {s: {} for s in plan.stages}, {}
+    for combo in sorted(plan.combos, key=sorted):
+        here = {s: own[s][combo & plan.relevant[s]] for s in plan.stages}
+        key = tuple(id(v.program) for v in here.values())
+        if key not in written:
+            shared = cross.links({us.STAGE_NAMES[s]: [v.program] for s, v in here.items()})
+            written[key] = {s: v.program.finish(shared) for s, v in here.items()}
+        for s, v in here.items():
+            texts[s].setdefault(v.keywords, {})[combo] = written[key][s]
+            fallback.setdefault(s, written[key][s])            # of one combination for all stages, so they fit each other
+    out = {}
+    for s, groups in texts.items():
+        out[s] = []
+        for keywords, by_combo in groups.items():
+            if len(set(by_combo.values())) == 1:
+                out[s].append((keywords, plan.relevant[s], own[s][keywords], next(iter(by_combo.values()))))
+            else:
+                out[s] += [(combo, every, own[s][keywords], text) for combo, text in by_combo.items()]
+    return out, fallback
 
 
 def rebuild(tree: dict, shader_path: Path, assets: Path, stamp: str, more=(), visible=False) -> dict:
@@ -184,7 +268,7 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
         for pi, p in enumerate(ss['m_Passes']):
             if p['m_Type'] == 0:
                 plans[(si, pi)] = planning.plan_pass(blob, p, names, flags, [(b, q['m_SubShaders'][si]['m_Passes'][pi], *us.keywords(q)) for b, q in more])
-    used = set().union(*[set().union(*pl.combos) for pl in plans.values() if pl])
+    used = set().union(*[set().union(*pl.combos) | pl.defined for pl in plans.values() if pl])
     every = dict(zip(names, flags))
     for _, q in more:
         every = {**dict(zip(*us.keywords(q))), **every}
@@ -220,27 +304,17 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
             if plan is not None:
                 inner += ['', 'HLSLPROGRAM']
                 inner += [f'#pragma {sl.PRAGMA[s]} {sl.ENTRY[s]}' for s in plan.stages]
-                inner += plan.targets + plan.declarations + unused
+                instanced = any(getattr(v.program, 'instances', 1) > 1 for v in plan.stages.get('progGeometry', ()))     # shader model 5
+                inner += (['#pragma target 5.0'] if instanced or plan.stages.get('progHull') else plan.targets) + plan.declarations + unused
                 unused = []
                 first = True
-                shared = None
-                if platform != us.D3D11:
-                    shared = cross.link(*({id(v.program): v.program for v in plan.stages.get(s, ())}.values() for s in ('progVertex', 'progFragment')))
-                    written = {}
+                translated, fallback = linked(plan) if platform != us.D3D11 else ({}, {})
                 for stage, variants in plan.stages.items():
                     inner.append(f'#{"if" if first else "elif"} defined({sl.STAGE_MACRO[stage]})')
                     first = False
                     chosen = {}
-                    for v in variants:
-                        if v.program is not None:
-                            if id(v.program) not in written:
-                                written[id(v.program)] = v.program.finish(shared)
-                            named = written[id(v.program)]
-                        else:
-                            named, report = naming.name_program(decompile(v.dxbc, stamp), v.params)
-                            named = plain_buffers(named)
-                            if re.search(r'^TextureCube\w*<[^;]*> (\w+)[^;]*;(?=[\s\S]*\b\1\.SampleCmpLevelZero\()', named, re.M):
-                                named = CUBE_SHADOWS + named
+
+                    def store(v, named):
                         header = (f'// {pf["m_Name"]}, pass {si}.{pi} {state["m_Name"] or ""} {stage[4:].lower()} '
                                   f'program for keywords [{" ".join(sorted(v.keywords))}]\n'
                                   + (f'// shipped DXBC sha256 {v.digest}; decompiled by d3dasm, names from Unity\n' if v.program is None else
@@ -249,13 +323,24 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
                         key = hashlib.sha256(text.split('\n', 2)[2].encode()).hexdigest()[:16]
                         fname = f'{PREFIX[stage]}_{key}.hlsl'
                         files.setdefault(fname, text)
-                        chosen.setdefault(v.keywords, fname)
-                    relevant = plan.relevant[stage]
-                    for i, (kws, fname) in enumerate(sorted(chosen.items(), key=lambda kv: sorted(kv[0]))):
+                        return fname
+
+                    for keywords, relevant, v, named in translated.get(stage, ()):
+                        chosen.setdefault((keywords, frozenset(relevant)), store(v, named))
+                    feeds = platform == us.D3D11 and stage == next((s for s in ('progGeometry', 'progDomain', 'progVertex') if s in plan.stages), None)
+                    readers = [decompile(v.dxbc, stamp) for v in plan.stages.get('progFragment', ())] if feeds else []
+                    for v in variants if platform == us.D3D11 else ():
+                        named, report = naming.name_program(decompile(v.dxbc, stamp), v.params)
+                        named = plain_buffers(interpolated(named, readers))
+                        if re.search(r'^TextureCube\w*<[^;]*> (\w+)[^;]*;(?=[\s\S]*\b\1\.SampleCmpLevelZero\()', named, re.M):
+                            named = CUBE_SHADOWS + named
+                        chosen.setdefault((v.keywords, frozenset(plan.relevant[stage])), store(v, named))
+                    for i, ((kws, relevant), fname) in enumerate(sorted(chosen.items(), key=lambda kv: sorted(kv[0][0]))):
                         inner.append(f'\t#{"if" if i == 0 else "elif"} {planning.condition(kws, relevant)}')
                         inner.append(f'\t\t#include "{folder_name}/{fname}"')
                     inner.append('\t#else')
-                    inner.append(f'\t\t#include "{folder_name}/{next(iter(chosen.values()))}"')
+                    last = store(variants[0], fallback[stage]) if fallback else next(iter(chosen.values()))
+                    inner.append(f'\t\t#include "{folder_name}/{last}"')
                     inner.append('\t#endif')
                 inner += ['#endif', 'ENDHLSL']
                 whitelist['passes'].append({'subshader': si, 'pass': pi,
@@ -264,6 +349,27 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
                                             'lightmode': dict(state['m_Tags']['tags']).get('LIGHTMODE', '')})
             lines += ['\t\tPass', '\t\t{'] + [f'\t\t\t{x}' if x else '' for x in inner] + ['\t\t}']
         lines.append('\t}')
+    depth = sorted(blob.__dict__.get('depth_notes', ()))
+    if depth:
+        lines.insert(2, f'\t// Only OpenGL draws all of this shader: the OpenGL code it comes from has a depth use that was not recognised ({"; ".join(depth)}).')
+        whitelist['depth_not_recognised'] = depth
+    elif platform not in (us.GLCORE, us.GLES3, us.GLES2):       # D3D, Vulkan and Metal all reverse depth
+        uses = sorted(set().union(*map(gl_depth.one_way, files.values())))
+        if uses:
+            lines.insert(2, f'\t// Made for a reversed depth buffer. OpenGL and OpenGL ES draw it differently: it uses {", ".join(uses)}.')
+            whitelist['reversed_depth_only'] = uses
+    if any(getattr(v.program, 'widened', False) for plan in plans.values() if plan is not None for vs in plan.stages.values() for v in vs):
+        lines.insert(2, '\t// Not all reduced precision comes back: some values that the shipped code takes as reduced are computed at full precision.')
+        whitelist['precision_widened'] = True
+    if platform in (us.GLCORE, us.GLES3, us.GLES2) and any(map(cross.sampled_twice, files.values())):
+        lines.insert(2, '\t// Direct3D, Vulkan and Metal may draw this differently: the shipped OpenGL code names no sampler states, and it samples a\n'
+                        '\t// texture twice in the same way, as only two different states would. Both take the state of the texture here.')
+        whitelist['sampler_states_lost'] = True
+    turned = sorted(set().union(*(gl_depth.fixed_direction(x, platform in (us.GLCORE, us.GLES3, us.GLES2)) for x in files.values())))
+    if turned:
+        other = 'Direct3D, Vulkan and Metal' if platform in (us.GLCORE, us.GLES3, us.GLES2) else 'OpenGL and OpenGL ES'
+        lines.insert(2, f'\t// {other} may draw this upside down: the compiler fixed which way textures run. It has {", ".join(turned)}.')
+        whitelist['fixed_texture_direction'] = turned
     if pf['m_FallbackName']:
         lines.append(f'\tFallback {sl.quote(pf["m_FallbackName"])}')
     for dep in pf['m_Dependencies']:  # {'from': 'BaseMapShader', 'to': 'Hidden/..._Base...'}

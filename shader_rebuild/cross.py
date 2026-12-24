@@ -9,12 +9,15 @@ Anything outside that style raises Unsupported; the shader then keeps its proper
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+import struct
+from dataclasses import dataclass, field, replace
+
+import bits
 
 TOKEN = re.compile(r'\s+|//[^\n]*|/\*.*?\*/|(?P<num>0[xX][0-9a-fA-F]+[uU]?|(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?[uUfFhH]?)|(?P<id>[A-Za-z_][\w]*(?:::[A-Za-z_]\w*)*)|(?P<op>\[\[|\]\]|<<=|>>=|\+\+|--|&&|\|\||<<|>>|[-+*/%&|^<>=!]=|[-+*/%&|^<>=!~?:;,.(){}\[\]])', re.S)
 BINARY = [('||',), ('&&',), ('|',), ('^',), ('&',), ('==', '!='), ('<', '>', '<=', '>='), ('<<', '>>'), ('+', '-'), ('*', '/', '%')]
 SKIP = {'highp', 'mediump', 'lowp', 'precise', 'const', 'invariant', 'readonly', 'writeonly', 'coherent', 'restrict', 'smooth', 'constant', 'device', 'thread', 'UNITY_UNIFORM', 'volatile'}
-RENAMED = {'fract': 'frac', 'mix': 'lerp', 'inversesqrt': 'rsqrt', 'roundEven': 'round', 'rint': 'round', 'fma': 'mad', 'dFdx': 'ddx', 'dFdy': 'ddy', 'dfdx': 'ddx', 'dfdy': 'ddy', 'dFdxCoarse': 'ddx', 'dFdyCoarse': 'ddy',
+RENAMED = {'fract': 'frac', 'mix': 'lerp', 'inversesqrt': 'rsqrt', 'roundEven': 'round', 'rint': 'round', 'fma': 'mad', 'dFdx': 'ddx', 'dFdy': 'ddy', 'dfdx': 'ddx', 'dfdy': 'ddy', 'dFdxCoarse': 'ddx_coarse', 'dFdyCoarse': 'ddy_coarse',
            'dFdxFine': 'ddx_fine', 'dFdyFine': 'ddy_fine', 'bitCount': 'countbits', 'popcount': 'countbits', 'bitfieldReverse': 'reversebits', 'reverse_bits': 'reversebits', 'findMSB': 'firstbithigh', 'findLSB': 'firstbitlow',
            'fmod': 'fmod', 'isnan': 'isnan', 'isinf': 'isinf', 'atan2': 'atan2'}
 SAME = {'abs', 'acos', 'asin', 'atan', 'ceil', 'clamp', 'cos', 'cosh', 'cross', 'exp', 'exp2', 'floor', 'log', 'log2', 'max', 'min', 'normalize', 'pow', 'reflect', 'round', 'rsqrt', 'saturate', 'sign', 'sin', 'sinh', 'sqrt', 'tan', 'tanh', 'trunc', 'step', 'smoothstep', 'ldexp'}
@@ -44,10 +47,11 @@ class T:
     dims: tuple = ()
     kind: str = 'num'               # num, struct, tex, sampler, void
     info: dict = field(default_factory=dict)
+    low: str = field(default='', compare=False)         # `min16float` and kin: what is declared and converted to
 
     @property
     def text(self):
-        return self.base + (str(self.n) if self.n > 1 else '')
+        return (self.low or self.base) + (str(self.n) if self.n > 1 else '')
 
 
 @dataclass
@@ -66,6 +70,69 @@ def num(base, n=1):
     return T(base, n)
 
 
+# What each language calls reduced precision, and the HLSL type that compiles to it again.
+QUALIFIED = {('mediump', 'float'): 'min16float', ('mediump', 'int'): 'min16int', ('mediump', 'uint'): 'min16uint',
+             ('lowp', 'float'): 'min10float', ('lowp', 'int'): 'min16int', ('lowp', 'uint'): 'min16uint'}
+NARROW = {'half': 'min16float', 'short': 'min16int', 'ushort': 'min16uint'}
+
+
+def half_holds(text):
+    """Whether a literal is the same number at 16 bits."""
+    try:
+        v = float(text.rstrip('u'))
+        return struct.unpack('<e', struct.pack('<e', v))[0] == v
+    except (ValueError, OverflowError):
+        return False
+
+
+def inherited(to, args):
+    """A GLSL constructor has the precision of what goes into it: the HLSL one must say so, or it converts up."""
+    named = [a for a in args if not LITERAL.fullmatch(a.text)]
+    low = QUALIFIED.get(('mediump', to.base))
+    if low and named and all(a.t.low for a in named) and all(half_holds(a.text) for a in args if a not in named):
+        return replace(to, low=low)
+    return to
+
+
+def constant(e):
+    """Whether an operand is made of literals that keep their value at 16 bits."""
+    m = re.fullmatch(r'(?:(?:float|int|uint)[234])?\((.*)\)', e.text)
+    return all(LITERAL.fullmatch(x) and half_holds(x) for x in (m[1].split(', ') if m else [e.text]))
+
+
+def matched(a, b):
+    """Two operands and the precision of their operation. A constant takes the other side's: `float3(..)` is full."""
+    low = a.t.low or b.t.low
+    if not low or not all(x.t.low or constant(x) for x in (a, b)):
+        return a, b, ''
+    a, b = (x if x.t.low or LITERAL.fullmatch(x.text) else E(f'min16{x.text}', replace(x.t, low=low), x.atom) for x in (a, b))
+    return a, b, low
+
+
+LITERAL = re.compile(r'-?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?u?')
+BY_BITS = re.compile(r'asfloat\(0x([0-9a-f]{8})u\)')
+
+
+def real(value):
+    """A literal that must be written by its bits, because a compiler would not keep them (a denormal, -0.0), or None."""
+    if abs(value) > 1.2e-38 or value == 0.0 and str(value) != '-0.0':
+        return None
+    word, = struct.unpack('<I', struct.pack('<f', value))
+    return E(f'asfloat(0x{word:08x}u)', num('float')) if word and not word & 0x7f800000 else None
+
+
+
+
+
+def lowered(t, words):
+    """`t` with the precision that a GLSL declaration's qualifiers give it."""
+    for word in words:
+        low = QUALIFIED.get((word, t.info['base'] if t.kind == 'tex' else t.base))
+        if low:
+            return replace(t, info={**t.info, 'low': low}) if t.kind == 'tex' else replace(t, low=low) if t.kind == 'num' else t
+    return t
+
+
 def number_type(word):
     """T of a scalar, vector or matrix type name in either language, or None."""
     m = re.fullmatch(r'(b|i|u|d)?vec([234])', word)
@@ -73,8 +140,29 @@ def number_type(word):
         return num({None: 'float', 'b': 'bool', 'i': 'int', 'u': 'uint'}.get(m[1], 'float'), int(m[2]))
     m = re.fullmatch(r'(float|int|uint|bool|half|short|ushort)([234])?', word)
     if m:
-        return num({'short': 'int', 'ushort': 'uint'}.get(m[1], m[1]), int(m[2] or 1))
+        t = num({'short': 'int', 'ushort': 'uint'}.get(m[1], m[1]), int(m[2] or 1))
+        return replace(t, low=NARROW[m[1]]) if m[1] in NARROW else t
     return None
+
+
+def sampled_twice(hlsl):
+    """Whether a block samples a texture twice in the same way. A compiler keeps one of two such calls unless their sampler
+    states differ, and OpenGL code names no sampler states: the recovered program takes the texture's own for both."""
+    seen = {}                                                   # the right side of a sampling statement -> the names it reads
+    for line in hlsl.split('\n'):
+        m = re.fullmatch(r'\s*(\w+)(?:\.[xyzw]+)? = (.*);', line)
+        if not m:
+            seen.clear()                                        # the end of a block, or a statement that is not followed
+            continue
+        call = re.search(r'\.(Sample|Gather)\w*\(', m[2])
+        if call and m[2] in seen:
+            return True
+        seen = {k: v for k, v in seen.items() if m[1] not in v}
+        if call:
+            read = set(re.findall(r'(?<![\w.])[A-Za-z_]\w*', m[2]))
+            if m[1] not in read:
+                seen[m[2]] = read
+    return False
 
 
 # ---- preprocessor -------------------------------------------------------------------------------
@@ -174,6 +262,9 @@ class Port:
 class Program:
     """One stage's text, translated. `hlsl(entry)` gives the file."""
 
+    inherits = False
+    widened = False                     # whether a value the program computes at reduced precision comes back at full
+
     def __init__(self, text, stage, defines=None):
         self.stage = stage
         self.tok = tokens(preprocess(text, defines or {}))
@@ -184,6 +275,8 @@ class Program:
         self.depth, self.compare, self.sampled = 0, set(), set()
         self.used, self.group = set(), None
         self.builtin = {}
+        self.input_shape, self.output_shape, self.instances, self.max_vertices = None, None, 1, None
+        self.tess, self.points, self.patches, self.builtins, self.incoming, self.reach, self.agreed = {}, 0, [], set(), set(), 0, []
 
     # ---- tokens
     def peek(self, k=0):
@@ -257,7 +350,7 @@ class Program:
         if m:
             rows, cols = int(m[1]), int(m[2])
             count = t.dims[0] // cols if t.dims else 1
-            return f'{t.base}{rows}x{cols} {m[3]}' + (f'[{count}]' if count > 1 else ''), m[3]
+            return f'{t.low or t.base}{rows}x{cols} {m[3]}' + (f'[{count}]' if count > 1 else ''), m[3]
         return f'{t.text} {name}' + ''.join(f'[{d}]' for d in t.dims), name
 
     # ---- expressions
@@ -280,7 +373,8 @@ class Program:
             b = self.binary(level + 1)
             n = max(a.t.n, b.t.n)
             base = 'bool' if op in ('==', '!=', '<', '>', '<=', '>=', '&&', '||') else a.t.base
-            a = E(f'{a.p} {op} {b.p}', num(base, n), False)
+            a, b, low = matched(a, b) if self.inherits else (a, b, '')
+            a = E(f'{a.p} {op} {b.p}', replace(num(base, n), low='' if base == 'bool' else low), False)
         return a
 
     def unary(self):
@@ -288,6 +382,9 @@ class Program:
         if op in ('-', '+', '!', '~'):
             self.next()
             e = self.unary()
+            word = BY_BITS.fullmatch(e.text)
+            if word and op == '-':                                      # the sign is one of the bits
+                return E(f'asfloat(0x{int(word[1], 16) ^ 0x80000000:08x}u)', e.t)
             return E(f'{op}{e.p}', num('bool' if op == '!' else e.t.base, e.t.n), False)
         if op in ('++', '--'):
             self.next()
@@ -323,12 +420,15 @@ class Program:
         if t and (t[0].isdigit() or t[0] == '.'):
             low = t.lower()
             if low.startswith('0x'):
-                return E(low, num('uint' if low.endswith('u') else 'int'))
+                if low.endswith('u'):
+                    return E(low, num('uint'))
+                v = int(low, 16)                        # HLSL reads a hexadecimal literal as unsigned: Metal's `0x3<i` must not
+                return E(str(v), num('int')) if v < 1 << 31 else E(f'int({low})', num('int'))
             if low.endswith('u'):
                 return E(low, num('uint'))
             if re.search(r'[.e]', low) or low[-1] in 'fh':
                 low = low.rstrip('fh')
-                return E(low if re.search(r'[.e]', low) else low + '.0', num('float'))
+                return real(float(low)) or E(low if re.search(r'[.e]', low) else low + '.0', num('float'))
             return E(low, num('int'))
         if not re.match(r'[A-Za-z_]', t):
             raise Unsupported(f'{t!r} in an expression, before {" ".join(self.tok[self.at:self.at + 8])}')
@@ -360,9 +460,10 @@ class Program:
         return v
 
     def built(self, to, args):
+        to = inherited(to, args) if self.inherits else to
         if len(args) == 1:
             a = args[0]
-            if a.t.base == to.base and a.t.n == to.n:
+            if a.t.base == to.base and a.t.n == to.n and (self.inherits or a.t.low == to.low):    # Metal's `int(short)` widens
                 return a
             return E(f'({to.text}){a.p}', to, False)
         have = 0
@@ -433,7 +534,7 @@ class Program:
             self.need('(')
             return self.method(e, name, self.args())
         if e.t.kind == 'num' and not e.t.dims and re.fullmatch('[xyzw]{1,4}|[rgba]{1,4}', name):
-            return E(f'{e.p}.{name}', num(e.t.base, len(name)))
+            return E(f'{e.p}.{name}', replace(num(e.t.base, len(name)), low=e.t.low))
         raise Unsupported(f'.{name} of {e.text}')
 
     def value(self, text, name, t):
@@ -454,7 +555,9 @@ class Program:
             return E(f'({a[0].p} {COMPARED[name]} {a[1].p})', num('bool', a[0].t.n))
         if name in BITS:
             to, base = BITS[name]
-            return E(f'{to}({a[0].text})', num(base, a[0].t.n))
+            # `asfloat` takes no 16 bit integers, and `asuint` no 16 bit floats
+            wide = f'({num("float" if a[0].t.base == "float" else "int", a[0].t.n).text}){a[0].p}' if a[0].t.low else a[0].text
+            return E(f'{to}({wide})', num(base, a[0].t.n))
         if name in ('dot', 'length', 'distance'):
             return E(f'{name}({", ".join(x.text for x in a)})', num(a[0].t.base))
         if name in ('any', 'all'):
@@ -493,7 +596,7 @@ class Program:
 
     # ---- texture calls shared by both languages
     def cut(self, e, a, b):
-        return E(f'{e.p}.{AXES[a:b]}', num(e.t.base, b - a)) if e.t.n != b - a else e
+        return E(f'{e.p}.{AXES[a:b]}', replace(num(e.t.base, b - a), low=e.t.low)) if e.t.n != b - a else e
 
     def sampler_for(self, tex, compare=False):
         name = f'sampler{tex}'
@@ -502,12 +605,13 @@ class Program:
 
     def tex_call(self, how, e, sampler, uv, extra=(), n=4, method=None):
         args = [x for x in (sampler, uv.text, *(x.text for x in extra)) if x]
-        return E(f'{e.text}.{method or how}({", ".join(args)})', num(e.t.info.get('base', 'float'), 1 if e.t.info.get('single') and not how.startswith('Gather') else n))
+        got = num(e.t.info.get('base', 'float'), 1 if e.t.info.get('single') and not how.startswith('Gather') else n)
+        return E(f'{e.text}.{method or how}({", ".join(args)})', replace(got, low=e.t.info.get('low') or ''))
 
     def size_helper(self, e, lod):
         i = e.t.info
         shape = ('Texture2DMS' if i['ms'] else 'Texture' + i['dim']) + ('Array' if i['array'] else '')
-        kind = f'RW{shape}<{self.item(i)}>' if i['image'] else 'Buffer<float4>' if i['dim'] == 'Buffer' else f'{shape}<{i["base"]}{"" if i.get("single") else 4}>'
+        kind = f'RW{shape}<{self.item(i)}>' if i['image'] else 'Buffer<float4>' if i['dim'] == 'Buffer' else f'{shape}<{i.get("low") or i["base"]}{"" if i.get("single") else 4}>'
         n = (2 if i['dim'] == 'Cube' else COORDS[i['dim']]) + i['array']
         v = ', '.join('whde'[k] for k in range(n))
         levels = not (i['ms'] or i['image'] or i['dim'] == 'Buffer')
@@ -563,10 +667,15 @@ class Program:
             self.need('(')
             e = self.expression()
             self.need(')')
-            if e.text == 'false' and t == 'if':
-                keep, self.lines = self.lines, []
-                self.body_of()
-                self.lines = keep
+            if e.text in ('true', 'false') and t == 'if':
+                # Only the side taken: Unity's compilers miscompile a loop whose body is `if (true) { .. continue; } else break;`.
+                for side in ('true', 'false'):
+                    if side == 'false' and not self.take('else'):
+                        break
+                    keep = len(self.lines)
+                    self.body_of()
+                    if side != e.text:
+                        del self.lines[keep:]
                 return None
             self.out(f'{t} ({e.text})')
             if t == 'switch':
@@ -653,14 +762,15 @@ class Program:
             return ''
         if not self.declares():
             return self.assignment()
-        constant = False
+        words = []
         while self.peek() in SKIP:
-            constant |= self.next() == 'const'
-        t = self.type_of(self.next())
+            words.append(self.next())
+        constant = 'const' in words
+        t = lowered(self.type_of(self.next()), words)
         out = []
         while True:
             name = self.next()
-            u = T(t.base, t.n, self.dims(), t.kind, t.info)
+            u = replace(t, dims=self.dims())
             if self.stage_struct(name, u):
                 return ''
             decl = name + ''.join(f'[{d}]' for d in u.dims)
@@ -670,7 +780,7 @@ class Program:
                         pass
                     decl += ' = {' + ', '.join(x.text for x in self.args()) + '}'
                 else:
-                    decl += f' = {self.expression().text}'
+                    decl += f' = {self.converted(self.expression(), u).text}'
             self.scope[-1][name] = E(name, u)
             out.append(decl)
             if not self.take(','):
@@ -683,12 +793,20 @@ class Program:
         if op == '=' or op in ('+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '<<=', '>>='):
             self.next()
             v = self.expression()
+            if op == '=':
+                v = self.converted(v, e.t)
             if e.special and e.special[0] == 'rawitem':
                 if op != '=':
                     v = E(f'{e.text} {op[:-1]} {v.p}', e.t, False)
                 return f'{e.special[1]}.Store({e.special[2]}, {v.text})'
             return f'{e.text} {op} {v.text}'
         return e.text
+
+    def converted(self, e, to):
+        """Metal turns integers into floats by itself; said aloud, so that no one takes them for bits."""
+        if to.base == 'float' and e.t.base in ('int', 'uint', 'bool') and e.t.kind == 'num' and not to.dims:
+            return E(f'({num("float", e.t.n).text}){e.p}', num('float', e.t.n), False)
+        return e
 
     def stage_struct(self, name, t):
         return False
@@ -698,7 +816,9 @@ class Program:
         return [HELPERS[h] for h in sorted(x for x in self.helpers if isinstance(x, str))] + [h[2] for h in sorted(x for x in self.helpers if not isinstance(x, str))]
 
 
-ENTRY = {'vertex': 'vert', 'fragment': 'frag', 'compute': 'main'}
+ENTRY = {'vertex': 'vert', 'hull': 'hull', 'domain': 'domain', 'geometry': 'geom', 'fragment': 'frag', 'compute': 'main'}
+CORNERS = {'points': ('point', 1), 'lines': ('line', 2), 'triangles': ('triangle', 3), 'lines_adjacency': ('lineadj', 4), 'triangles_adjacency': ('triangleadj', 6)}
+STREAMS = {'points': 'PointStream', 'line_strip': 'LineStream', 'triangle_strip': 'TriangleStream'}
 SYSTEM = {'gl_Position': 'SV_Position', 'gl_FragDepth': 'SV_Depth', 'gl_VertexID': 'SV_VertexID', 'gl_InstanceID': 'SV_InstanceID', 'gl_VertexIndex': 'SV_VertexID', 'gl_InstanceIndex': 'SV_InstanceID', 'gl_PrimitiveID': 'SV_PrimitiveID',
           'gl_SampleID': 'SV_SampleIndex', 'gl_Layer': 'SV_RenderTargetArrayIndex', 'gl_GlobalInvocationID': 'SV_DispatchThreadID', 'gl_LocalInvocationID': 'SV_GroupThreadID', 'gl_WorkGroupID': 'SV_GroupID', 'gl_LocalInvocationIndex': 'SV_GroupIndex'}
 SYSTEM_TYPE = {'gl_Position': num('float', 4), 'gl_FragDepth': num('float'), 'gl_VertexID': num('int'), 'gl_InstanceID': num('int'), 'gl_VertexIndex': num('int'), 'gl_InstanceIndex': num('int'), 'gl_PrimitiveID': num('int'),
@@ -729,20 +849,65 @@ def fitted(text, t, to):
     return f'({text}).{AXES[:to.n]}' if t.n > to.n else text if t.n == to.n else f'{to.text}({text}, {", ".join(["0"] * (to.n - t.n))})'
 
 
-def link(vertex, fragment):
-    """One list of varyings for every program of a pass: Direct3D matches the two stages by position, so all must declare the same."""
+def link(first, then):
+    """One list of varyings for every program of two adjoining stages: Direct3D matches them by position, so all must declare the same."""
+    wanted = {p.semantic for p in (i for s in then for i in s.inputs) if p.name == 'gl_in_Position'}       # a geometry program reads positions
     out = {}
-    for p in vertex:
+    for p in first:
         for o in p.outputs:
-            if between(o):
+            if between(o) or o.semantic in wanted:
                 have = out.get(o.semantic)
                 out[o.semantic] = Port('', o.semantic, o.t if have is None or o.t.n > have.t.n else have.t, have.how if have else o.how)
-    for p in fragment:
+    for p in then:
         for i in p.inputs:
-            if between(i):
+            if between(i) or i.name == 'gl_in_Position':
                 have = out.get(i.semantic)
                 out[i.semantic] = Port('', i.semantic, i.t if have is None or i.t.n > have.t.n else have.t, i.how or (have.how if have else ''))
-    return list(out.values())
+    return sorted(out.values(), key=lambda o: o.semantic.startswith('SV_Pos'))
+
+
+ORDER = ('vertex', 'hull', 'domain', 'geometry', 'fragment')
+
+
+def links(stages):
+    """{stage: (varyings it takes, varyings it hands on)} of the programs of a pass, `stages`: {stage: programs}."""
+    present = [s for s in ORDER if stages.get(s)]
+    if stages.get('hull') or stages.get('domain'):
+        tessellated(stages)
+    out = {s: [None, None] for s in present}
+    for a, b in zip(present, present[1:]):
+        out[a][1] = out[b][0] = link(stages[a], stages[b])
+    return out
+
+
+def tessellated(stages):
+    """Gives each tessellation program what only the other one says: the domain's layout, the number of control points, and the patch constants."""
+    hulls, domains = stages.get('hull'), stages.get('domain')
+    if not hulls or not domains:
+        raise Unsupported('a hull program without a domain program, or the reverse')
+    for p in hulls:
+        copies_points(p)
+    patches = {}
+    for p in [*hulls, *domains]:
+        for port in p.patches:
+            have = patches.get(port.semantic)
+            patches[port.semantic] = Port('', port.semantic, port.t if have is None or port.t.n > have.t.n else have.t)
+    for p in [*hulls, *domains]:
+        p.tess, p.points, p.agreed = domains[0].tess, hulls[0].points, [patches[k] for k in sorted(patches)]
+
+
+def copies_points(hull):
+    """fxc leaves out a control point phase that only copies, and what it takes then reaches the domain program register by register.
+    That works only while both sides give the registers the same names."""
+    taken = {p.name: p.semantic for p in hull.inputs}
+    handed = {p.name: p.semantic for p in hull.outputs}
+    copies = dict(re.findall(r'^\s*(\w+)\[gl_InvocationID\] = (\w+)\[gl_InvocationID\];$', '\n'.join(hull.lines), re.M))
+    if handed and all(n in copies and copies[n] in taken for n in handed) and any(handed[n] != taken[copies[n]] for n in handed):
+        raise Unsupported('a hull program that only copies its control points under other names')
+
+
+FACTORS = {'triangles': ('tri', 3, 1), 'quads': ('quad', 4, 2), 'isolines': ('isoline', 2, 0)}       # domain, edge factors, inside factors
+SPACING = {'equal_spacing': 'integer', 'fractional_even_spacing': 'fractional_even', 'fractional_odd_spacing': 'fractional_odd'}
 
 
 SM5 = re.compile(r'\b(StructuredBuffer|ByteAddressBuffer|RW\w+<|firstbit(?:low|high)|countbits|reversebits|f16tof32|f32tof16|mad|ddx_(?:fine|coarse)|ddy_(?:fine|coarse)|Gather\w*|CalculateLevelOfDetail\w*|SV_SampleIndex|SV_Coverage|InterlockedAdd)\b')
@@ -751,8 +916,9 @@ SM5 = re.compile(r'\b(StructuredBuffer|ByteAddressBuffer|RW\w+<|firstbit(?:low|h
 class Writer(Program):
     """The parts both languages end with: resources, the ports, and an entry that fills and returns them."""
 
-    def finish(self, link=None):
-        """The HLSL file. `link`: the varyings between the stages (see `link`), so both declare the same ones."""
+    def finish(self, links=None):
+        """The HLSL file. `links`: the varyings between the stages (see `links`), so both declare the same ones."""
+        before, after = (links or {}).get(self.stage, (None, None))
         entry = ENTRY[self.stage]
         head = []
         for name, t in self.structs.items():
@@ -770,15 +936,22 @@ class Writer(Program):
         for tex in both:
             body = body.replace(f'compare(sampler{tex}', 'compare(sampler_LinearClampCompare')
         body = body.replace('compare(', '(')
-        head += [f'static {t.text} {n}{"".join(f"[{d}]" for d in t.dims)};' for n, t in self.private.items()]
+        if self.stage == 'hull' and 'barrier();' in body:       # from Vulkan: still one function for both parts
+            body = split_at_barrier(body)
+        body, head = self.kept_bits(body, head)
         ins, outs = list(self.inputs), list(self.outputs)
-        own = {}
-        if link is not None and self.stage in ('vertex', 'fragment'):
-            side = outs if self.stage == 'vertex' else ins
-            own = {p.semantic: p for p in side}
-            side[:] = [Port(own[o.semantic].name if o.semantic in own else '', o.semantic, o.t, o.how) for o in link] + [p for p in side if p.semantic.startswith('SV_') and not between(p)]
-        rank = lambda p: (p.semantic.startswith('SV_') and not (self.stage == 'fragment' and p.semantic[-1].isdigit()), p.semantic.startswith('SV_Is'))
-        ins.sort(key=rank)
+        own, made = {}, {}                  # this program's own ports, by semantic: inputs and outputs
+        for side, agreed, mine_all in ((ins, before, own), (outs, after, made)):
+            if agreed is None:
+                continue
+            mine = {p.semantic: p for p in side}
+            mine_all.update(mine)
+            taken = {o.semantic for o in agreed}
+            side[:] = [Port(mine[o.semantic].name if o.semantic in mine else '', o.semantic, o.t, o.how) for o in agreed] + [p for p in side if p.semantic.startswith('SV_') and not between(p) and p.semantic not in taken]
+        geometry = self.stage == 'geometry'
+        if self.stage not in ('geometry', 'hull', 'domain') or before is None:       # corners and control points stay as agreed
+            rank = lambda p: (p.semantic.startswith('SV_') and not (self.stage == 'fragment' and p.semantic[-1].isdigit()), p.semantic.startswith('SV_Is'))
+            ins.sort(key=rank)
         outs.sort(key=lambda p: p.semantic.startswith('SV_Pos'))
         head += self.helper_lines()
         if self.stage == 'compute':
@@ -786,17 +959,130 @@ class Writer(Program):
             wrap = [f'[numthreads({", ".join(map(str, self.group))})]', f'void {entry}({sig})', '{'] + [f'\t{p.name} = {p.name}_in;' for p in ins] + ['\tgl_main();', '}']
             return '\n'.join(head) + '\n\n' + body + '\n\n' + '\n'.join(wrap) + '\n'
         member = lambda p, i: f'\t{p.how + " " if p.how else ""}{STORED.get(p.name) or p.t.text} m{i}{"".join(f"[{d}]" for d in p.t.dims)} : {p.semantic};'
+        if self.stage in ('hull', 'domain'):
+            return self.tessellation_file(head, body, ins, outs, own, made, member)
+        if geometry:
+            return self.geometry_file(head, body, ins, outs, own, made, member)
         wrap = ['struct StageIn', '{'] + [member(p, i) for i, p in enumerate(ins)] + ['};'] if ins else []
         wrap += ['struct StageOut', '{'] + [member(p, i) for i, p in enumerate(outs)] + ['};'] if outs else []
         wrap += [f'{"StageOut" if outs else "void"} {entry}({"StageIn i" if ins else ""})', '{']
         for i, p in enumerate(ins):
             if p.name:
-                want = own[p.semantic].t if p.semantic in own and self.stage == 'fragment' else p.t
+                want = own[p.semantic].t if p.semantic in own else p.t
                 wrap.append(f'\t{p.name} = float4(i.m{i}.xyz, 1.0 / i.m{i}.w);' if p.name == 'gl_FragCoord' else f'\t{p.name} = {"int(" if p.name in STORED else ""}{fitted(f"i.m{i}", p.t, want)}{")" if p.name in STORED else ""};')
         wrap.append('\tgl_main();')
         if outs:
-            wrap += ['\tStageOut o;'] + [f'\to.m{i} = {fitted(p.name, own[p.semantic].t if p.semantic in own else p.t, p.t)};' if p.name else f'\to.m{i} = ({p.t.text})0;' for i, p in enumerate(outs)] + ['\treturn o;']
+            wrap += ['\tStageOut o;'] + [f'\to.m{i} = {fitted(p.name, made[p.semantic].t if p.semantic in made else p.t, p.t)};' if p.name else f'\to.m{i} = ({p.t.text})0;' for i, p in enumerate(outs)] + ['\treturn o;']
         return '\n'.join(head) + '\n\n' + body + '\n\n' + '\n'.join([*wrap, '}']) + '\n'
+
+    def kept_bits(self, body, head):
+        """Variables that hold integer bits become uint (bits.py). Inputs, outputs and built-ins stay as they are declared."""
+        fixed = {p.name for p in [*self.inputs, *self.outputs, *self.patches]} | self.builtins | self.incoming
+        mine = {n: t for n, t in self.private.items() if n not in fixed and not n.startswith('gl_')}
+        shared = {r.name for r in self.resources.values() if r.kind == 'shared' and re.match(r'groupshared float[234]? ', r.text)}
+        try:
+            body, carriers = bits.keep(body, {n for n, t in mine.items() if t.base == 'float' and not t.low and t.kind == 'num'} | shared)
+        except ValueError as e:
+            raise Unsupported(str(e)) from None
+        head = [line.replace('float', 'uint', 1) if line.startswith('groupshared float') and re.split(r'[\[;]', line.split()[2])[0] in carriers else line for line in head]
+        head += [f'static {"uint" + t.text[5:] if n in carriers else t.text} {n}{"".join(f"[{d}]" for d in t.dims)};' for n, t in self.private.items()]
+        return body, head
+
+    def corners(self, name, sem, t, how, order=0):
+        """An input with one value for each vertex of the primitive."""
+        self.inputs.append(Port(name, sem, replace(t, dims=()), how, order))
+        self.incoming.add(name)
+        t = replace(t, dims=(CORNERS[self.input_shape][1] if self.stage == 'geometry' else 0,))
+        self.private[name] = t
+        self.scope[0][name] = E(name, t)
+
+    def geometry_file(self, head, body, ins, outs, own, made, member):
+        """A geometry program takes all corners of a primitive and appends what it makes to a stream."""
+        counted = {p.name: p for p in ins if p.name in ('gl_PrimitiveIDIn', 'gl_InvocationID')}
+        corner = [p for p in ins if p.name not in counted and p.semantic != 'SV_PrimitiveID']
+        primitive, count = CORNERS[self.input_shape]
+        structs = ['struct StageIn', '{'] + [member(p, i) for i, p in enumerate(corner)] + ['};', 'struct StageOut', '{'] + [member(p, i) for i, p in enumerate(outs)] + ['};']
+        fill = [f'\to.m{i} = {fitted(p.name, made[p.semantic].t if p.semantic in made else p.t, p.t)};' if p.name else f'\to.m{i} = ({p.t.text})0;' for i, p in enumerate(outs)]
+        emit = ['StageOut gl_vertex()', '{', '\tStageOut o;', *fill, '\treturn o;', '}']
+        stream = f'inout {STREAMS[self.output_shape]}<StageOut> gs_stream'
+        body = body.replace('void gl_main()', f'void gl_main({stream})')
+        params = [f'{primitive} StageIn i[{count}]']
+        setup = [f'\t\t{p.name}[k] = {fitted(f"i[k].m{i}", p.t, own.get(p.semantic, p).t)};' for i, p in enumerate(corner) if p.name]
+        setup = [f'\tfor (int k = 0; k < {count}; k++)', '\t{', *setup, '\t}'] if setup else []
+        for name, p in counted.items():
+            params.append(f'uint {name}_in : {p.semantic}')
+            setup.append(f'\t{name} = int({name}_in);')
+        attributes = ([f'[instance({self.instances})]'] if self.instances > 1 else []) + [f'[maxvertexcount({self.max_vertices})]']
+        main = [*attributes, f'void {ENTRY["geometry"]}({", ".join([*params, stream])})', '{', *setup, '\tgl_main(gs_stream);', '}']
+        return '\n'.join([*head, *structs, *emit]) + '\n\n' + body + '\n\n' + '\n'.join(main) + '\n'
+
+    def tessellation_file(self, head, body, ins, outs, own, made, member):
+        """A hull program is HLSL's control point function and its patch constant function; a domain program reads both."""
+        domain, edges, inside = FACTORS[self.tess['shape']]
+        count = self.points
+        record = lambda name, ports: [f'struct {name}', '{'] + [member(p, i) for i, p in enumerate(ports)] + ['};']
+        constants = [f'\tfloat outer[{edges}] : SV_TessFactor;'] + ([f'\tfloat inner[{inside}] : SV_InsideTessFactor;'] if inside else [])
+        constants = ['struct PatchOut', '{', *constants, *(f'\t{p.t.text} c{i} : {p.semantic};' for i, p in enumerate(self.agreed)), '};']
+        names = {p.semantic: p for p in self.patches}
+        corners = [p for p in ins if p.semantic not in ('SV_PrimitiveID', 'SV_DomainLocation')]
+        primitive = 'gl_PrimitiveID' in self.builtins
+        copy = lambda source, size: [f'\tfor (int k = 0; k < {size}; k++)', '\t{', *(f'\t\t{p.name}[k] = {fitted(f"{source}[k].m{i}", p.t, own.get(p.semantic, p).t)};' for i, p in enumerate(corners) if p.name), '\t}']
+        head = [re.sub(r'^(static \S+ (\w+))\[0\];$', lambda m: f'{m[1]}[{self.input_points() if m[2] in self.incoming else count}];', line) for line in head]
+        if self.stage == 'domain':
+            points = [*record('StageIn', corners), *constants, *record('StageOut', outs)]
+            setup = copy('patch', count) + [f'\t{names[p.semantic].name} = {fitted(f"f.c{i}", p.t, names[p.semantic].t)};' for i, p in enumerate(self.agreed) if p.semantic in names]
+            for level, size in (('Outer', edges), ('Inner', inside)):
+                if f'gl_TessLevel{level}' in self.builtins:
+                    setup += [f'\tgl_TessLevel{level}[{k}] = f.{level.lower()}[{k}];' for k in range(size)]
+            if 'gl_TessCoord' in self.builtins:
+                setup.append(f'\tgl_TessCoord = {"location" if edges == 3 else "float3(location, 0.0)"};')
+            params = ['PatchOut f', f'const OutputPatch<StageIn, {count}> patch', f'{"float3" if edges == 3 else "float2"} location : SV_DomainLocation']
+            if primitive:
+                params.append('uint primitive : SV_PrimitiveID')
+                setup.append('\tgl_PrimitiveID = int(primitive);')
+            fill = [f'\to.m{i} = {fitted(p.name, made[p.semantic].t if p.semantic in made else p.t, p.t)};' if p.name else f'\to.m{i} = ({p.t.text})0;' for i, p in enumerate(outs)]
+            main = [f'[domain("{domain}")]', f'StageOut {ENTRY["domain"]}({", ".join(params)})', '{', *setup, '\tgl_main();', '\tStageOut o;', *fill, '\treturn o;', '}']
+            return '\n'.join([*head, *points]) + '\n\n' + body + '\n\n' + '\n'.join(main) + '\n'
+        structs = [*record('StageIn', corners), *record('StageOut', outs), *constants]
+        size = self.input_points()
+        given = f'InputPatch<StageIn, {size}> patch'
+        identity = ['\tgl_PrimitiveID = int(primitive);'] if primitive else []
+        fill = [f'\to.m{i} = {fitted(p.name + "[id]", made[p.semantic].t if p.semantic in made else p.t, p.t)};' if p.name else f'\to.m{i} = ({p.t.text})0;' for i, p in enumerate(outs)]
+        back = [f'\t\t{p.name}[k] = {fitted(f"made[k].m{i}", p.t, made.get(p.semantic, p).t)};' for i, p in enumerate(outs) if p.name]
+        constant = [f'\to.c{i} = {fitted(names[p.semantic].name, names[p.semantic].t, p.t) if p.semantic in names else f"({p.t.text})0"};' for i, p in enumerate(self.agreed)]
+        factors = [f'\to.{level.lower()}[{k}] = gl_TessLevel{level}[{k}];' if f'gl_TessLevel{level}' in self.builtins else f'\to.{level.lower()}[{k}] = 0.0;'
+                   for level, n in (('Outer', edges), ('Inner', inside)) for k in range(n)]
+        topology = 'point' if self.tess.get('point_mode') else 'line' if edges == 2 else 'triangle_ccw' if self.tess.get('winding') == 'cw' else 'triangle_cw'       # OpenGL turns the other way
+        attributes = [f'[domain("{domain}")]', f'[partitioning("{SPACING[self.tess.get("spacing", "equal_spacing")]}")]', f'[outputtopology("{topology}")]',
+                      f'[outputcontrolpoints({count})]', '[patchconstantfunc("patch_constants")]']
+        points = ['PatchOut patch_constants(' + f'{given}, const OutputPatch<StageOut, {count}> made, uint primitive : SV_PrimitiveID)', '{', *copy('patch', size),
+                  *([f'\tfor (int k = 0; k < {count}; k++)', '\t{', *back, '\t}'] if back else []), *identity, '\tgl_patch();', '\tPatchOut o;', *factors, *constant, '\treturn o;', '}']
+        main = [*attributes, f'StageOut {ENTRY["hull"]}({given}, uint id : SV_OutputControlPointID, uint primitive : SV_PrimitiveID)', '{', *copy('patch', size),
+                '\tgl_InvocationID = int(id);', *identity, '\tgl_main();', '\tStageOut o;', *fill, '\treturn o;', '}']
+        return '\n'.join([*head, *structs]) + '\n\n' + body + '\n\n' + '\n'.join([*points, '', *main]) + '\n'
+
+    def input_points(self):
+        """How many control points a patch brings in. The program's text does not say: as many as go out, unless it reads further."""
+        return max(self.points, self.reach + 1)
+
+    def control(self, name, t, how, out, order, patch, sem=None):
+        """An input or output of a tessellation stage: one for the patch, or one for each control point."""
+        sem = sem or semantic(name.replace('_patch', '_', 1) if patch else name)
+        if patch:
+            self.patches.append(Port(name, sem, t, how, order))
+            self.private[name] = t
+            self.scope[0][name] = E(name, t)
+        elif len(t.dims) == 1 and not out:
+            self.corners(name, sem, t, how, order)
+        elif len(t.dims) == 1 and self.stage == 'hull':
+            self.outputs.append(Port(name, sem, replace(t, dims=()), how, order))
+            t = replace(t, dims=(self.points,))
+            self.private[name] = t
+            self.scope[0][name] = E(name, t)
+        elif self.stage == 'domain' and out:
+            self.port(name, sem, t, how, out, order)
+        else:
+            raise Unsupported(f'{self.stage} program: {name}')
 
     def port(self, name, sem, t, how, out, order=0):
         (self.outputs if out else self.inputs).append(Port(name, sem, t, how, order))
@@ -805,7 +1091,19 @@ class Writer(Program):
 
     def system(self, name):
         """A gl_ variable, declared when it is first used."""
-        if name in ('gl_Position', 'gl_FragDepth'):
+        levels = {'gl_TessLevelOuter': num('float'), 'gl_TessLevelInner': num('float')}
+        inner = {'hull': {**levels, 'gl_InvocationID': num('int'), 'gl_PrimitiveID': num('int')},
+                 'domain': {**levels, 'gl_TessCoord': num('float', 3), 'gl_PrimitiveID': num('int')}}.get(self.stage, {})
+        if name in inner:
+            t = replace(inner[name], dims=(4,) if name in levels else ())
+            self.builtins.add(name)
+            self.private[name] = t
+            self.scope[0][name] = E(name, t)
+        elif self.stage == 'geometry' and name in ('gl_PrimitiveIDIn', 'gl_InvocationID'):
+            self.port(name, 'SV_PrimitiveID' if name == 'gl_PrimitiveIDIn' else 'SV_GSInstanceID', num('int'), '', False)
+        elif self.stage == 'geometry' and name in ('gl_PrimitiveID', 'gl_Layer'):
+            self.port(name, SYSTEM[name], num('int'), 'nointerpolation', True)
+        elif name in ('gl_Position', 'gl_FragDepth'):
             self.port(name, SYSTEM[name], SYSTEM_TYPE[name], '', True)
         elif name == 'gl_FragCoord':
             self.port(name, 'SV_Position', num('float', 4), '', False)
@@ -822,7 +1120,7 @@ class Writer(Program):
         if i['image']:
             text = f'RW{"Buffer" if i["dim"] == "Buffer" else shape}<{self.item(i)}> {name};'
         else:
-            text = f'{"Buffer" if i["dim"] == "Buffer" else shape}<{i["base"]}{"" if i.get("single") else 4}> {name};'
+            text = f'{"Buffer" if i["dim"] == "Buffer" else shape}<{i.get("low") or i["base"]}{"" if i.get("single") else 4}> {name};'
         self.resources[name] = Resource(name, 'tex', text, i['image'])
 
     def compared(self, e, tex, how, uv, ref, offset, n):
@@ -834,12 +1132,30 @@ class Writer(Program):
 class OpenGL(Writer):
     """One stage of an OpenGL, OpenGL ES 3 or ES 2 program."""
 
+    inherits = True                     # an operation or constructor has the precision of what goes into it
+
     def __init__(self, text, stage, defines=None):
+        if stage == 'geometry':                                     # `gl_in` is the only block of its kind: an array of its own
+            text = re.sub(r'\bgl_in\[([^\[\]]+)\]\.gl_Position', r'gl_in_Position[\1]', text)
+        if stage == 'hull':
+            text = split_hull(text)
         super().__init__(text, stage, defines)
         self.private, self.shown, self.renamed = {}, set(), {}
+        self.waiting = []
+        if stage == 'hull':
+            self.reach = max([int(k) for k in re.findall(r'\bvs_\w+\[(\d+)\]\.', text)] or [0])
         self.top()
+        if stage == 'geometry' and (self.input_shape not in CORNERS or self.output_shape not in STREAMS or not self.max_vertices):
+            raise Unsupported('geometry program without its primitive layout')
+
+    def call(self, name, a):
+        if self.stage == 'geometry' and name in ('EmitVertex', 'EndPrimitive'):
+            return E('gs_stream.Append(gl_vertex())' if name == 'EmitVertex' else 'gs_stream.RestartStrip()', num('float'))
+        return super().call(name, a)
 
     def look(self, name):
+        if name == 'gl_in_Position' and name not in self.scope[0]:
+            self.corners(name, 'SV_Position', num('float', 4), '')
         if name.startswith('gl_') and name not in self.scope[0]:
             if name == 'gl_FragData':
                 self.port('gl_FragData', 'SV_Target', T('float', 4, (4,)), '', True)
@@ -868,10 +1184,12 @@ class OpenGL(Writer):
                     lay.update(self.layout())
                 elif t in ('flat', 'centroid', 'noperspective', 'sample'):
                     how = {'flat': 'nointerpolation'}.get(self.next(), t)
+                elif t == 'patch':
+                    lay[self.next()] = True
                 elif t in SKIP or t == 'precision':
                     lay[t] = True
                     self.next()
-                elif t in ('uniform', 'in', 'out', 'buffer', 'shared', 'attribute', 'varying', 'patch', 'inout'):
+                elif t in ('uniform', 'in', 'out', 'buffer', 'shared', 'attribute', 'varying', 'inout'):
                     place = self.next()
                 else:
                     break
@@ -880,6 +1198,30 @@ class OpenGL(Writer):
                     pass
                 continue
             if self.take(';'):                                      # layout(local_size_x = 8, ...) in;
+                if self.stage == 'geometry':
+                    for k, v in lay.items():
+                        if k == 'invocations':
+                            self.instances = int(v.rstrip('uU'), 0)
+                        elif k == 'max_vertices':
+                            self.max_vertices = int(v.rstrip('uU'), 0)
+                        elif place == 'in' and k in CORNERS:
+                            self.input_shape = k
+                            for port in self.waiting:           # inputs come before the primitive's layout
+                                self.corners(*port)
+                        elif place == 'out' and k in STREAMS:
+                            self.output_shape = k
+                if self.stage == 'hull' and 'vertices' in lay:
+                    self.points = int(lay['vertices'].rstrip('uU'), 0)
+                if self.stage == 'domain':
+                    for k in lay:
+                        if k in FACTORS:
+                            self.tess['shape'] = k
+                        elif k in SPACING:
+                            self.tess['spacing'] = k
+                        elif k in ('cw', 'ccw'):
+                            self.tess['winding'] = k
+                        elif k == 'point_mode':
+                            self.tess['point_mode'] = True
                 if 'local_size_x' in lay:
                     self.group = [int(str(lay.get(f'local_size_{a}', '1')).rstrip('uU'), 0) for a in 'xyz']
                 continue
@@ -913,13 +1255,15 @@ class OpenGL(Writer):
             before = self.dims()
             name = self.next()
             if self.peek() == '(':
+                self.widened |= name != 'main' and ('mediump' in lay or 'lowp' in lay)
                 self.function(t, name)
                 continue
-            u = T(t.base, t.n, before + self.dims(), t.kind, dict(t.info))
+            t = lowered(t, lay)
+            u = replace(t, dims=before + self.dims(), info=dict(t.info))
             self.variable(name, u, place, how, lay)
             while self.take(','):
                 name = self.next()
-                self.variable(name, T(t.base, t.n, self.dims(), t.kind, dict(t.info)), place, how, lay)
+                self.variable(name, replace(t, dims=self.dims(), info=dict(t.info)), place, how, lay)
             self.need(';')
         if 'main' not in self.functions:
             raise Unsupported('no main')
@@ -933,14 +1277,16 @@ class OpenGL(Writer):
         self.need('{')
         fields = {}
         while not self.take('}'):
+            words = []
             while self.peek() in SKIP:
-                self.next()
+                words.append(self.next())
             t = self.type_of(self.next())
             if t is None:
                 raise Unsupported(f'struct {name}')
+            t = lowered(t, words)
             d = self.dims()
             n = self.next()
-            fields[n] = T(t.base, t.n, d + self.dims(), t.kind)
+            fields[n] = replace(t, dims=d + self.dims(), info={})
             self.need(';')
         self.structs[name] = fields
         return fields
@@ -987,6 +1333,17 @@ class OpenGL(Writer):
         elif place in ('in', 'attribute', 'out', 'varying'):
             out = place == 'out' or place == 'varying' and self.stage == 'vertex'
             order = int(str(lay.get('location', len(self.outputs))))
+            if self.stage in ('hull', 'domain'):
+                return self.control(name, t, how, out, order, 'patch' in lay)
+            if self.stage == 'geometry' and not out:
+                if len(t.dims) != 1:
+                    raise Unsupported(f'geometry input {name}')
+                port = (name, semantic(name), t, how, order)
+                if self.input_shape:
+                    self.corners(*port)
+                else:
+                    self.waiting.append(port)
+                return
             self.port(name, semantic(name), t, how, out, order)
         elif place == 'shared':
             self.scope[0][name] = E(name, t)
@@ -1014,6 +1371,7 @@ class OpenGL(Writer):
         args = []
         while not self.take(')'):
             way = ''
+            self.widened |= self.peek() in ('mediump', 'lowp')           # parameters and results are declared at full precision
             while self.peek() in SKIP or self.peek() in ('in', 'out', 'inout', 'void'):
                 w = self.next()
                 way = w + ' ' if w in ('out', 'inout') else way
@@ -1131,15 +1489,32 @@ class OpenGL(Writer):
         raise Unsupported(name)
 
 
+def split_hull(text):
+    """HLSLcc's one hull function, cut at its barrier: what runs for every control point, and what runs once for the patch."""
+    cut = re.search(r'\bbarrier\(\);\s*if\s*\(gl_InvocationID == 0\)\s*\{', text)
+    end = text.rfind('}')
+    if not cut or end < cut.end():
+        raise Unsupported('hull program without patch constants')
+    first = ''.join(re.findall(r'\bImmCB_\w+\[\d+\] = [^;]+;\s*', text))        # constants set at the start: both parts read them
+    return text[:cut.start()] + '}\nvoid gl_patch()\n{\n' + first + text[cut.end():end]
+
+
+def split_at_barrier(body):
+    """gl_main cut in two at its barrier, both parts with its local variables."""
+    body, n = re.subn(r'void gl_main\(\)\n\{\n((?:\t(?:int|float|bool|uint)[234]? \w+;\n)*)(.*?)\tbarrier\(\);\n\tif \(gl_InvocationID == 0\)\n\t\{\n(.*?)\n\t\}\n(?:\treturn;\n)?\}',
+                      lambda m: f'void gl_main()\n{{\n{m[1]}{m[2]}}}\nvoid gl_patch()\n{{\n{m[1]}{m[3]}\n}}', body, flags=re.S)
+    if n != 1:
+        raise Unsupported('hull program without patch constants')
+    return body
+
+
 def opengl(text):
     """{stage: program} of a whole OpenGL program."""
     out = {}
-    for name, stage in (('VERTEX', 'vertex'), ('FRAGMENT', 'fragment')):
+    for name, stage in (('VERTEX', 'vertex'), ('HULL', 'hull'), ('DOMAIN', 'domain'), ('GEOMETRY', 'geometry'), ('FRAGMENT', 'fragment')):
         part = section(text, name)
         if part:
             out[stage] = OpenGL(part, stage)
-    if any(section(text, n) for n in ('GEOMETRY', 'HULL', 'DOMAIN')):
-        raise Unsupported('geometry and tessellation programs')
     if not out and 'local_size_x' in text:
         return {'compute': OpenGL(text, 'compute')}
     return out
@@ -1154,6 +1529,8 @@ class Metal(Writer):
     def __init__(self, text, stage):
         # a query newer Metal has, with a stand-in after it: `if(...) query; else #else stand-in; #endif`
         text = re.sub(r'#if __METAL_VERSION__ >= \d+\s*if\(has_lod_query\)\s*([^;]*;)\s*else\s*#else.*?#endif', r'\1', text, flags=re.S)
+        if '[[patch(' in text.replace(' ', ''):
+            raise Unsupported('tessellation programs (Metal code holds the vertex and hull programs together in a compute kernel)')
         start = text.index('#include <metal_stdlib>')
         super().__init__(text[start:text.rindex('}') + 1], stage)
         self.private, self.shown = {}, set()
@@ -1228,7 +1605,7 @@ class Metal(Writer):
             n = self.next()
             d += self.dims()
             marks = self.attributes()
-            fields[n] = T(t.base, t.n, d, t.kind)
+            fields[n] = replace(t, dims=d, info={})
             if any('flat' in m for m in marks):
                 self.how[n] = 'nointerpolation'
             elif any(m.startswith('centroid') for m in marks):
@@ -1291,7 +1668,7 @@ class Metal(Writer):
             if word.startswith(('texture', 'depth')):
                 inside = self.template()
                 t = self.type_of(word)
-                t.info.update(base=inside[0] if inside[0] != 'half' else 'float', image=any('write' in w for w in inside), single=word.startswith('depth'), plain='', shadow=False)
+                t.info.update(base={'half': 'float', 'short': 'int', 'ushort': 'uint'}.get(inside[0], inside[0]), low=NARROW.get(inside[0]), image=any('write' in w for w in inside), single=word.startswith('depth'), plain='', shadow=False)
             else:
                 t = self.type_of(word)
             if t is None:

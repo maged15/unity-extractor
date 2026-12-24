@@ -95,6 +95,8 @@ def archive(path, to):
             if '..' in Path(name).parts or Path(name).is_absolute():
                 raise ValueError(f'unsafe name {name} in {path.name}')
             (to / name).parent.mkdir(parents=True, exist_ok=True)
+            if (to / name).is_symlink():                              # writing through a link would change the game's file
+                (to / name).unlink()
             files[name] = open(to / name, 'wb')
         try:
             done = 0
@@ -116,6 +118,20 @@ def archive(path, to):
     return [n for _, _, n in nodes]
 
 
+def link(p, to):
+    """`to` as a stand-in for `p`: folders are real and only their files are links. A linked folder is not walked into,
+    which hides what is in it, and writing the archive's files into it would write into the game."""
+    if p.is_dir():
+        to.mkdir(exist_ok=True)
+        for q in p.iterdir():
+            link(q, to / q.name)
+        return
+    try:
+        os.symlink(p.resolve(), to)
+    except OSError:
+        shutil.copyfile(p, to)
+
+
 def loose(game, work):
     """A player folder with loose files for `game`: itself, or a copy under `work` with its archive unpacked.
     Everything beside the archive is linked, not copied, where the system allows that."""
@@ -126,11 +142,7 @@ def loose(game, work):
     shutil.rmtree(to, True)
     to.mkdir(parents=True)
     for p in data.iterdir():
-        if p.name == ARCHIVE:
-            continue
-        try:
-            os.symlink(p, to / p.name, p.is_dir())
-        except OSError:
-            (shutil.copytree if p.is_dir() else shutil.copyfile)(p, to / p.name)
+        if p.name != ARCHIVE:
+            link(p, to / p.name)
     archive(data / ARCHIVE, to)
     return to.parent

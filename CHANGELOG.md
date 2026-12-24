@@ -1,0 +1,131 @@
+# Changelog
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). What is proven and what is not is in the
+[README](README.md#what-has-been-tested).
+
+## Unreleased
+
+### Added
+
+- A new window: a light and a dark theme, a check of what a game needs before the start, the results as numbers, and the
+  command that does the same.
+- Drop a game's folder on `unity-extractor.bat`, or give it as the only argument, and the window opens with that game.
+- A logo, and pages of their own for [building the shader decompiler](docs/d3dasm.md) and for
+  [original releases of libraries](docs/originals.md).
+- Script fields of the types `RectInt`, `SphericalHarmonicsL2`, `Hash128` and fixed size buffers are read, and
+  `Matrix4x4` values get the names Unity reads.
+- The report names the prefab copies that one unreadable object cost.
+- The background pictures of the splash screen come back and are chosen in Player Settings.
+- `PropertyName` fields of scripts get their name back where the build holds it, and otherwise a made-up one with the same
+  number, which the report lists.
+- Normal maps, masks and other secondary textures of sprites packed in an atlas.
+- Sprites whose atlas keeps their alpha in a second texture (tried on invented data only).
+- For contributors: a test that builds small C# cases with Il2Cpp, recovers them and runs both beside each other.
+- Geometry and tessellation programs from Vulkan and OpenGL.
+- Reduced precision (`min16float`, `min16int` and the like) is kept in shaders from Direct3D 11.
+- Shaders of games made with Unity 2019.4, compute shaders included.
+- The report and the shader file name shaders that other graphics APIs draw differently or upside down, or that lost reduced
+  precision or sampler states. The report says when a program is DXIL or Metal tessellation.
+
+### Fixed
+
+- Il2Cpp: most recovered methods that gave a wrong result without an error are now right or refused with the reason
+  ([issue 26](https://github.com/maged15/unity-extractor/issues/26)): an exception lost on its way out of a `finally` or
+  `catch` block, a struct taken for its first field, a property that gives only part of a number read as the whole number, and
+  `ref` and `out` variables that lost what was written before an exception. Some library methods that came back before are
+  refused for it.
+- Shaders from Direct3D 11 could draw wrong colours when the editor runs on Vulkan, as it can on Linux.
+- A game that ships only OpenGL or OpenGL ES code: shadow bias, point light shadows, fog and depth texture comparisons hold
+  on the other graphics APIs too, and a shader with another depth use says so instead of drawing something wrong.
+- A geometry program carried the outputs of other keyword combinations, which could pass Direct3D's limit, and one that reads
+  `SV_PrimitiveID` did not compile.
+- A pass macro among a game's keywords (`UNITY_PASS_SHADOWCASTER`) stopped other variants from compiling.
+- `ZTest Disabled` was written in a form ShaderLab does not accept.
+- Whole numbers that Vulkan, OpenGL and Direct3D code keeps in registers for fractions lost their value, which made loops,
+  bit tricks and compute shaders wrong without an error.
+- Textures of ordinary shaders from Vulkan code came back with reduced precision, which moved the edges of cut-out effects.
+- Varyings from Direct3D 11 lost `noperspective`, `centroid` and `nointerpolation`.
+- Stepped animation keys came back as smooth curves.
+- Pictures cut out of a tightly packed atlas could take pixels of a neighbouring sprite.
+- The exposed references of a `PlayableDirector` came back in a form that Unity read as empty.
+- Unity's import can drop a terrain tree that stands at the far edge. It is now written one step inside, and trees of a kind
+  the terrain does not list are reported.
+- Blend trees without motions were left out of animator controllers.
+- Names with emoji and other characters beyond the first Unicode plane came back empty, and names with combining marks
+  kept their whole assembly from becoming source.
+- Fields that Unity does not save, such as an array of a generic type given a `float[,]` or a class of the game's own in
+  a `System` namespace, made their object unreadable.
+- Games packed in one `data.unity3d`: objects that use a built-in script of the engine could not be read, and the engine's
+  `unity_builtin_extra` could be written into the game's own folder.
+- A game whose Il2Cpp metadata cannot be read ended with a traceback. It is now recovered without its code, and the report
+  says why.
+- Il2Cpp games: objects of the engine's own scripts, such as tiles and style sheets, could not be read.
+- Assets of the engine's own scripts went into a folder named after a number instead of their class.
+- A MonoBehaviour whose layout cannot be had was dropped from its GameObject. It keeps its name and place.
+- The layout library no longer prints errors that name nothing; the report names what could not be read.
+- Vorbis sounds whose header today's libvorbis no longer makes were turned into WAV. The header is now taken from the
+  FMOD library that UnityPy brings, where it has it.
+- A name in the game's code that is not valid text ended the run while the report was written.
+- Scripts that derive from a class with `[SerializeReference]` fields could not be read.
+- The contents of the game's own asset bundles under `StreamingAssets` were left out without a word. A bundle that is cut
+  short, damaged, or holds files with the names of the game's own is named in the report and does not stand in for them.
+
+## 0.1.0 - 2026-12-23
+
+The first release.
+
+### Added
+
+**Recovery and modes**
+
+- A complete Unity project from a built game: scenes, prefabs, assets, code, packages and project settings.
+- Updating a recovered project to a newer build: a three-way merge for projects made by this tool, editing in place for
+  others. Changed texts, sounds, fonts, videos and shaders are part of it.
+- Exporting chosen assets, with everything they need, as a `.unitypackage`.
+- A window for all three, and an MIT licence.
+
+**Scenes, prefabs and assets**
+
+- Copies in scenes turned back into prefab instances, prefabs inside prefabs and prefab variants, with added and removed
+  objects and components.
+- Static batching undone.
+- Copies of one asset that a build put into several files joined again.
+- Sprite atlases with a source texture for every packed sprite.
+- Addressables catalog, groups and the developers' GUIDs.
+- Sounds, audio mixers, animator controllers and animation clips, including legacy clips and additive reference poses.
+
+**Shaders and code**
+
+- Shaders from Direct3D 11, Vulkan, Metal, OpenGL and OpenGL ES; compute shaders from Direct3D 11, Vulkan and OpenGL.
+- `--originals`: a third-party library's original release is used where it proves to be the version in the game.
+- Il2Cpp games (experimental): assemblies rebuilt from the metadata and the x64 machine code of libraries built by Clang
+  or by Microsoft's compiler, with `try` and `finally` blocks, generic methods and extern methods.
+
+**Unity versions and packaging**
+
+- Unity 2020.3, 2023.2 and 6000.6 files, and builds packed into `data.unity3d`.
+- Release archives for Windows and Linux that need no Python.
+- Tests on invented data, run on every push on Linux and Windows.
+
+### Changed
+
+- Shader programs are kept in folders that Unity does not import, which makes the first import of a project much shorter.
+- Recovering code as source no longer needs the editor the game was made with: the .NET SDK, or any Unity
+  editor from 2021.2 on, does.
+- Projects record the version of the tool, and an update says when it differs.
+
+### Fixed
+
+- Sounds keep the shipped quality when a project is built again.
+- Assets keep their file names when a name is taken; fonts keep their fallbacks; terrain probe hashes are kept.
+- Shaders that the build adds by itself are not listed; a subshader without passes is valid source.
+- An object that cannot be read costs only its own copy, not the whole recovery.
+- Text is read and written as UTF-8 on every system.
+- A game with Vorbis sounds no longer stops the recovery when `ffmpeg` is missing.
+- Work folders that hold other files are refused.
+- Script layouts: fields that Unity does not save (arrays of several dimensions, `IntPtr`, `UIntPtr`), names outside
+  ASCII and assemblies that are missing but not needed no longer spoil a layout; a failed layout says what it may lack.
+- A hang of forked workers in the layout library.
+- New prefabs are only made of copies that can be read whole, and a renderer that cannot be read keeps the merged mesh it
+  may draw from.
+- The comparison with the shipped game lays out each build by its own Unity version.

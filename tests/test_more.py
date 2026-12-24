@@ -1,11 +1,13 @@
 """More checks that need no game. Everything here is made up on the spot. Belongs in tests/."""
-import struct, sys, tempfile, unittest
+import collections, gc, json, os, struct, sys, tempfile, types, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / 'shader_rebuild'), str(ROOT / 'il2cpp')]
-import animation_clips, project_text, restore_burst, smolv, unpack  # noqa: E401,E402
+import animation_clips, broken, project_text, recover, restore_burst, smolv, unpack  # noqa: E401,E402
 import assembly  # noqa: E402
+import UnityPy  # noqa: E402
+import compare_player_data as cpd  # noqa: E402
 
 
 def unity_fs(files):
@@ -34,6 +36,19 @@ class GameFolders(unittest.TestCase):
             self.assertEqual({n: (got / n).read_bytes() for n in files}, files)
             self.assertEqual((got / 'app.info').read_bytes(), b'nobody\nInvented')
 
+    def test_linked_folders_can_be_walked_and_the_game_is_not_written_into(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d, 'game', 'Invented_Data')
+            (data / 'Resources').mkdir(parents=True)
+            (data / 'Resources/builtin').write_bytes(b'engine')
+            (data / 'Resources/both').write_bytes(b'shipped')
+            (data / 'data.unity3d').write_bytes(unity_fs({'globalgamemanagers': b'G' * 4, 'Resources/both': b'packed', 'Resources/new': b'n'}))
+            got = unpack.loose(Path(d, 'game'), Path(d, 'work')) / 'Invented_Data'
+            self.assertIn('builtin', [n for _, _, files in os.walk(got) for n in files])          # os.walk skips linked folders
+            self.assertEqual((got / 'Resources/both').read_bytes(), b'packed')
+            self.assertEqual((data / 'Resources/both').read_bytes(), b'shipped')
+            self.assertFalse((data / 'Resources/new').exists())
+
     def test_an_archive_cannot_write_outside_its_folder(self):
         with tempfile.TemporaryDirectory() as d:
             a, to = Path(d, 'data.unity3d'), Path(d, 'to')
@@ -42,6 +57,71 @@ class GameFolders(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'unsafe name'):
                 unpack.archive(a, to)
             self.assertFalse(Path(d, 'outside').exists())
+
+
+class OwnAssetBundles(unittest.TestCase):
+    def test_bundles_are_found_by_their_content_and_what_is_left_out_is_named(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d, 'StreamingAssets')
+            (root / 'more').mkdir(parents=True)
+            (root / 'sounds').write_bytes(unity_fs({'CAB-one.resS': b'x' * 8}))
+            (root / 'more/pictures.pack').write_bytes(unity_fs({'CAB-one.resS': b'y' * 8}))
+            (root / 'half').write_bytes(unity_fs({'CAB-two.resS': b'z' * 800})[:200])
+            (root / 'odd').write_bytes(unity_fs({'CAB-three': b'?' * 8}))
+            (root / 'old_build').write_bytes(unity_fs({'sharedassets0.assets': b'o' * 8}))
+            Path(d, 'sharedassets0.assets').write_bytes(b'the game')
+            (root / 'broken').write_bytes(b'UnityFS\0' + b'\xff' * 20)
+            (root / 'notes.txt').write_bytes(b'not a bundle')
+            side = object.__new__(cpd.Side)
+            side.data, side.env = Path(d), UnityPy.Environment()
+            side.own_bundles, side.bundles_left = [], []
+            side.load_bundles()
+            self.assertEqual(side.own_bundles, [])                  # nothing in them is an asset
+            self.assertEqual([n for n, _ in side.bundles_left], ['broken', 'half', 'odd', 'old_build', 'sounds'])
+            self.assertNotIn('sharedassets0.assets', side.env.cabs)      # the game's own file is still to be read
+            self.assertEqual(side.env.cabs['cab-one.ress'].bytes, b'y' * 8)
+            side.env = None                                         # bundles stay open while they are read, and Windows deletes no open file
+            gc.collect()
+
+
+class UnreadableCode(unittest.TestCase):
+    def test_metadata_the_tool_cannot_read_costs_the_code_and_not_the_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            meta = Path(d, 'Invented_Data', 'il2cpp_data', 'Metadata')
+            meta.mkdir(parents=True)
+            (meta / 'global-metadata.dat').write_bytes(struct.pack('<Ii', 0xFAB11BAF, 99) + bytes(600))
+            Path(d, 'GameAssembly.so').write_bytes(b'')
+            r = object.__new__(recover.Recover)
+            r.shipped, r.data, r.a, said = Path(d), meta.parents[1], types.SimpleNamespace(jobs=1), []
+            r.notes, r.codeless, r.log = collections.defaultdict(list), False, said.append
+            folder = r.from_il2cpp()
+            self.assertEqual((r.codeless, list(folder.glob('*'))), (True, []))
+            why, = r.notes['code not recovered']
+            self.assertRegex(why, 'metadata version 99 .*reads Il2Cpp metadata of versions .*Scenes, prefabs and assets')
+            self.assertEqual(len(said), 1)
+            (meta / 'global-metadata.dat').write_bytes(b'')
+            r.notes, r.codeless = collections.defaultdict(list), False
+            r.from_il2cpp()
+            why, = r.notes['code not recovered']
+            self.assertRegex(why, 'is empty, cut short or damaged')
+            self.assertNotIn('versions', why)
+
+
+class Report(unittest.TestCase):
+    def test_a_cut_file_is_said_to_be_one(self):
+        obj = types.SimpleNamespace(assets_file=types.SimpleNamespace(name='invented.assets'), path_id=4, type=types.SimpleNamespace(name='MonoBehaviour'))
+        broken.note(obj, AttributeError("'EndianBinaryReader_Streamable' object has no attribute 'objects'"))
+        self.assertIn('MonoBehaviour 4 in invented.assets: a file it refers to is cut short or damaged', [line for _, line in broken.take()])
+
+    def test_a_name_that_is_not_text_does_not_stop_the_report(self):
+        name = b'Odd\x80'.decode('utf-8', 'surrogateescape')
+        with tempfile.TemporaryDirectory() as d:
+            r = object.__new__(recover.Recover)
+            r.a, r.out, r.name, r.version, r.t0 = types.SimpleNamespace(), Path(d), 'Invented', '2022.3.0f1', 0
+            r.notes, r.stats, r.missing = collections.defaultdict(list, {'left out': [name]}), collections.Counter(), collections.Counter()
+            r.code, r.methods, r.log = None, {}, lambda text: None
+            r.report()
+            self.assertEqual(json.loads(Path(d, 'recovery-report.json').read_text(encoding='utf-8'))['problems'], {'left out': [name]})
 
 
 class TextAssets(unittest.TestCase):

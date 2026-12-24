@@ -8,6 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import assembly, il, program  # noqa: E402
+from metadata import READS  # noqa: E402, F401
 
 ENGINE = re.compile(r'(UnityEngine(\..*Module|\.SharedInternals.*)?|mscorlib|netstandard|System(\..*)?|Mono\..*|Microsoft\.Win32\..*|I18N.*|WindowsBase|Accessibility)$')
 

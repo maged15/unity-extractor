@@ -42,6 +42,55 @@ def same(a, b):
     return a is not None and b is not None and a.stat().st_size == b.stat().st_size and filecmp.cmp(a, b, shallow=False)
 
 
+def older_layout(root, ours):
+    """A project from an earlier version of this tool calls the second file of a name name_1.ext; today it is 1/name.ext.
+    Renames such files in a recovery of ours (`root`) to what the project (its GUIDs: `ours`) has, and returns how many.
+    Only a file whose old GUID is in the project is renamed: a numbered folder can also be the game's own."""
+    moves, guids, paths = {}, {}, {}
+    for meta in list(root.glob('Assets/**/*.meta')):
+        rel = meta.relative_to(root).as_posix()[:-5]
+        old = pf.older_name(rel)
+        m = GUID.search(meta.read_bytes())
+        if old is None or not m or not (root / rel).is_file() or (root / old).exists() or m[1].decode() != pf.guid_for(rel) or pf.guid_for(old).encode() not in ours:
+            continue
+        moves[rel], moves[rel + '.meta'] = old, old + '.meta'
+        guids[m[1]] = pf.guid_for(old).encode()
+        paths[rel] = old
+    for rel, old in list(paths.items()):                              # a shader's programs go with it
+        if rel.endswith('.shader') and (root / programs(rel)).is_dir():
+            for p in (root / programs(rel)).rglob('*'):
+                if p.is_file():
+                    f = p.relative_to(root).as_posix()
+                    moves[f] = programs(old) + f[len(programs(rel)):]
+    for rel, old in moves.items():
+        (root / old).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).rename(root / old)
+    for folder in sorted({p for rel in moves for p in (root / rel).parents if root / 'Assets' in p.parents}, key=lambda p: -len(p.parts)):
+        if folder.is_dir() and not any(folder.iterdir()):
+            folder.rmdir()
+            Path(f'{folder}.meta').unlink(missing_ok=True)
+    if not guids:
+        return 0
+    swap = re.compile(b'|'.join(guids))
+    table = root / 'AddressableAssets.tsv'
+    for p in [*(f for place in PLACES for f in (root / place).rglob('*') if f.is_file()), *([table] if table.exists() else [])]:
+        with open(p, 'rb') as f:
+            if p.suffix not in ('.meta', '.tsv', '.json', '.shader') and f.read(5) != b'%YAML':
+                continue
+        data = p.read_bytes()
+        new = swap.sub(lambda m: guids[m[0]], data)
+        if p == table:
+            for rel, old in paths.items():
+                new = re.sub(rb'(?m)^' + re.escape(rel.encode()) + rb'\t', old.encode() + b'\t', new)
+        if p.suffix == '.shader':
+            for rel, old in paths.items():
+                if rel.endswith('.shader') and p.relative_to(root).as_posix() == old:
+                    new = new.replace(f'"{Path(programs(rel)).name}/'.encode(), f'"{Path(programs(old)).name}/'.encode())
+        if new != data:
+            p.write_bytes(new)
+    return len(paths)
+
+
 def merge_lines(base, ours, theirs):
     """(merged lines, number of places both sides changed differently); such a place keeps `ours`."""
     hunks = sorted((i1, i2, side, other[j1:j2]) for side, other in enumerate((ours, theirs))
@@ -182,7 +231,13 @@ class ThreeWay:
         self.base, self.theirs, self.project, self.work, self.log = base, theirs, project, work, log
         self.out, self.clash = work / 'staged', work / 'conflicts'
         self.stats, self.notes, self.removed, self.ids = collections.Counter(), collections.defaultdict(list), [], {}
-        self.b, self.t, self.o = tree(base), tree(theirs), tree(project)
+        self.o = tree(project)
+        mine = {m[1] for r, p in self.o.items() if r.endswith('.meta') for m in [GUID.search(p.read_bytes())] if m}
+        for root in (base, theirs):
+            n = older_layout(root, mine)
+            if n:
+                log(f'{n} files of the {"old" if root == base else "new"} build named as in your project (name_1 instead of a folder 1)')
+        self.b, self.t = tree(base), tree(theirs)
         guid = lambda files: {m[1]: r[:-5] for r, p in files.items() if r.endswith('.meta') for m in [GUID.search(p.read_bytes())] if m}
         self.gb, self.gt, self.go = guid(self.b), guid(self.t), guid(self.o)
         at_b, at_t = ({r: g for g, r in d.items()} for d in (self.gb, self.gt))
@@ -430,7 +485,7 @@ class ThreeWay:
         self.keep_used(deleted)
         problems = self.check()
         report = {'files': {k: v for k, v in count.items() if k != 'removed files'}, 'removed files': self.removed, 'objects': dict(self.stats), 'to look at': dict(self.notes), 'broken links': problems}
-        (self.work / 'update-report.json').write_text(json.dumps(report, indent=1, ensure_ascii=False))
+        (self.work / 'update-report.json').write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding='utf-8')
         count['removed files'] = sum(not r.endswith('.meta') for r in self.removed)
         self.log(', '.join(f'{v} {k}' for k, v in count.items() if v) or 'nothing to change')
         for k, v in self.notes.items():

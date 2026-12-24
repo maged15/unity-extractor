@@ -6,7 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-import animation_names, audio_clips, avatar_masks, binary_writer, catalog, controllers, project_files, raw_files, three_way, unity_fileid, words  # noqa: E401,E402
+import animation_clips, animation_names, audio_clips, avatar_masks, binary_writer, catalog, controllers, project_files, raw_files, three_way, unity_fileid, words  # noqa: E401,E402
 import editor_forms as ef, unity_text as ut  # noqa: E401,E402
 
 crc = lambda s: zlib.crc32(s.encode())
@@ -47,6 +47,10 @@ class Names(unittest.TestCase):
         for wanted in (0xdeadbeef, 1, 0xffffffff):
             self.assertEqual(crc(ef.PathNames().invent(wanted)), wanted)
 
+    def test_a_stepped_key_stays_stepped(self):
+        segments = [(0.0, 0.0, 0.0, 0.0, 1.0), (1.0, 0.0, 0.0, 0.0, 2.0), (2.0, 0.0, 0.0, 0.0, 2.0), (3.0, 0.0, 0.0, 0.0, 2.0)]
+        self.assertEqual([k[2] for k in animation_clips.keys_of(segments, 3.0)], [0.0, float('inf'), 0.0, 0.0])
+
     def test_material_and_constraint_bindings(self):
         low = lambda s: crc(s) & 0x0fffffff
         names = {('material', low('_Glow')): '_Glow'}
@@ -82,6 +86,14 @@ class Controllers(unittest.TestCase):
         warnings = []
         return controllers.docs(tree, '0' * 32, lambda v, n=None: '{fileID: 0}', ef.PathNames(), warnings.append), warnings
 
+    def test_a_blend_tree_without_motions_is_kept(self):
+        writer = controllers.Controller({'m_TOS': [(crc('Speed'), 'Speed')], 'm_AnimationClips': []}, '0' * 32, None, ef.PathNames(), None)
+        node = {'m_ClipID': 0xffffffff, 'm_ChildIndices': [], 'm_BlendType': 0, 'm_BlendEventID': crc('Speed'), 'm_BlendEventYID': 0xffffffff, 'm_CycleOffset': 0.0}
+        self.assertRegex(writer.blend([node], 0, (), 'Blend Tree'), r'{fileID: \d+}')
+        self.assertIn('m_Childs: []', writer.out[0][1])
+        self.assertIn('m_BlendParameter: Speed', writer.out[0][1])
+        self.assertEqual(writer.blend([{**node, 'm_BlendEventID': 0xffffffff}], 0, (), 'Blend Tree'), '{fileID: 0}')
+
     def test_nested_state_machines_get_their_names_and_places(self):
         docs, warnings = self.docs()
         named = {i: re.search(r'm_Name: ?(.*)', d)[1] for i, d in docs}
@@ -108,6 +120,19 @@ class Sound(unittest.TestCase):
         r = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(path), '-f', 's16le', '-'], capture_output=True)
         self.assertEqual(r.stderr, b'')
         return r.stdout
+
+    def test_no_ffmpeg_is_no_reason_to_stop(self):
+        import raw_files
+        from unittest import mock
+        with mock.patch.dict('os.environ', PATH=''):
+            self.assertEqual(raw_files.make_setups({1, 2}), {})
+
+    def test_block_sizes_of_a_header_without_them_follow_from_the_length(self):
+        short, long = b'\x00' * 8, b'\x02' * 8                   # the mode bit of a packet says which of the two it is
+        for blocks, packets in ((0xb8, [short] * 3 + [long] * 5), (0x88, [long] * 40), (0x99, [short] * 20 + [long] * 20)):
+            samples = audio_clips.granule(packets, blocks)[-1] - 9                 # the encoder cuts the last block
+            self.assertEqual(audio_clips.fitting_blocks(bank(packets, 1, 8000, samples, b'setup')), blocks, hex(blocks))
+        self.assertIsNone(audio_clips.fitting_blocks(bank([long] * 40, 1, 8000, 999999, b'setup')))
 
     @needs_ffmpeg
     def test_vorbis_goes_back_unchanged(self):
@@ -319,7 +344,7 @@ class Folders(unittest.TestCase):
         r = recover.Recover.__new__(recover.Recover)
         r.folders, r.taken = {'assets': 'Assets', 'assets/resources': 'Assets/Resources'}, set()
         self.assertEqual(r.free('Assets/Resources/Prefabs/Infantry/A.prefab'), 'Assets/Resources/Prefabs/Infantry/A.prefab')
-        self.assertEqual(r.free('assets/resources/prefabs/infantry/a.prefab'), 'Assets/Resources/Prefabs/Infantry/a_1.prefab')
+        self.assertEqual(r.free('assets/resources/prefabs/infantry/a.prefab'), 'Assets/1/Resources/Prefabs/Infantry/a.prefab')
         r.given, r.bare = {1: 'Assets/Resources/x v1.asset', 2: 'Assets/Resources/x v1.asset'}, {2}
         self.assertEqual((r.stem(1), r.stem(2)), ('Assets/Resources/x v1', 'Assets/Resources/x v1.asset'))
 
@@ -595,6 +620,24 @@ class ThreeWay(unittest.TestCase):
             at = Path(d, 'project', 'Assets')
             got = {p.relative_to(at).as_posix(): p.read_text() for p in at.rglob('*') if p.is_file() and p.suffix != '.meta'}
         self.assertEqual(got, {'Sub/Shine.shader': text('Shine', 'a', 'c'), 'Sub/Shine_programs~/a.hlsl': 'a', 'Sub/Shine_programs~/c.hlsl': 'c'})
+
+
+class NamesWithCombiningMarks(unittest.TestCase):
+    def test_what_the_decompiler_escapes_is_given_back(self):
+        import package_table, scripts
+        cafe, hindi = 'Cafe\u0301', '\u0939\u093f\u0928\u094d\u0926\u0940'
+        data = b'\0' + b'\0'.join(s.encode() for s in (cafe, f'<nai\u0308ve>k__BackingField', f'Game.{hindi}', 'Plain_1', 'Caf\u00e9')) + b'\0'
+        got = scripts.escaped_names(data)
+        self.assertEqual(got, {'Cafe_0301': cafe, 'nai_0308ve': 'nai\u0308ve', '\u0939_093F\u0928_094D\u0926_0940': hindi})
+        self.assertEqual(scripts.escaped_names(data + b'Cafe_0301\0').get('Cafe_0301'), None)        # that name is its own
+        with tempfile.TemporaryDirectory() as d:
+            space = Path(d) / '\u0939-\u0928-\u0926-'
+            space.mkdir()
+            (space / 'Cafe-.cs').write_text('', encoding='utf-8')
+            scripts.file_names(Path(d), got)
+            self.assertEqual([p.relative_to(d).as_posix() for p in sorted(Path(d).rglob('*.cs'))], [f'{hindi}/{cafe}.cs'])
+        source = f'namespace {hindi}\n{{\n\tpublic class {cafe} : MonoBehaviour\n\t{{\n\t}}\n}}\n'
+        self.assertEqual((package_table.SPACE.search(source)[1], package_table.TYPE.findall(source)), (hindi, [cafe]))
 
 
 if __name__ == '__main__':

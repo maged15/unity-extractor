@@ -18,6 +18,32 @@ def file_name(text, limit=120):
     return text
 
 
+def _split(rel):
+    """(folders, name, where a numbered folder goes): before a Resources folder, else right above the file."""
+    *folders, name = rel.split('/')
+    at = next((i for i, f in enumerate(folders) if i and f.lower() == 'resources'), len(folders))
+    return folders, name, at
+
+
+def numbered(rel, n):
+    """The n-th other place for a file whose name is taken. Unity names an asset after its file, so the name has to stay and
+    a folder keeps the two apart. Above a Resources folder, so that the path Resources.Load asks for stays too."""
+    folders, name, at = _split(rel)
+    return '/'.join([*folders[:at], str(n), *folders[at:], name])
+
+
+def older_name(rel):
+    """What this tool called the file at `rel` when it still numbered names (name_1.ext), or None if `rel` is in no numbered folder."""
+    folders, name, at = _split(rel)
+    at -= 1                                                    # the folder before Resources, or the file's own
+    if at < 1 or not re.fullmatch(r'[1-9]\d*', folders[at]):
+        return None
+    stem, dot, ext = name.rpartition('.')
+    if not dot:
+        stem, ext = name, ''
+    return '/'.join([*folders[:at], *folders[at + 1:], f'{stem}_{folders[at]}{dot}{ext}'])
+
+
 def native(guid, main):
     return HEAD.format(guid) + f'NativeFormatImporter:\n  externalObjects: {{}}\n  mainObjectFileID: {main}\n' + TAIL
 
@@ -61,6 +87,25 @@ def native_library(guid, cpu='x86_64'):
         f'  - first:\n      Standalone: {target}\n    second:\n      enabled: 1\n      settings:\n        CPU: {cpu}\n' + TAIL
 
 
+def sprite_image(guid, rects=()):
+    """(a picture's meta, the fileIDs of its sprites), pixel for pixel: no compression, mip maps or size limit that could change
+    it. rects: (x, y from the bottom, width, height) of each sprite, when the one sprite is not the whole picture."""
+    fids = [21300000 + 2 * n for n in range(len(rects) or 1)]
+    table, sheet = ' []\n', ''
+    if rects:
+        table, sheet = '\n', '  spriteSheet:\n    serializedVersion: 2\n    sprites:\n'
+        for n, (rect, fid) in enumerate(zip(rects, fids)):
+            name = f'part_{n}' if n else 'part'
+            table += f'  - first:\n      213: {fid}\n    second: {name}\n'
+            sheet += f'    - serializedVersion: 2\n      name: {name}\n      rect:\n        serializedVersion: 2\n' \
+                + ''.join(f'        {k}: {v}\n' for k, v in zip(('x', 'y', 'width', 'height'), rect)) \
+                + f'      alignment: 0\n      pivot: {{x: 0.5, y: 0.5}}\n      border: {{x: 0, y: 0, z: 0, w: 0}}\n      spriteID: {guid_for(f"{guid}/{name}")}\n      internalID: {fid}\n'
+    return HEAD.format(guid) + 'TextureImporter:\n  internalIDToNameTable:' + table + '  externalObjects: {}\n  serializedVersion: 13\n  mipmaps:\n    enableMipMap: 0\n    sRGBTexture: 1\n  isReadable: 0\n' \
+        '  maxTextureSize: 16384\n  textureSettings:\n    serializedVersion: 2\n    filterMode: 1\n    aniso: 1\n    wrapU: 1\n    wrapV: 1\n    wrapW: 1\n  nPOTScale: 0\n' \
+        f'  spriteMode: {2 if rects else 1}\n  spriteMeshType: 0\n  alignment: 0\n  spritePivot: {{x: 0.5, y: 0.5}}\n  spritePixelsToUnits: 100\n  alphaUsage: 1\n  textureType: 8\n  textureShape: 1\n' \
+        '  platformSettings:\n  - serializedVersion: 3\n    buildTarget: DefaultTexturePlatform\n    maxTextureSize: 16384\n    textureFormat: -1\n    textureCompression: 0\n' + sheet + TAIL, fids
+
+
 def shader(guid):
     return HEAD.format(guid) + 'ShaderImporter:\n  externalObjects: {}\n  defaultTextures: []\n  nonModifiableTextures: []\n  preprocessorOverride: 0\n' + TAIL
 
@@ -69,11 +114,12 @@ def compute(guid):
     return HEAD.format(guid) + 'ComputeShaderImporter:\n  externalObjects: {}\n  preprocessorOverride: 0\n' + TAIL
 
 
-def font(guid, tree):
+def font(guid, tree, fallbacks=()):
+    """fallbacks: project references to the fonts this one falls back on."""
     names = ''.join(f'  - {n}\n' for n in tree.get('m_FontNames', [])) or ''
     return HEAD.format(guid) + f"TrueTypeFontImporter:\n  externalObjects: {{}}\n  serializedVersion: 4\n  fontSize: {int(tree.get('m_FontSize') or 16)}\n  forceTextureCase: -2\n" \
         f"  characterSpacing: {tree.get('m_CharacterSpacing', 0)}\n  characterPadding: {tree.get('m_CharacterPadding', 1)}\n  includeFontData: 1\n" + \
-        ('  fontNames:\n' + names if names else '  fontNames: []\n') + '  fallbackFontReferences: []\n  customCharacters: \n' \
+        ('  fontNames:\n' + names if names else '  fontNames: []\n') + ('  fallbackFontReferences:\n' + ''.join(f'  - {x}\n' for x in fallbacks) if fallbacks else '  fallbackFontReferences: []\n') + '  customCharacters: \n' \
         f"  fontRenderingMode: {tree.get('m_FontRenderingMode', 0)}\n  ascentCalculationMode: 1\n  useLegacyBoundsCalculation: {int(tree.get('m_UseLegacyBoundsCalculation', 0))}\n" \
         f"  shouldRoundAdvanceValue: {int(tree.get('m_ShouldRoundAdvanceValue', 1))}\n" + TAIL
 
@@ -105,7 +151,7 @@ class Writer:
         else:
             p.write_bytes(data)
         if meta:
-            Path(f'{p}.meta').write_text(meta, newline='\n')
+            Path(f'{p}.meta').write_text(meta, encoding='utf-8', newline='\n')
 
     def folder(self, rel):
         rel = Path(rel)
@@ -114,5 +160,5 @@ class Writer:
             self.folders.add(rel)
             m = self.root / f'{rel}.meta'
             if not m.exists():
-                m.write_text(default(guid_for(str(rel)), True), newline='\n')
+                m.write_text(default(guid_for(str(rel)), True), encoding='utf-8', newline='\n')
             rel = rel.parent

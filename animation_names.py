@@ -25,7 +25,7 @@ CONSTRAINT = {      # custom type: {slot: name}; '#' is the source, counted in s
          14: SOURCE + 'sourceTransform', 15: SOURCE + 'weight'},
     36: {-16: 'm_Weight', -15: 'm_Active', -14: 'm_WorldUpObject', -11: 'm_Roll', 3: SOURCE + 'sourceTransform', 4: SOURCE + 'weight'},
 }
-_LISTED = [n for n in Path(__file__).with_name('animation_names.txt').read_text().split('\n') if n]
+_LISTED = [n for n in Path(__file__).with_name('animation_names.txt').read_text(encoding='utf-8').split('\n') if n]
 BUILT_IN = {zlib.crc32(n.encode()): n for n in _LISTED if not n.startswith('material.')}
 
 
@@ -34,6 +34,18 @@ def _with_parts(n):
 
 
 COMMON = {zlib.crc32(p.encode()) & 0x0fffffff: p for n in _LISTED if n.startswith('material.') for p in _with_parts(n[9:])}      # of Unity's own shaders
+
+
+def by_number(strings):
+    """{CRC32: the name}, or a sorted tuple of all the names where several give the same number: none of them can be chosen."""
+    out = {}
+    for s in strings:
+        c = zlib.crc32(s.encode('utf-8', 'surrogateescape'))
+        had = out.setdefault(c, s)
+        if had != s:
+            had = had if isinstance(had, tuple) else (had,)
+            out[c] = had if s in had else tuple(sorted((*had, s)))
+    return out
 
 
 def wanted(bindings):

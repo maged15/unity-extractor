@@ -6,8 +6,9 @@ editor-only: it is left out and Unity fills in its default, rather than being gi
 Data is written losslessly: textures and meshes as the shipped bytes, floats in shortest form that
 reads back to the same bits.
 """
-import functools, json, math, struct
+import collections, functools, json, math, re, struct
 
+import broken
 from UnityPy.helpers import Tpk
 from UnityPy.helpers.UnityVersion import UnityVersion
 
@@ -18,6 +19,11 @@ INTS = {'bool': '?', 'char': 'b', 'UInt8': 'B', 'SInt8': 'b', 'UInt16': 'H', 'SI
 FLOATS = {'float', 'double'}
 FLOW = {'Vector2f', 'Vector3f', 'Vector4f', 'Quaternionf', 'float2', 'float3', 'float4', 'ColorRGBA', 'Vector2Int',
         'Vector3Int', 'Vector2', 'Vector3', 'Vector4', 'Quaternion', 'Color', 'int2_storage', 'int3_storage'}
+
+ASTRAL = re.compile('([\U00010000-\U0010FFFF])')
+# A build keeps a PropertyName as a number made from the name (its CRC32, written out as text), and the editor reads the name.
+NAME_OF = None          # set by the recovery: number -> (name that gives it, None or why it is not the original name)
+numbered = []           # (field, why) of the names written since the list was cleared that are not the original ones
 
 SEQUENCE_MAPS = {'m_TexEnvs', 'm_Ints', 'm_Floats', 'm_Colors'}      # material properties: "- _MainTex: {...}"
 
@@ -124,7 +130,10 @@ def text(s):
         return ''
     plain = all(c.isalnum() or c in '_./()- ' for c in s) and s[0] not in '- .' and s[-1] != ' ' and s.isascii() \
         and not s[0].isdigit() and s.lower() not in ('null', 'true', 'false', 'yes', 'no', 'on', 'off', 'y', 'n', 'nan')
-    return s if plain else json.dumps(s, ensure_ascii=True)
+    if plain:
+        return s
+    # Unity reads a character beyond the BMP as one \U escape; as the two surrogates of JSON, it drops the whole string
+    return '"' + ''.join('\\U%08X' % ord(p) if i % 2 else json.dumps(p, ensure_ascii=True)[1:-1] for i, p in enumerate(ASTRAL.split(s))) + '"'
 
 
 def guid_text(v):
@@ -145,8 +154,12 @@ class Emitter:
         if n.type.startswith('PPtr<'):
             return self.ref(v, n)
         el = n.array
+        if n.type == 'PropertyName' and el is None:                    # an array of them may bear the same type name
+            return text(self.property_name(n.name, v.get('id', 0)))
         if n.type == 'GUID' and (isinstance(v, str) or 'data[0]' in v):      # a script may have a GUID class of its own
             return guid_text(v)
+        if n.type == 'Hash128' and 'bytes[0]' in v:                     # the editor writes it as one word, not as its bytes
+            return None
         if n.type == 'string' or (el is not None and el.type == 'char' and isinstance(v, (str, bytes))):
             return text(v)
         if n.type in INTS or n.type in FLOATS:
@@ -166,6 +179,27 @@ class Emitter:
     @staticmethod
     def mapping(pair):
         return pair.children[0].type in INTS or pair.children[0].type in ('string', 'GUID')
+
+    @staticmethod
+    def property_name(field, number):
+        number = int(number)
+        if not number:
+            return ''
+        name, why = NAME_OF(number) if NAME_OF else ('', 'no name is known for the number')
+        if why:
+            numbered.append((field, why))
+        return name
+
+    def references(self, indent, v):
+        """The table of a PlayableDirector: the editor reads a list of one-entry maps, keyed by the names themselves."""
+        entries = v['m_References'].items() if isinstance(v['m_References'], dict) else v['m_References']
+        self.out.append(f'{" " * indent}m_References:' + ('' if entries else ' []'))
+        for k, x in entries:
+            number = k['id'] if isinstance(k, dict) else k
+            name = self.property_name('m_References', number) if str(number).lstrip('-').isdigit() else number
+            at = len(self.out)
+            self.put(indent + 2, text(name), self.ref(x, None))
+            self.out[at] = f'{" " * indent}- ' + self.out[at][indent + 2:]
 
     def put(self, indent, key, val):
         self.out.append(f'{" " * indent}{key}: {val}' if val != '' else f'{" " * indent}{key}: ')
@@ -237,6 +271,13 @@ class Emitter:
             self.out[at] = f'{" " * indent}- ' + self.out[at][indent + 2:]
 
     def members(self, indent, n, v):
+        if n.type == 'Hash128' and 'bytes[0]' in v:
+            self.put(indent, 'serializedVersion', '2')
+            self.put(indent, 'Hash', bytes(v[f'bytes[{i}]'] for i in range(16)).hex())
+            return
+        if n.type == 'ExposedReferenceTable':
+            self.references(indent, v)
+            return
         if n.version > 1:
             self.put(indent, 'serializedVersion', str(n.version))
         if n.type == 'pair' and isinstance(v, (tuple, list)):
@@ -255,7 +296,10 @@ def read_tags(ggm_objects):
     """Tag number -> name for a game version (custom tags start at 20000 in TagManager order)."""
     for o in ggm_objects:
         if o.type.name == 'TagManager':
-            return {**BUILTIN_TAGS, **{20000 + i: t for i, t in enumerate(o.read_typetree()['tags'])}}
+            tags = broken.tree(o)
+            if tags is None:                                    # the names of the game's own tags are lost
+                return collections.defaultdict(lambda: 'Untagged', BUILTIN_TAGS)
+            return {**BUILTIN_TAGS, **{20000 + i: t for i, t in enumerate(tags['tags'])}}
     raise ValueError('no TagManager')
 
 

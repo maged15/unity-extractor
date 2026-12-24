@@ -36,7 +36,7 @@ def work_folder(work, project, *games):
         if work == other or other in work.parents:
             raise SystemExit(f'the work folder must not be inside {other}')
     (work / 'patches').mkdir(parents=True, exist_ok=True)
-    mark.write_text('unity-extractor keeps the work of an update here. The folder can be deleted once the update is installed.\n')
+    mark.write_text('unity-extractor keeps the work of an update here. The folder can be deleted once the update is installed.\n', encoding='utf-8')
 
 
 def three_ways(a, work, options):
@@ -50,7 +50,7 @@ def three_ways(a, work, options):
         if out.exists():                                                # the rest of an interrupted run of this step
             shutil.rmtree(out)
         t = time.time()
-        with open(work / f'{name}.log', 'w') as log:
+        with open(work / f'{name}.log', 'w', encoding='utf-8') as log:
             code = subprocess.run([sys.executable, str(HERE / 'recover.py'), str(game), str(out), '--jobs', str(a.jobs), *more, *(['--paths', a.paths] if a.paths else [])], stdout=log, stderr=subprocess.STDOUT).returncode
         if code:
             raise SystemExit(f'recovering the {"old" if name == "base" else "new"} build failed, see {work / name}.log')
@@ -100,19 +100,19 @@ def main():
     if versions[0] != versions[1]:
         raise SystemExit(f'the builds were made with different Unity versions ({versions[0]}, {versions[1]}): recover the new one from scratch instead')
     report = a.project / 'recovery-report.json'
-    if report.exists() and 'assemblies' in (made := json.loads(report.read_text())):
+    if report.exists() and 'assemblies' in (made := json.loads(report.read_text(encoding='utf-8'))):
         three_ways(a, work, made.get('options', {}))
-        now = json.loads((work / 'base/recovery-report.json').read_text()).get('tool')
+        now = json.loads((work / 'base/recovery-report.json').read_text(encoding='utf-8')).get('tool')
         if made.get('tool') != now:
             print('Note: the project was made by another version of this tool. Where the two write something differently it counts as your change and stays.')
         return
     before, after = scenes(a.old), scenes(a.new)
-    (work / 'scenes-old.txt').write_text(''.join(f'{i}:{s}\n' for i, s in enumerate(before)))
+    (work / 'scenes-old.txt').write_text(''.join(f'{i}:{s}\n' for i, s in enumerate(before)), encoding='utf-8')
     types = work / 'reference-types.json'
     if not types.exists():
         layouts.dump_reference_types(cpd.data_dir(a.new), types)
     if not (work / 'moved-classes.json').exists():
-        (work / 'moved-classes.json').write_text(json.dumps(moved_classes(a.old, a.new), indent=1))
+        (work / 'moved-classes.json').write_text(json.dumps(moved_classes(a.old, a.new), indent=1), encoding='utf-8')
 
     def step(name, done, *args, note=None):
         mark = work / f'{done}.done'
@@ -120,7 +120,7 @@ def main():
             print(f'{name}: already done', flush=True)
             return
         t = time.time()
-        with open(work / f'{done}.log', 'w') as log:
+        with open(work / f'{done}.log', 'w', encoding='utf-8') as log:
             code = subprocess.run([sys.executable, *map(str, args)], stdout=log, stderr=subprocess.STDOUT).returncode
         if code:
             raise SystemExit(f'{name} failed, see {work / done}.log')

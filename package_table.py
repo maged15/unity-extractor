@@ -11,8 +11,8 @@ import json, re, sys
 from pathlib import Path
 
 GUID = re.compile(r'^guid: ([0-9a-f]{32})', re.M)
-SPACE = re.compile(r'^[ \t]*namespace\s+([\w.]+)', re.M)
-TYPE = re.compile(r'^[ \t]*(?:\[[^\]\n]*\]\s*)*(?:(?:public|internal|private|protected|abstract|sealed|static|partial|unsafe|readonly|new)\s+)*(?:class|struct|interface|record)\s+(\w+)', re.M)
+SPACE = re.compile(r'^[ \t]*namespace\s+([^\s;{]+)', re.M)                     # not \w: it lacks the combining marks of names
+TYPE = re.compile(r'^[ \t]*(?:\[[^\]\n]*\]\s*)*(?:(?:public|internal|private|protected|abstract|sealed|static|partial|unsafe|readonly|new)\s+)*(?:class|struct|interface|record)\s+([^\s<>:;,.(){}\[\]=]+)', re.M)
 
 
 def guid_of(path):
@@ -58,7 +58,7 @@ def package(folder):
 def main():
     args, sources_of, out = sys.argv[1:], {}, {}
     if args[0] == '--manifest':
-        sources_of = {k: v for k, v in json.loads(Path(args[1]).read_text())['dependencies'].items() if '://' in v}
+        sources_of = {k: v for k, v in json.loads(Path(args[1]).read_text(encoding='utf-8'))['dependencies'].items() if '://' in v}
         args = args[2:]
     for root in map(Path, args[:-1]):
         for folder in sorted(p for p in root.iterdir() if (p / 'package.json').exists()):

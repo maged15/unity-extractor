@@ -9,6 +9,7 @@ from pathlib import Path
 
 MAGIC = 0xFAB11BAF
 KINDS = ('void', 'end')
+READS = '24 to 31'        # the metadata versions whose layouts are below
 ELEMENT = {0x01: 'void', 0x02: 'bool', 0x03: 'char', 0x04: 'sbyte', 0x05: 'byte', 0x06: 'short', 0x07: 'ushort', 0x08: 'int', 0x09: 'uint', 0x0a: 'long', 0x0b: 'ulong',
            0x0c: 'float', 0x0d: 'double', 0x0e: 'string', 0x16: 'System.TypedReference', 0x18: 'System.IntPtr', 0x19: 'System.UIntPtr', 0x1c: 'object'}
 PTR, BYREF, VALUETYPE, CLASS, VAR, ARRAY, GENERICINST, SZARRAY, MVAR = 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x1d, 0x1e

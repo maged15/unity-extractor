@@ -8,7 +8,7 @@ What a build leaves out does not count as a difference: a shader has only the va
 the vertex data that its materials use. The fullest mesh is kept, and a shader is rebuilt from the variants of all copies."""
 import collections, hashlib
 
-import raw_files
+import broken, raw_files
 from merge_assets import inline
 from pairing import settle
 
@@ -51,7 +51,7 @@ def facts(r, k):
         if shape is None:
             tree = inline(r.b, sf, t, tree)
         if t == 'Font' and raw_files.font_ext(r.b, sf, k[1]) != '.fontsettings':       # Unity makes the rest anew from the font file
-            tree = {n: tree.get(n) for n in ('m_Name', 'm_FontData', 'm_FontSize', 'm_FontNames', 'm_FontRenderingMode', 'm_ConvertCase')}
+            tree = {n: tree.get(n) for n in ('m_Name', 'm_FontData', 'm_FontSize', 'm_FontNames', 'm_FontRenderingMode', 'm_ConvertCase', 'm_FallbackFonts')}
         if tree.get('m_TOS'):                                                    # names by hash, in no particular order
             tree = {**tree, 'm_TOS': sorted(tree['m_TOS'], key=repr)}
         if t in ('AudioClip', 'VideoClip'):
@@ -93,7 +93,7 @@ def candidates(r):
             if o.type.name in TYPES:
                 i = r.b.ident(sf, p)
                 if o.type.name == 'AnimatorController':                          # its state machine behaviours are parts of it, without a name of their own
-                    own = [v['m_PathID'] for v in o.read_typetree().get('m_StateMachineBehaviours', ()) if not v['m_FileID'] and v['m_PathID'] in sf.objects]
+                    own = [v['m_PathID'] for v in broken.tree(o, {}).get('m_StateMachineBehaviours', ()) if not v['m_FileID'] and v['m_PathID'] in sf.objects]
                     trees[(i[1], -1 - len(own))].append([(sf.name, q) for q in [p] + own])
                 elif i[1]:
                     groups[(i, 0 if o.type.name in ANY_SIZE and not i[1].startswith('Combined Mesh (') else o.byte_size)].append((sf.name, p))

@@ -2,7 +2,7 @@
 """Puts shipped FMOD Vorbis audio back into .ogg files without decoding or re-encoding it.
 
 FMOD stores the Vorbis packets as they are but leaves out the three header packets, keeping only a
-CRC32 of the setup header; raw_files.make_setups makes those headers again.
+CRC32 of the setup header; raw_files.make_setups finds those headers again.
 """
 import struct, zlib
 
@@ -63,6 +63,26 @@ def fsb(data):
     return channels, rate, samples, crc, packets
 
 
+def granule(packets, blocks):
+    """The sample at which each packet ends: mode 0 of a header is its short blocks, mode 1 its long ones."""
+    short, long = 1 << (blocks & 15), 1 << (blocks >> 4)
+    block, at, out = [long if p[0] >> 1 & 1 else short for p in packets], 0, []
+    for i in range(len(packets)):
+        if i:
+            at += block[i - 1] // 4 + block[i] // 4
+        out.append(at)
+    return out
+
+
+def fitting_blocks(data):
+    """The block size byte with which the sound's packets add up to its length, for a header that does not come with one:
+    a wrong size is off by whole blocks on every packet. None if none does."""
+    _, _, samples, _, packets = fsb(data)
+    for blocks in (0xb8, 0xa9, 0x99, 0x88):
+        if packets and 0 <= granule(packets, blocks)[-1] - samples < 1 << (blocks >> 4):
+            return blocks
+
+
 def rebuild(data, setups, blocks=0xb8, room=ROOM):
     """`blocks`: the block size byte of the identification header the setup header belongs to (0xb8: 256 and 2048).
 
@@ -94,17 +114,13 @@ def rebuild(data, setups, blocks=0xb8, room=ROOM):
         n = sum(part)
         raw(part, body[at:at + n], 0 if min(part) < 255 else -1, int(i > 0 and lace[i - 1] == 255))
         at += n
-    short, long = 1 << (blocks & 15), 1 << (blocks >> 4)
-    block = [long if p[0] >> 1 & 1 else short for p in packets]         # mode 0 short, mode 1 long blocks
-    at, granule, items, lace = 0, 0, [], 0
-    for i, p in enumerate(packets):
+    end, items, lace = 0, [], 0
+    for p, at in zip(packets, granule(packets, blocks)):
         need = len(p) // 255 + 1
         if items and (lace + need > 255 or sum(map(len, items)) > 4096):
-            page(items, granule, 0)
+            page(items, end, 0)
             items, lace = [], 0
-        if i:
-            at += block[i - 1] // 4 + block[i] // 4
-        granule = min(at, samples)
+        end = min(at, samples)
         items.append(p)
         lace += need
     page(items, samples, 4)

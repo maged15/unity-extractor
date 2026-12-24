@@ -1,14 +1,218 @@
-# unity-extractor
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/banner-dark.svg">
+  <img src="docs/images/banner-light.svg" alt="unity-extractor: turns a built Unity game back into a project you can open and edit" width="100%">
+</picture>
 
-Turns a built Unity game back into a Unity project you can open, edit and build. Free, and written in Python.
+<p align="center">
+  <a href="https://github.com/maged15/unity-extractor/releases/latest"><img src="https://img.shields.io/github/v/release/maged15/unity-extractor?label=download&color=2f5bd8" alt="download the latest release"></a>
+  <a href="https://github.com/maged15/unity-extractor/actions/workflows/tests.yml"><img src="https://github.com/maged15/unity-extractor/actions/workflows/tests.yml/badge.svg" alt="tests"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-2f5bd8" alt="licence: MIT"></a>
+  <img src="https://img.shields.io/badge/python-3.11%2B-2f5bd8" alt="Python 3.11 or newer">
+</p>
 
-    python unity_extractor.py recover "<game folder>" "<new project folder>"
+<p align="center">
+  <a href="#download">Download</a> ·
+  <a href="#what-it-recovers">What it recovers</a> ·
+  <a href="#what-has-been-tested">What has been tested</a> ·
+  <a href="#not-there-yet">Not there yet</a> ·
+  <a href="https://github.com/maged15/unity-extractor/discussions">Discussions</a>
+</p>
 
-You get scenes, prefabs, materials, meshes, textures, animations, sounds, shaders, code, packages and project
-settings. No existing project is needed. Anything that could not be recovered is listed in
-`recovery-report.json` instead of being guessed.
+Point it at the folder of a built Unity game and at an empty folder. You get a Unity project with scenes, prefabs, assets,
+shaders and C# code that opens in the editor. It is free and open source, and it works without the original project.
 
-There is a second mode for a project you already have:
+- **Shipped data stays as it is.** Textures and meshes keep their bytes, and sounds are not encoded a second time.
+- **What a build throws away is put back together:** prefab instances and variants, merged static meshes, sprite atlases,
+  Unity packages, shader source.
+- **It tells you what is missing.** What it could not recover is listed in a report.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/app-dark.png">
+  <img src="docs/images/app-light.png" alt="The window: a game is chosen, its Unity version and size are shown, and beside it stands what is ready and the command that does the same.">
+</picture>
+
+## Download
+
+Unpack and start. Python and the shader decompiler are inside; nothing has to be installed to open it.
+
+| | Get | Start |
+|---|---|---|
+| **Windows** (64-bit x86) | the `.zip` from the [latest release](https://github.com/maged15/unity-extractor/releases/latest) | double-click `unity-extractor.bat` |
+| **Linux** (64-bit x86) | the `.tar.gz` from the [latest release](https://github.com/maged15/unity-extractor/releases/latest) | run `./unity-extractor.sh` |
+| **Anything else, or the newest state** | [run from source](#run-from-source) | `python unity_extractor.py` |
+
+Some parts need another program, which the download cannot include. Without it the rest still works:
+
+- The game's code as C# source: a Unity editor or the [.NET SDK](https://dotnet.microsoft.com/download).
+- Most Vorbis sounds: [ffmpeg](https://ffmpeg.org) with libvorbis on your `PATH`. Those that ffmpeg cannot make again need the
+  Python package `fmod_toolkit`, which has a licence of its own; `START-HERE.txt` has the command that adds it.
+
+The programs are not signed, so your system may warn you before it runs them. Each archive has a `.sha256` file beside it to
+check the download with.
+
+Use this only on games you own, and don't share what you extract. No game files are included here.
+
+## What comes out
+
+![Before: the folder of a built game with its .assets and level files. Then the tool runs and prints what it finds. After: the folders of the recovered Unity project, and its scene "Main" rendered by Unity.](docs/images/before-after.gif)
+
+*Real output for a small game made for testing. The camera was moved for the last picture.*
+
+When it is done, the window counts what came back. The same numbers, and everything that did not come back, are in
+`recovery-report.json`.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/app-done-dark.png">
+  <img src="docs/images/app-done-light.png" alt="The window after a run: the test game is recovered, with the numbers of scenes, prefabs, asset files, shader programs and assemblies, and the log below.">
+</picture>
+
+## What it recovers
+
+The [detailed list](docs/recovery.md) says how each part is done.
+
+| | What you get | Limits |
+|---|---|---|
+| **Scenes and prefabs** | Scenes, prefabs, prefabs inside prefabs, variants | Which prefab a variant was made from is judged, not read. Added and removed objects and components are kept from Unity 2022.2 on |
+| **Meshes and textures** | The shipped bytes, not compressed a second time. Objects merged by static batching get a mesh again | Where the game no longer ships the original mesh, it is cut out of the merged one |
+| **Sprite atlases** | Settings, list of packed sprites, a source texture for each, their normal maps and masks | Sprites packed turned by 90 degrees or scaled down are reported instead. Alpha kept in a second texture is only tried on invented data |
+| **Shaders** | HLSL inside ShaderLab files, from Direct3D 11, Vulkan, Metal, OpenGL or OpenGL ES | No shader model 6 (DXIL), no compute shaders or tessellation from Metal. Direct3D needs `d3dasm`. See [Not there yet](#not-there-yet) |
+| **Code** | The game's own code as C# source, compiled as a check; third-party code stays as DLLs unless you ask for source; Unity packages go into `Packages/manifest.json` | An assembly that fails stays a DLL, with its source beside it for reading |
+| **Animation** | Clips with the exact shipped keys, controllers with layers, masks, blend trees | |
+| **Sound** | Vorbis back into `.ogg` without encoding again; audio mixers | Needs `ffmpeg` |
+| **The rest** | Materials, fonts, texts, videos, Addressables groups and addresses, project settings, streaming files | |
+
+Names keep every character, also outside ASCII. An object that cannot be read costs only itself: it is left out, or kept
+as far as it could be read, and the file around it is still written. A few objects are used by many others, though. Without
+a script's own entry, for example, every component of that class comes back without its script, and a prefab with an
+unreadable object can leave its copies in scenes as plain objects.
+
+The programs of `Tank.shader` are in `Tank_programs~` beside it, a folder that Unity skips. If you use Git, check that no
+ignore rule like `*~` leaves these folders out.
+
+## What it reads
+
+| | Works | Not yet |
+|---|---|---|
+| **Game folders** | Windows and Linux, also builds packed into one `data.unity3d`. macOS is written for but untested | Android, web and console builds |
+| **Unity versions** | 2022.3, which most of the work was done with. 2019.4 and 2020.3 with one game each. 2023.2 with one game, not opened in Unity yet | 6000.6: only some scenes came back. Other versions are untried |
+| **Code** | Mono. Il2Cpp for 64-bit x86, experimental | Il2Cpp for ARM |
+| **Shaders** | Direct3D 11, Direct3D 12 without shader model 6, Vulkan, Metal, OpenGL, OpenGL ES | DXIL (Direct3D 12 with shader model 6) |
+| **Render pipelines** | Built-in, Universal | The High Definition pipeline is untried |
+
+## What has been tested
+
+| Game | Unity | What was done | Result |
+|---|---|---|---|
+| **Large released game** (Mono, 166 scenes) | 2022.3 | Recovered, built again in Unity, every object compared with the shipped game | **98.5 %** of 2,387,157 scene objects and 98.8 % of 309,523 bundled objects identical |
+| **Small released game** (Il2Cpp) | 2020.3 | Recovered, opened and built in Unity 2022.3 | **97.0 %** of the 6,534 methods the project needs come back, all 29 shaders |
+| **Small released game** (Mono) | 2019.4 | Recovered, opened and built in Unity 2022.3, compared | No errors or missing scripts. All shaders come back as code |
+| **Two more released games** (Il2Cpp) | 2022.3 | Recovered, not opened in Unity yet | 74.6 % and 89.8 % of the methods the project needs. The first is obfuscated |
+| **Small released game** (Mono) | 2019.4 | Recovered, not opened in Unity yet | Complete, all 34 shaders as code, no reference that leads nowhere |
+| **Released game** (Il2Cpp) | 6000.3 | Recovered without its code | Scenes and assets come back, script values do not |
+| **Test game** made for this | 2022.3 | Recovered, built again, compared | Used for every change |
+
+**Nobody has played any of these builds yet**, and the large game has not been built again since the last fixes. In detail:
+
+- **A small game made for testing** (Unity 2022.3) was recovered from nothing, opened and built in Unity, and the result
+  compared with the original.
+- **One large released game** (Unity 2022.3, Mono, Built-in Render Pipeline, Windows x64, Addressables, 166 scenes) is
+  recovered completely, without a reference that leads nowhere. Unity opened the project and built it with all 166 scenes.
+  Every object of that build was compared with the shipped game: 98.8 % of the 309,523 objects in its bundles and 98.5 %
+  of the 2,387,157 in its scenes are identical. The mistakes found that way are fixed since (empty sprite
+  atlases, lost font fallbacks, shaders listed twice, names that got a number), each proven in a small test game. **The large
+  game has not been built again with these fixes, and nobody has played the build yet.** Unity's import dropped one of its
+  16,070 terrain trees, the one that stands exactly on the terrain's far edge. Such a tree is now written the smallest
+  possible step inside, which kept them all in tests
+- **A small released Il2Cpp game** (Unity 2020.3, Universal Render Pipeline, Windows x64, Addressables) comes back as a whole
+  project in 75 seconds: scenes, prefabs, sounds, all 29 of its shaders and its own code as C# source. **It was opened and
+  built in Unity 2022.3, not in the 2020.3 it was made with, and nobody has played the result yet.**
+- **A small released Mono game** (Unity 2019.4, Built-in Render Pipeline, Linux x64) was recovered, opened and built in Unity
+  2022.3 without errors or missing scripts, and compared object by object with the shipped game. Most differences come from the
+  newer Unity version; the mistakes found that way are fixed since. All 47 of its
+  shaders and 12 compute shaders come back as code and compile without an error, but were not drawn beside the originals, and
+  nobody has played the build yet
+
+The three-way update was tried on a small game made for it, in two versions and with edits of every kind in between; the
+result was opened and built in Unity and compared with the real newer version. Editing in place was used to bring the
+one large game from one release to the next.
+
+Two more were recovered but not opened in Unity: a Universal Render Pipeline game made with Unity 2023.2 (complete) and
+a build made with Unity 6000.6 (some scenes and all shaders). Values in four of their scenes were compared with the
+shipped ones. Every Direct3D 11 shader of both could be decompiled, and a random sample of 640 programs gave the same
+results as the shipped ones. Expect other games and versions to need changes.
+
+Works with a game folder from Windows, Linux or macOS (macOS untested), and with builds packed into one `data.unity3d`.
+Android and web packages are not supported.
+
+## Not there yet
+
+Work in progress. This list is meant to be complete; the [issues](https://github.com/maged15/unity-extractor/issues) follow each point.
+
+- **Il2Cpp** games are experimental. Their C# was turned into machine code; it is read back from there and from
+  `global-metadata.dat`, for 64-bit x86 built by Clang or by Microsoft's compiler.
+  - *How much comes back:* 97 % of the methods of the main assembly in a game converted for this test (Clang, Unity 2022.3). In
+    the small released game (Microsoft, Unity 2020.3), 6,335 of the 6,534 methods the project needs; the 199 others are all in
+    third-party libraries. Another 11,633 belong to Unity packages, which the project gets from Unity itself; of those 96.7 %
+    would come back. **It can be much less:** in another released game (Clang, Unity 2022.3) only 37,266 of 49,956 needed
+    methods did (75 %), a quarter of the game's own code among the lost. A method that does not come back throws an exception
+    that says why.
+  - ***Wrong results:*** **a few recovered methods run without an error and still give a wrong result**
+    ([issue 26](https://github.com/maged15/unity-extractor/issues/26)). They are searched for with random C# methods, made to be
+    difficult, that are compiled with Il2Cpp, recovered and run next to the originals: of the last 5,600, 2,405 came back, and
+    21 of those were wrong for some inputs. Version 0.1.0 gets 828 of 2,414 wrong, so for an Il2Cpp game use the code on
+    `main` until the next release. A [test of small cases](CONTRIBUTING.md#il2cpp-behaviour-test) finds none any more. In the
+    converted game, some 9,800 recovered methods were run side by side with the originals and none gave a wrong value.
+  - *What looks different:* a `finally` block, also the hidden one of `using` and many `foreach` loops, comes back as a `catch`
+    that does the same and throws the error on. Generic methods that nothing in the game used are not in a build at all; the
+    report names them.
+- **Which prefab a variant was made from** is not in a build. It is judged from names and shared objects, so the recovered
+  project builds the same objects, but can be arranged differently from the developers' own. Copies whose components or
+  children are in another order stay plain objects, and a prefab that the game ships only inside others comes back only
+  with `--new-prefabs`, when it repeats often enough. Variants were proven object by object in a small test game; in the
+  large game 122 of them were found, but that project has not been built in Unity again since
+- **`PropertyName` fields** of scripts: a build keeps only a number made from the name. The name comes back when it is found
+  among the build's texts; otherwise a made-up name with the same number is written, so the rebuilt game finds the same
+  things, and the report lists it
+- **The splash screen's background** comes back as the picture the build keeps, and a rebuild shows the same. Its original
+  name and import settings are lost, and a blur is part of the picture
+- **Shaders** that do not come back; the report names each:
+  - Direct3D 12 programs compiled to DXIL (`use_dxc`, shader model 6). Those compiled to DXBC, Unity's default, are read like
+    Direct3D 11
+  - from Direct3D 11: geometry instancing, hull programs that change their control points, programs that pick a triangle corner
+    or control point by a computed number (some ordinary tessellation shaders among them), some loops with a `switch` inside,
+    and `SV_DepthGreaterEqual` and `SV_DepthLessEqual`. One such kernel keeps its whole compute shader from coming back
+  - from Metal: compute shaders and tessellation
+- **Shaders that can draw differently.** On the graphics API they come from, recovered shaders drew the same as their originals
+  in nearly every test. On another one there are limits:
+  - ***Wrong without a note:*** compiled code does not say that `#if UNITY_UV_STARTS_AT_TOP` was in the source, so an effect
+    that uses it **can be upside down on the other kind of graphics API**; an effect that reads the screen behind it
+    (`GrabPass`) can be too, but is named in most cases. OpenGL code does not say which sampler states a shader named for
+    itself; only some of these shaders can be told and are named
+  - *Precision:* reduced precision (`min16float`) is kept from Direct3D 11. From Vulkan some of it is lost, which the shader and
+    the report say. OpenGL code does not hold it at all
+  - *Depth direction:* compiled code has the depth direction of its graphics API built in. For a game that ships only OpenGL
+    code, Unity's own shadow bias, point light shadows, fog and depth texture comparisons are put right for the others, and a
+    shader with another depth use stops there with an error that says so. Shaders from Direct3D 11, Vulkan or Metal are not
+    rewritten for OpenGL; the report names those that can look different there
+  - *Does not compile:* a shader from OpenGL code that writes `SV_DepthGreaterEqual` or `SV_DepthLessEqual`
+  - *How it was tested:* recovered shaders were drawn beside their originals on Vulkan and OpenGL, with small test shaders on
+    one NVIDIA card. Nothing was drawn on Direct3D itself, where only the instructions were compared, nor on Metal or OpenGL ES
+
+## How it works
+
+1. **Read.** The game's files are read with the layout of its own Unity version. Script fields are laid out from its assemblies;
+   for an Il2Cpp game those are first rebuilt from its metadata and machine code.
+2. **Plan.** Every object gets its place: scene, prefab, asset, package, project setting. Copies of one asset are joined, and
+   objects in scenes are matched with the prefabs they came from.
+3. **Write.** Scenes, prefabs and assets are written as the files Unity itself would save. Shader programs are decompiled
+   into HLSL and put back into ShaderLab files.
+4. **Check the code.** C# is compiled again, and each script has to store the same fields as the shipped one. An assembly
+   that fails stays a DLL.
+5. **Report.** References that lead nowhere and everything that was left out are listed.
+
+## Updating and exporting
+
+There is a second mode, for a project you already have:
 
     python unity_extractor.py update "<old game>" "<new game>" "<project>" "<work folder>"
 
@@ -27,134 +231,68 @@ A third mode exports chosen assets with everything they need:
 
     python unity_extractor.py package "<project>" tank.unitypackage "Assets/Prefab/T72.prefab"
 
-## What it recovers
+## Run from source
 
-| | |
-|---|---|
-| **Shaders** | Every shipped program becomes readable HLSL inside a ShaderLab file, with Unity's own names put back, from Direct3D 11, Vulkan, Metal, OpenGL or OpenGL ES code. Compute shaders too, except from Metal. A build step keeps exactly the shipped variants. Direct3D needs [d3dasm](#shader-decompiler), the others nothing extra |
-| **Static meshes** | Objects merged by static batching get their original mesh back when the game still ships it. Otherwise their part is cut out of the merged mesh and shared by every object that has the same geometry |
-| **Prefab instances and variants** | A build turns prefabs in scenes, prefabs inside prefabs and prefab variants into loose objects. They are matched with the game's prefabs again: instances, nested prefabs and variants (variants of variants too) come back, and only the values that differ are kept, as overrides. From Unity 2022.2 on, added and removed objects and components are kept too. `--new-prefabs` also makes a prefab for anything that repeats in the scenes or inside prefabs and has none |
-| **Duplicate assets** | Assets and prefabs that a build put into several files become one again, but only when type, name, content and everything they point at agree. Shaders get the variants of all copies, and of a mesh the copy with the most vertex data is kept |
-| **Packages** | Unity packages the game was built with are recognised from their classes and go into `Packages/manifest.json` instead of being decompiled |
-| **Code** | The game's own assemblies become source. Common decompiler mistakes are repaired, every result is compiled, every shipped type must be there, and each script must serialize the same fields as the shipped one. An assembly that fails stays a DLL, with its source beside it for reading |
-| **Asset paths** | `--paths overrides.json` decides where assets go. Paths that the game itself records (Resources, Addressables, scenes) are used automatically |
-| **Animation** | Clips keep the exact shipped keys, humanoid muscle curves included. Controllers come back with layers, masks, sub state machines, blend trees and behaviours |
-| **Sound** | Vorbis audio goes back into `.ogg` without being encoded again, and set up so that Unity builds it with the encoder quality the game shipped |
-| **Audio mixers** | Groups, effects, snapshots and exposed parameters |
-| **Addressables** | Groups and addresses, with the developers' own asset GUIDs |
+Python 3.11 or newer:
 
-Textures and meshes keep their shipped bytes; nothing is converted to PNG and compressed a second time.
-
-The programs of `Tank.shader` are in `Tank_programs~` beside it. Unity skips folders whose name ends in `~`, so it does not
-import thousands of programs one by one. Edit them with any text editor: a small editor script notices it and has the
-shader compiled again. If you use Git, check that no ignore rule like `*~` leaves these folders out.
-
-Names that a build keeps only as a hash (animator parameters, mixer parameters, animated paths) are looked for in the
-game's code and hierarchies, and are used only when the hash matches.
-
-## Status
-
-Work in progress, and not everything below is proven yet:
-
-- **A small game made for testing** (Unity 2022.3) was recovered from nothing, opened and built in Unity, and the result
-  compared with the original.
-- **One large released game** (Unity 2022.3, Mono, Built-in Render Pipeline, Windows x64, Addressables, 166 scenes) is
-  recovered completely, without a reference that leads nowhere. Unity opened the project and built it with all 166 scenes.
-  Every object of that build was compared with the shipped game: 98.8 % of the 309,523 objects in its bundles and 98.5 %
-  of the 2,387,157 in its scenes are identical. **What causes the remaining differences is still being sorted out, and
-  nobody has played the build yet.**
-- **A small released Il2Cpp game** (Unity 2020.3, Universal Render Pipeline, Windows x64, Addressables) comes back as a whole
-  project in 75 seconds: scenes, prefabs, sounds, all 29 of its shaders and its own code as C# source. **It was opened and
-  built in Unity 2022.3, not in the 2020.3 it was made with, and nobody has played the result yet.**
-
-The three-way update was tried on a small game made for it, in two versions and with edits of every kind in between; the
-result was opened and built in Unity and compared with the real newer version. Editing in place was used to bring the
-one large game from one release to the next.
-
-Two more were recovered but not opened in Unity: a Universal Render Pipeline game made with Unity 2023.2 (complete) and
-a build made with Unity 6000.6 (some scenes and all shaders). Values in four of their scenes were compared with the
-shipped ones. Every Direct3D 11 shader of both could be decompiled, and a random sample of 640 programs gave the same
-results as the shipped ones. Expect other games and versions to need changes.
-
-Works with a game folder from Windows, Linux or macOS (macOS untested), and with builds packed into one `data.unity3d`.
-Android and web packages are not supported.
-
-Not there yet:
-
-- **Il2Cpp** games (experimental): assemblies are rebuilt from `global-metadata.dat` and the x64 machine code, whether it
-  was built by Clang or by Microsoft's compiler. Two builds are used for testing. In a game converted for the purpose
-  (Clang, Unity 2022.3), 97 % of the methods of its main assembly come back, `try` blocks and generic methods included.
-  In the small released game (Microsoft, Unity 2020.3) the recovered project needs 6,534 methods, and 98.2 % of them come back
-  (6,418); the 116 others are all in third-party libraries, none in the game's own code. Another 11,633 methods belong to
-  Unity packages, which the project gets from Unity itself; of those 96.7 % would come back.
-  Whatever does not come back throws an exception that says why, never a guess. A `finally` block, also the hidden one of
-  `using` and many `foreach` loops, comes back as a `catch` that does the same and throws the error on. `[DllImport]` and `[MarshalAs]` are read back from
-  the code: in the converted game all 2,264 of them do the same as in the original. Generic methods that nothing in
-  the game used are not in a build at all, and the report names them. In the converted game, some
-  9,800 recovered methods were run side by side with the originals and gave the same results, errors included. Scenes and assets of the
-  converted game came back the same as from its Mono build
-- **Which prefab a variant was made from** is not in a build. It is judged from names and shared objects, so the recovered
-  project builds the same objects, but can be arranged differently from the developers' own. Copies whose components or
-  children are in another order stay plain objects, and a prefab that the game ships only inside others comes back only
-  with `--new-prefabs`, when it repeats often enough. Variants were proven object by object in a small test game; in the
-  large game 122 of them were found, but that project has not been built in Unity again since
-- **Shaders**: reduced precision (`min16float`) becomes full precision. Direct3D 12 programs are not read. Geometry and tessellation programs come back from Direct3D 11 only; from the other graphics APIs such a
-  shader keeps just its properties. A game that ships only OpenGL or OpenGL ES code has OpenGL's depth direction built
-  into some programs (shadow casters, mobile fog), so those are right on OpenGL and can be off elsewhere
-
-## Setup
-
-Python 3.11 or newer, then:
-
+    git clone https://github.com/maged15/unity-extractor
+    cd unity-extractor
+    python3 -m venv .venv
+    . .venv/bin/activate
     pip install -r requirements.txt
+    python unity_extractor.py
+
+On Windows, use `py` in place of `python3`, and `.venv\Scripts\activate` in place of the line that starts with a dot. The last
+command opens the window, which needs Python's `tkinter`; on Ubuntu and Debian that is the package `python3-tk`.
+
+### Setup
 
 | Also needed | For |
 |---|---|
 | The [.NET SDK](https://dotnet.microsoft.com/download), or any Unity editor from 2021.2 on | Recovering code as source: every file is compiled again as a check |
 | [ILSpy's command line tool](https://www.nuget.org/packages/ilspycmd) (`ilspycmd`) | Recovering code as source |
 | `ffmpeg` with libvorbis | Vorbis sounds |
-| `d3dasm` | Direct3D 11 shaders |
+| `d3dasm`, [built with the changes in this repository](docs/d3dasm.md) | Direct3D 11 shaders |
 
-Without one of them the rest still works, and the report says what is missing.
+Without one of them the rest still works. The window shows which are there, and the report says what is missing.
 
-### Shader decompiler
+## Command line
 
-Direct3D 11 shaders need [d3dasm](https://github.com/coconutbird/d3dasm) and the
-[cfglib](https://github.com/napbat/cfglib) it is built on, both with the changes in `d3dasm/`. The two folders have to
-sit beside each other as below. You need Rust to build it:
+| Command | What it does |
+|---|---|
+| `recover "<game folder>" "<new project folder>"` | A complete project from nothing but the game |
+| `update "<old game>" "<new game>" "<project>" "<work folder>"` | Brings a project up to a newer build of its game |
+| `package "<project>" out.unitypackage "Assets/Prefab/Tank.prefab"` | Exports assets with everything they need |
 
-    git clone https://github.com/coconutbird/d3dasm coconutbird/d3dasm
-    git clone https://github.com/napbat/cfglib napbat/cfglib
-    git -C coconutbird/d3dasm checkout a292206a15daf0723d945a475c6254413eda8551
-    git -C napbat/cfglib checkout 1a81fbeafc2e64c42134416ff6ece2b8e5926bcc
-    git -C coconutbird/d3dasm apply <this repository>/d3dasm/changes.patch
-    git -C napbat/cfglib apply <this repository>/d3dasm/cfglib.patch
-    cargo build --release --manifest-path coconutbird/d3dasm/Cargo.toml
+Each goes after `python unity_extractor.py`, or after `unity-extractor.bat` or `./unity-extractor.sh` in a download. Without
+a command the window opens. Some options of `recover`; `--help` lists all of them:
 
-Then set `D3DASM` to `coconutbird/d3dasm/target/release/d3dasm`, or put it on your `PATH`. Both are MIT licensed, see the licence files in `d3dasm/`.
-A shader that cannot be decompiled is written with its properties only, so materials still keep every value.
-
-## Use
-
-    python unity_extractor.py
-
-opens a window: choose the game's folder, choose an empty folder for the project, press Start. It says which Unity
-version the game was made with, checks which of the tools above are there (and can install the Python packages), shows
-how far the work is, and lists at the end what could not be recovered. Updating a project and exporting assets as a
-`.unitypackage` have their own pages. The window needs Python's `tkinter`; on Ubuntu and Debian that is the package
-`python3-tk`.
-
-The same from a command line, with a few more options:
-
-    python unity_extractor.py recover "<game folder>" "<new project folder>"
-    python unity_extractor.py update "<old game>" "<new game>" "<project>" "<work folder>"
-    python unity_extractor.py package "<project>" out.unitypackage "Assets/Prefab/Tank.prefab"
-
-Add `--help` to any of them for the options. On Windows files are written one at a time, which takes longer.
+| Option | |
+|---|---|
+| `--scripts auto`, `all` or `libraries` | The game's own code as source (the default), source for everything, or DLLs only |
+| `--scenes 0,3,7-9` | Only these scenes |
+| `--no-shaders`, `--no-assets` | Leave out what takes longest |
+| `--new-prefabs` | Also make prefabs for objects that repeat but have none in the game |
+| `--originals Library.unitypackage,Other.zip` | Use the [original releases](docs/originals.md) of open-source libraries where they match |
+| `--paths overrides.json` | Decide where assets go. Paths the game itself records are used automatically |
+| `--jobs 2` | How many files are written at once. On Windows it is always one, which takes longer |
 
 `python -m unittest discover tests` checks an installation without needing a game.
 
-Use this only on games you own, and don't share what you extract. No game files are included here.
+## Help and contribute
+
+- A game does not come back? [Open an issue](https://github.com/maged15/unity-extractor/issues/new/choose).
+  [CONTRIBUTING.md](CONTRIBUTING.md) says how to report it without sending its files, and how to work on the code.
+- Questions, results and ideas go into the [Discussions](https://github.com/maged15/unity-extractor/discussions).
+- [ROADMAP.md](ROADMAP.md) says what comes next, [CHANGELOG.md](CHANGELOG.md) what has changed.
+
+If it helped you, please give the repository a star.
+
+## Thanks
+
+[UnityPy](https://github.com/K0lb3/UnityPy) reads Unity's files. [ILSpy](https://github.com/icsharpcode/ILSpy) writes C# from
+assemblies. [d3dasm](https://github.com/coconutbird/d3dasm) and [cfglib](https://github.com/napbat/cfglib) turn Direct3D
+programs into HLSL.
 
 ## Licence
 

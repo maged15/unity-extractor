@@ -123,10 +123,10 @@ def main():
             p.unlink()
     for rel, text in sounds.items():
         (out / f'{rel}.meta').write_text(text, encoding='utf-8', newline='\n')
-    entries = [json.loads(p.read_text()) for p in sorted((out / '.unity-extractor/shaders').glob('*.json'))]
+    entries = [json.loads(p.read_text(encoding='utf-8')) for p in sorted((out / '.unity-extractor/shaders').glob('*.json'))]
     shutil.rmtree(out / '.unity-extractor', ignore_errors=True)
     if entries and (project / VARIANTS).exists():                   # a project of this tool: its list of shipped variants follows
-        every = {s['guid']: s for s in json.loads((project / VARIANTS).read_text())['shaders']}
+        every = {s['guid']: s for s in json.loads((project / VARIANTS).read_text(encoding='utf-8'))['shaders']}
         every.update({s['guid']: s for s in entries})
         (out / VARIANTS).parent.mkdir(parents=True, exist_ok=True)
         (out / VARIANTS).write_text(json.dumps({'shaders': [every[g] for g in sorted(every)]}, indent=0))
@@ -134,7 +134,7 @@ def main():
         text = raw_files.collection(every.values())
         if text and (project / at).exists():
             (out / at).parent.mkdir(parents=True, exist_ok=True)
-            (out / at).write_text(text)
+            (out / at).write_text(text, encoding='utf-8')
     r.log(dict(r.stats))
     for k, v in r.notes.items():
         print(f'{len(v)} {k}: {v[:5]}')

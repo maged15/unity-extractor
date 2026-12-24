@@ -60,13 +60,15 @@ def keyword_condition(keywords: str, universe: list) -> str:
     return ' && '.join(terms) if terms else '1'
 
 
-def translate(variant: dict, unique: dict, language: str) -> str:
+def translate(variant: dict, unique: dict, language: str, widened: list) -> str:
     """The HLSL of a kernel that is not Direct3D code."""
     params = params_for(variant, unique)
     if language == 'SPIR-V':
         code = bytes(unique['code'])
         words = list(struct.unpack(f'<{len(code) // 4}I', code[:len(code) & ~3]))
-        return spirv.Vulkan(words, spirv.Names(params)).finish()
+        program = spirv.Vulkan(words, spirv.Names(params))
+        widened.append(program.widened)
+        return program.finish()
     program = cross.opengl(bytes(unique['code']).split(b'\0')[0].decode('latin1'))['compute']
     text = program.finish()
     # OpenGL joins texture and sampler: a texture read through several samplers has a joined name for each.
@@ -90,6 +92,21 @@ def translate(variant: dict, unique: dict, language: str) -> str:
     return '\n'.join(lines)
 
 
+def kernels(variant: dict) -> list[dict]:
+    """The kernels in the layout Unity has since 2022. 2020 and 2021 map each keyword string to a program of its own;
+    before that a kernel is one program and has no keywords. Before 2022 a program's constant buffers are found by name."""
+    named = {c['name']: i for i, c in reversed(list(enumerate(variant.get('constantBuffers', ()))))}
+    out = []
+    for k in variant['kernels']:
+        if 'variantIndices' not in k:
+            programs = list(k['variantMap']) if 'variantMap' in k else [('', k)]
+            k = {'name': k['name'], 'uniqueVariants': [p for _, p in programs], 'variantIndices': [(combo, i) for i, (combo, _) in enumerate(programs)],
+                 'globalKeywords': k.get('globalKeywords', []), 'localKeywords': k.get('localKeywords', [])}
+        k['uniqueVariants'] = [u if 'cbVariantIndices' in u else {**u, 'cbVariantIndices': [named[c['name']] for c in u['cbs']]} for u in k['uniqueVariants']]
+        out.append(k)
+    return out
+
+
 def rebuild_compute(tree: dict, target: Path, assets: Path, stamp: str | None) -> dict:
     """`stamp`: what identifies the d3dasm build, or None without one."""
     shipped = {v['targetRenderer']: v for v in tree['variants']}
@@ -97,10 +114,11 @@ def rebuild_compute(tree: dict, target: Path, assets: Path, stamp: str | None) -
     if not usable:
         raise rebuild.RebuildError(f'no usable compute code (renderers {sorted(shipped)}{"" if stamp else ", no d3dasm"})')
     variant, language = shipped[usable[0]], RENDERERS[usable[0]]
+    variant = {**variant, 'kernels': kernels(variant)}
     name = tree['m_Name']
     folder_name = f'{target.stem}_kernels'
     folder = target.parent / folder_name
-    files, lines, report = {}, [], {'name': name, 'kernels': []}
+    files, lines, report, widened = {}, [], {'name': name, 'kernels': []}, []
     keywords = sorted({k for kernel in variant['kernels'] for k in kernel['globalKeywords'] + kernel['localKeywords']})
     local = sorted({k for kernel in variant['kernels'] for k in kernel['localKeywords']})
     lines += [f'// {name}: rebuilt from the shipped game. Every kernel is the shipped {language}',
@@ -128,7 +146,7 @@ def rebuild_compute(tree: dict, target: Path, assets: Path, stamp: str | None) -
                 hlsl = rebuild.decompile(code, stamp)
                 named, _ = naming.name_program(hlsl, params_for(variant, unique))
             else:
-                named = translate(variant, unique, language)
+                named = translate(variant, unique, language, widened)
             header = (f'// {name}, kernel {kernel["name"]} for keywords [{combo}]\n'
                       f'// shipped {language} sha256 {hashlib.sha256(code).hexdigest()}; names from Unity\n')
             text = header + named.replace('// ===== shader #0 =====\n// Decompiled by d3dasm-decompiler.\n', '')
@@ -158,5 +176,7 @@ def rebuild_compute(tree: dict, target: Path, assets: Path, stamp: str | None) -
         (folder / (fname + '.meta')).write_text(rebuild.meta_include(rebuild.guid_for(f'{rel_folder}/{fname}')))
     target.write_text('\n'.join(lines) + '\n')
     report['programs'] = len(files)
+    if any(widened):
+        report['precision_widened'] = True
     return report
 

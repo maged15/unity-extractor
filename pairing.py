@@ -10,9 +10,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compare_player_data as cpd, game_settings, layouts, project_text as pt, unity_text as ut  # noqa: E401,E402
 
-layouts.install(cpd)
 PLACE = '{{fileID: 0, guid: @@{}|{}@@, type: 0}}'
-IGNORED = {'PreloadData', 'AssetBundle', 'MonoScript'}
+IGNORED = {'PreloadData', 'AssetBundle', 'AssetBundleManifest', 'MonoScript'}
 BUILTIN = {'unity default resources': '0000000000000000e000000000000000', 'unity_builtin_extra': '0000000000000000f000000000000000'}
 
 
@@ -22,6 +21,7 @@ def is_ref(v):
 
 class Build:
     """One shipped version with cached trees, layouts and object identities."""
+    codeless = False        # no code of the game could be had: only data with its own layout is read in full
 
     def __init__(self, game, reftypes=None, bundles=False, version=None, managed=None):
         version = version or game_settings.unity_version(cpd.data_dir(Path(game)))
@@ -30,7 +30,7 @@ class Build:
         self.tags = ut.read_tags(self.side.file('globalgamemanagers').objects.values())
         self.layout, self.idents = {}, {}
         moved = Path(reftypes).with_name('moved-classes.json') if reftypes else None                   # old name -> new name, see update.py
-        self.moved = json.loads(moved.read_text()) if moved and moved.exists() else {}
+        self.moved = json.loads(moved.read_text(encoding='utf-8')) if moved and moved.exists() else {}
 
     def cls(self, sf, obj):
         if obj.type.name != 'MonoBehaviour':
@@ -51,7 +51,12 @@ class Build:
             return base                      # script missing in the shipped game: only the common fields exist
         c = self.side.script_of(sf, obj)
         if c not in self.layout:
-            src = obj.serialized_type.node if getattr(obj.serialized_type, 'node', None) else obj.generate_monobehaviour_node()
+            try:
+                src = obj.serialized_type.node if getattr(obj.serialized_type, 'node', None) else obj.generate_monobehaviour_node()
+            except Exception:  # noqa: BLE001
+                if not self.codeless:
+                    raise
+                return base
             have = {k.name for k in base.children}
             s = ut.script_layout(src)
             self.layout[c] = ut.Node(base.type, base.name, base.version, base.children + [k for k in s.children if k.name not in have])

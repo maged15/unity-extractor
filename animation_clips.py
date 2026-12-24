@@ -47,9 +47,11 @@ def keys_of(segments, stop):
         time = 0.0 if start else time
         slope_in = c
         if n and segments[n - 1][0] > -1e30:
-            pt, pa, pb, pc, _ = segments[n - 1]
+            pt, pa, pb, pc, pd = segments[n - 1]
             t = time - pt
             slope_in = f32((3 * pa * t + 2 * pb) * t + pc)
+            if pa == pb == pc == 0 and pd != d:               # held, then another value: a stepped key, which a slope of 0 would turn into a curve
+                slope_in = math.inf
         out.append((time, d, slope_in, c))
     return out
 

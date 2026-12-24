@@ -31,6 +31,7 @@ class PassPlan:
     declarations: list = field(default_factory=list)
     shader_feature: bool = False
     targets: list = field(default_factory=list)
+    defined: set = field(default_factory=set)      # keywords left out because Unity defines them for the pass itself
 
 
 def join(stage_sets: dict) -> set:
@@ -114,12 +115,19 @@ def plan_pass(blob, pass_tree: dict, keyword_names: list, keyword_flags: list, m
             stages[stage] = variants
     if not stages:
         return None
+    # Some games list Unity's pass macros as keywords of every variant. Unity defines the macro from the pass's LightMode by itself,
+    # and with a keyword of that name declared, a variant without the keyword enabled no longer compiles; the game enables none.
+    everywhere = frozenset.intersection(*(frozenset(v.keywords) for vs in stages.values() for v in vs))
+    defined = {k for k in everywhere if k.startswith('UNITY_PASS_')}
+    for vs in stages.values():
+        for v in vs:
+            v.keywords = frozenset(v.keywords) - defined
     sets = {s: {v.keywords for v in vs} for s, vs in stages.items()}
     combos = join(sets)
     if not combos:
         raise ValueError('stage variant sets do not join')
     relevant = {s: set().union(*v) for s, v in sets.items()}
-    plan = PassPlan(stages=stages, relevant=relevant, combos=combos)
+    plan = PassPlan(stages=stages, relevant=relevant, combos=combos, defined=defined)
 
     local = {k for n, flags in ((keyword_names, keyword_flags), *(m[2:] for m in more)) for k, f in zip(n, flags) if f & LOCAL_FLAG}
     universe = set().union(*combos)
@@ -129,10 +137,9 @@ def plan_pass(blob, pass_tree: dict, keyword_names: list, keyword_flags: list, m
     global_groups = groups({c - local for c in combos}, ordinary - local)
 
     # A group every shipped combination uses has no "off" state (a forward-base pass is always
-    # DIRECTIONAL, a shadow caster always UNITY_PASS_SHADOWCASTER): declared without `_`, as Unity's
-    # own multi_compile_fwdbase does. An `_` would add variants the game never had -- the player
-    # build strips them, but the editor compiles them for its own views, and on Vulkan a keyword
-    # that is also a pass define (UNITY_PASS_SHADOWCASTER) then fails to compile.
+    # DIRECTIONAL): declared without `_`, as Unity's own multi_compile_fwdbase does. An `_` would add
+    # variants the game never had -- the player build strips them, but the editor compiles them for
+    # its own views.
     def always_on(g):
         return all(c & set(g) for c in combos)
 
