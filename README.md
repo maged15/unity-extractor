@@ -80,6 +80,11 @@ guessed. The [detailed list](docs/recovery.md) says how each part is done.
 | **Sound** | Vorbis back into `.ogg` without encoding again; audio mixers | Needs `ffmpeg` |
 | **The rest** | Materials, fonts, texts, videos, Addressables groups and addresses, project settings, streaming files | |
 
+Names keep every character, also outside ASCII. An object that cannot be read costs only itself: it is left out, or kept
+as far as it could be read, and the file around it is still written. A few objects are used by many others, though. Without
+a script's own entry, for example, every component of that class comes back without its script, and a prefab with an
+unreadable object can leave its copies in scenes as plain objects.
+
 The programs of `Tank.shader` are in `Tank_programs~` beside it, a folder that Unity skips. If you use Git, check that no
 ignore rule like `*~` leaves these folders out.
 
@@ -130,6 +135,10 @@ Work in progress, and not everything below is proven yet:
 - **A small released Il2Cpp game** (Unity 2020.3, Universal Render Pipeline, Windows x64, Addressables) comes back as a whole
   project in 75 seconds: scenes, prefabs, sounds, all 29 of its shaders and its own code as C# source. **It was opened and
   built in Unity 2022.3, not in the 2020.3 it was made with, and nobody has played the result yet.**
+- **A small released Mono game** (Unity 2019.4, Built-in Render Pipeline, Windows x64) was recovered, opened and built in Unity
+  2022.3 without errors or missing scripts, and compared object by object with the shipped game. Most differences come from the
+  newer Unity version; the mistakes found that way are fixed since. Its shaders come back as property lists only, and nobody
+  has played the build yet
 
 The three-way update was tried on a small game made for it, in two versions and with edits of every kind in between; the
 result was opened and built in Unity and compared with the real newer version. Editing in place was used to bring the
@@ -162,6 +171,8 @@ Android and web packages are not supported.
   children are in another order stay plain objects, and a prefab that the game ships only inside others comes back only
   with `--new-prefabs`, when it repeats often enough. Variants were proven object by object in a small test game; in the
   large game 122 of them were found, but that project has not been built in Unity again since
+- **`PropertyName` fields** of scripts come back empty, because a build keeps only a number made from the name. The report
+  lists them. The same goes for the background image of the splash screen
 - **Shaders**: reduced precision (`min16float`) becomes full precision. Direct3D 12 programs are not read. Geometry and tessellation programs come back from Direct3D 11 only; from the other graphics APIs such a
   shader keeps just its properties. A game that ships only OpenGL or OpenGL ES code has OpenGL's depth direction built
   into some programs (shadow casters, mobile fog), so those are right on OpenGL and can be off elsewhere

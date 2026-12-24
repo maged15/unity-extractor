@@ -164,6 +164,14 @@ class Written(unittest.TestCase):
         value = {f'bytes[{i}]': i for i in range(16)}
         self.assertEqual(unity_text.field_text(node, value, None), '  h:\n    serializedVersion: 2\n    Hash: 000102030405060708090a0b0c0d0e0f\n')
 
+    def test_a_property_name_that_is_lost_is_noted(self):
+        node = unity_text.Node('PropertyName', 'speed', 1, [unity_text.Node('int', 'id', 1, [])])
+        for number, noted in ((0, []), (-77, ['speed'])):
+            unity_text.numbered.clear()
+            unity_text.field_text(node, {'id': number}, None)
+            self.assertEqual(unity_text.numbered, noted)
+        unity_text.numbered.clear()
+
 
 if __name__ == '__main__':
     unittest.main()

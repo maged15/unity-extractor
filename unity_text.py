@@ -21,6 +21,7 @@ FLOW = {'Vector2f', 'Vector3f', 'Vector4f', 'Quaternionf', 'float2', 'float3', '
         'Vector3Int', 'Vector2', 'Vector3', 'Vector4', 'Quaternion', 'Color', 'int2_storage', 'int3_storage'}
 
 ASTRAL = re.compile('([\U00010000-\U0010FFFF])')
+numbered = []           # fields written whose PropertyName is lost: a build keeps a number made from it, and the editor reads the name
 
 SEQUENCE_MAPS = {'m_TexEnvs', 'm_Ints', 'm_Floats', 'm_Colors'}      # material properties: "- _MainTex: {...}"
 
@@ -249,6 +250,8 @@ class Emitter:
             self.put(indent, 'serializedVersion', '2')
             self.put(indent, 'Hash', bytes(v[f'bytes[{i}]'] for i in range(16)).hex())
             return
+        if n.type == 'PropertyName' and any(v.values()):
+            numbered.append(n.name)
         if n.version > 1:
             self.put(indent, 'serializedVersion', str(n.version))
         if n.type == 'pair' and isinstance(v, (tuple, list)):

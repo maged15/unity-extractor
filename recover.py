@@ -443,7 +443,10 @@ class Recover:
         elif t == 'Sprite' and (sf.name, pid) in getattr(self, 'cutouts', ()):
             tree = {**tree, 'm_RD': {**tree['m_RD'], 'texture': {'raw': '{fileID: 2800000, guid: %s, type: 2}' % self.cutouts[(sf.name, pid)]}}}
         node = self.b.node(sf, pid)
+        ut.numbered.clear()
         text = ut.document(obj.type.value, fid, node, tree, ref)
+        if ut.numbered:
+            self.notes['PropertyName left empty: a build keeps only a number made from it'].append(f'{t} {pid} in {sf.name}: {", ".join(dict.fromkeys(ut.numbered))}')
         return [(fid, ef.sprite_key(text, tree) if t == 'Sprite' else text)]
 
     def strings(self):

@@ -3,6 +3,24 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). What is proven and what is not is in the
 [README](README.md#what-has-been-tested).
 
+## Unreleased
+
+### Added
+
+- Script fields of the types `RectInt`, `SphericalHarmonicsL2`, `Hash128` and fixed size buffers are read, and
+  `Matrix4x4` values get the names Unity reads.
+- The report names the prefab copies that one unreadable object cost, a splash screen background that has to be chosen
+  again, and script fields of the type `PropertyName`, of which a build keeps only a number.
+
+### Fixed
+
+- Stepped animation keys came back as smooth curves.
+- Blend trees without motions were left out of animator controllers.
+- Names with emoji and other characters beyond the first Unicode plane came back empty, and names with combining marks
+  kept their whole assembly from becoming source.
+- Fields that Unity does not save, such as an array of a generic type given a `float[,]` or a class of the game's own in
+  a `System` namespace, made their object unreadable.
+
 ## 0.1.0 - 2026-12-23
 
 The first release.
