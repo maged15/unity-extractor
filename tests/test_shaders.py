@@ -800,6 +800,10 @@ class TextureDirection(unittest.TestCase):
         self.assertFalse(gl_depth.fixed_direction('float4 m0 : POSITION0;\nuint m1 : SV_VertexID;\nfloat2 m2 : TEXCOORD0;', False))   # a mesh's own
         self.assertFalse(gl_depth.fixed_direction('StructuredBuffer<X> p;\nuint m0 : SV_VertexID;\nfloat2 m1 : TEXCOORD0;', False))
 
+    def test_an_argument_that_is_no_number_takes_its_components_and_costs_nothing(self):
+        for text, named in (('float2(0.5, r9.x)', False), ('float3(r9.xy, -0.5)', True), ('float3(-0.5, r9.xy)', False), ('float3(r9.x, 0.5, -0.5)', True), ('float3(0.5, 0.5, _Strength)', False)):
+            self.assertEqual(bool(gl_depth.fixed_direction(f'gl_Position = r1;\nr2.xyz = r1.xwy * {text};', False)), named, text)
+
 
 class Loops(unittest.TestCase):
     def test_a_continue_at_the_end_of_a_turn_goes_and_others_stay(self):

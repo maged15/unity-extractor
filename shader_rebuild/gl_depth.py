@@ -404,6 +404,14 @@ def one_way(text):
     return found
 
 
+def numbers(part):
+    """The components that one argument of float2(..) gives, None for what is no literal: float2(0.5, r1.x) is no constant."""
+    if re.fullmatch(r'-?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?', part):
+        return [float(part)]
+    swizzle = re.search(r'\.([xyzw]{1,4})$', part)
+    return [None] * (len(swizzle[1]) if swizzle else 1)
+
+
 def fixed_direction(text, opengl):
     """Where one program's HLSL has the direction of a texture built in: UNITY_UV_STARTS_AT_TOP, which the compiler folded.
     A program may also mean such a number as written, so this is only named, never rewritten. `opengl`: what it was made for."""
@@ -418,7 +426,7 @@ def fixed_direction(text, opengl):
         body = text[:changed.start() if changed and later else len(text)]
         held = rf'(?<![\w.]){name}\.([xyzw]{{1,4}})'
         for a, b, c in [m.groups() for m in re.finditer(rf'{held}(?: \*|,) {constant}', body)] + [(m[3], m[1], m[2]) for m in re.finditer(rf'{constant} \* {held}', body)]:
-            values = [float(x) for x in (b or c).split(',')]
+            values = [v for x in (b or c).split(',') for v in numbers(x.strip())]
             # A grab position: its y alone, with w beside it, or x and y as a pair where the compiler shares w * 0.5 with ComputeScreenPos
             if 'y' in a and values[min(a.index('y'), len(values) - 1)] == 0.5 * sign and (len(a) == 1 or 'w' in a or a == 'xy' and values[0] == 0.5):
                 found.add('a screen position turned by a fixed number (ComputeGrabScreenPos)')
