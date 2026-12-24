@@ -127,6 +127,13 @@ class Sound(unittest.TestCase):
         with mock.patch.dict('os.environ', PATH=''):
             self.assertEqual(raw_files.make_setups({1, 2}), {})
 
+    def test_block_sizes_of_a_header_without_them_follow_from_the_length(self):
+        short, long = b'\x00' * 8, b'\x02' * 8                   # the mode bit of a packet says which of the two it is
+        for blocks, packets in ((0xb8, [short] * 3 + [long] * 5), (0x88, [long] * 40), (0x99, [short] * 20 + [long] * 20)):
+            samples = audio_clips.granule(packets, blocks)[-1] - 9                 # the encoder cuts the last block
+            self.assertEqual(audio_clips.fitting_blocks(bank(packets, 1, 8000, samples, b'setup')), blocks, hex(blocks))
+        self.assertIsNone(audio_clips.fitting_blocks(bank([long] * 40, 1, 8000, 999999, b'setup')))
+
     @needs_ffmpeg
     def test_vorbis_goes_back_unchanged(self):
         with tempfile.TemporaryDirectory() as d:

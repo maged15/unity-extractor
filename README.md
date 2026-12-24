@@ -44,7 +44,7 @@ Unpack and start. Python and the shader decompiler are inside; nothing has to be
 Some parts need another program, which the download cannot include. Without it the rest still works:
 
 - The game's code as C# source: a Unity editor or the [.NET SDK](https://dotnet.microsoft.com/download).
-- Most Vorbis sounds: [ffmpeg](https://ffmpeg.org) with libvorbis on your `PATH`. The few that ffmpeg cannot make again need the
+- Most Vorbis sounds: [ffmpeg](https://ffmpeg.org) with libvorbis on your `PATH`. Those that ffmpeg cannot make again need the
   Python package `fmod_toolkit`, which has a licence of its own; `START-HERE.txt` has the command that adds it.
 
 The programs are not signed, so your system may warn you before it runs them. Each archive has a `.sha256` file beside it to

@@ -63,6 +63,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 - Assets of the engine's own scripts went into a folder named after a number instead of their class.
 - A MonoBehaviour whose layout cannot be had was dropped from its GameObject. It keeps its name and place.
 - The layout library no longer prints errors that name nothing; the report names what could not be read.
+- Vorbis sounds whose header today's libvorbis no longer makes were turned into WAV. The header is now taken from the
+  FMOD library that UnityPy brings, where it has it.
 - The contents of the game's own asset bundles under `StreamingAssets` were left out without a word.
 
 ## 0.1.0 - 2026-12-23

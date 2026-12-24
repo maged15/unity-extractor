@@ -65,14 +65,33 @@ EXTENSION = {'TextAsset': text_ext, 'Font': font_ext, 'AudioClip': audio_ext, 'V
 QUALITY = json.loads(Path(__file__).with_name('vorbis_quality.json').read_text(encoding='utf-8'))
 
 
+def fmod_setups(wanted):
+    """{CRC32: (setup header, None, None)} for those the FMOD library holds, which comes with UnityPy to decode sound.
+
+    Its encoder is older than today's libvorbis, and some of its headers only it still has. The CRC32 proves a find."""
+    out = {}
+    try:
+        import fmod_toolkit
+    except ImportError:
+        return out
+    for lib in sorted(Path(fmod_toolkit.__file__).parent.joinpath('libfmod').rglob('*fmod*')):
+        data, at = lib.read_bytes() if lib.is_file() else b'', 0
+        while wanted - out.keys() and (at := data.find(b'\x05vorbis', at)) >= 0:
+            crc = zlib.crc32(data[at:at + 7])
+            for end in range(at + 7, min(at + 9000, len(data))):
+                crc = zlib.crc32(data[end:end + 1], crc)
+                if crc in wanted:
+                    out[crc] = data[at:end + 1], None, None
+            at += 1
+    return out
+
+
 def make_setups(wanted):
     """{CRC32: (setup header, block sizes, quality)} for Vorbis setup headers the game's sounds need.
 
     FMOD drops these headers from the data. They depend only on the encoder settings, so encoding silence with
     libvorbis at every rate and quality makes them again, and the CRC32 kept in the game proves which one is right."""
     out = {}
-    if not shutil.which('ffmpeg'):
-        return out
 
     def one(job):
         ch, rate, q = job
@@ -83,12 +102,13 @@ def make_setups(wanted):
     rates = [44100, 48000, 22050, 24000, 32000, 16000, 11025, 12000, 8000]
     with ThreadPoolExecutor(8) as ex:
         for rate in rates:
-            if wanted <= out.keys():
+            if wanted <= out.keys() or not shutil.which('ffmpeg'):
                 break
             for r in ex.map(one, [(ch, rate, q) for ch in (1, 2) for q in range(-10, 101)]):
                 if r:
                     out.setdefault(r[0], r[1:])
-    return {c: v for c, v in out.items() if c in wanted}
+    out = {c: v for c, v in out.items() if c in wanted}
+    return {**out, **fmod_setups(wanted - out.keys())}
 
 
 PCM = {1: 1, 2: 2, 3: 3, 4: 4, 5: 4}
@@ -154,27 +174,36 @@ def wav(data):
     return b'RIFF' + struct.pack('<I', 36 + len(body)) + b'WAVEfmt ' + struct.pack('<IHHIIHH', 16, tag, ch, rate, rate * ch * width, ch * width, width * 8) + b'data' + struct.pack('<I', len(body)) + body
 
 
+def quality(rate, channels, crc, made_with=None):
+    """The import quality for a header: as measured, else the one it was made with, else as measured at another rate."""
+    key = f'{rate}/{channels}/{crc:08x}'
+    if key in QUALITY:
+        return QUALITY[key]
+    if made_with is not None:
+        return max(0.0, min(1.0, made_with))
+    return next((v for k, v in QUALITY.items() if k.endswith(f'/{channels}/{crc:08x}')), 0.7)
+
+
 def sound(r, sf, pid, f):
     tree = sf.objects[pid].read_typetree()
     data = resource(r.b, sf, tree)
     if f.rel.endswith('.ogg'):
-        crc = ac.fsb(data)[3]
-        if crc not in r.setups:
+        channels, rate, _, crc, _ = ac.fsb(data)
+        setup, blocks, q = r.setups.get(crc, (None, None, None))
+        blocks = blocks or setup and ac.fitting_blocks(data)
+        if not blocks:
             try:                                                     # not a header libvorbis makes: decode it instead
                 import fmod_toolkit
-                ch, rate = ac.fsb(data)[:2]
-                sound, = fmod_toolkit.raw_to_wav(data, 'sound', ch, rate, False).values()
+                sound, = fmod_toolkit.raw_to_wav(data, 'sound', channels, rate, False).values()
             except Exception as e:  # noqa: BLE001
                 why = 'could not be made' if shutil.which('ffmpeg') else 'cannot be made without ffmpeg'
                 r.notes['sound not recovered'].append(f'{f.rel}: Vorbis header {crc:08x} {why}, decoding failed ({type(e).__name__})')
                 return
             r.notes['sound decoded to WAV'].append(f.rel)
             f.rel = r.free(f.rel[:-4] + '.wav')
-            r.w.put(f.rel, bytes(sound), pf.audio(f.guid, tree, QUALITY.get(f'{rate}/{ch}/{crc:08x}', 0.7)))
+            r.w.put(f.rel, bytes(sound), pf.audio(f.guid, tree, quality(rate, channels, crc)))
             return
-        setup, blocks, q = r.setups[crc]
-        channels, rate = ac.fsb(data)[:2]
-        r.w.put(f.rel, ac.rebuild(data, {crc: setup}, blocks), pf.audio(f.guid, tree, QUALITY.get('/'.join((str(rate), str(channels), f'{crc:08x}')), max(0.0, min(1.0, q)))))
+        r.w.put(f.rel, ac.rebuild(data, {crc: setup}, blocks), pf.audio(f.guid, tree, quality(rate, channels, crc, q)))
     elif f.rel.endswith('.mp3'):
         r.w.put(f.rel, bank(data)[4], pf.audio(f.guid, tree, 1.0, 1))
     else:
@@ -318,8 +347,8 @@ def prepare(r):
                 r.notes['sound not recovered'].append(f'{f.rel}: {e}')
     r.setups = make_setups(set(wanted)) if wanted else {}
     if wanted and not shutil.which('ffmpeg'):
-        r.log(f'sounds: ffmpeg not found, so {sum(wanted.values())} Vorbis sounds can only be decoded, or are left out where that is not possible either')
-    elif wanted:
+        r.log('sounds: ffmpeg not found, so most Vorbis sounds can only be decoded, or are left out where that is not possible either')
+    if wanted:
         r.log(f'sounds: {len(r.setups)} of {len(wanted)} Vorbis headers made, for {sum(n for c, n in wanted.items() if c in r.setups)} of {sum(wanted.values())} sounds')
     r.d3dasm = None
     if not r.a.no_shaders:
