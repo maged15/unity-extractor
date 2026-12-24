@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compare_player_data as cpd, game_settings, layouts, project_text as pt, unity_text as ut  # noqa: E401,E402
 
 PLACE = '{{fileID: 0, guid: @@{}|{}@@, type: 0}}'
-IGNORED = {'PreloadData', 'AssetBundle', 'MonoScript'}
+IGNORED = {'PreloadData', 'AssetBundle', 'AssetBundleManifest', 'MonoScript'}
 BUILTIN = {'unity default resources': '0000000000000000e000000000000000', 'unity_builtin_extra': '0000000000000000f000000000000000'}
 
 
@@ -21,6 +21,7 @@ def is_ref(v):
 
 class Build:
     """One shipped version with cached trees, layouts and object identities."""
+    codeless = False        # no code of the game could be had: only data with its own layout is read in full
 
     def __init__(self, game, reftypes=None, bundles=False, version=None, managed=None):
         version = version or game_settings.unity_version(cpd.data_dir(Path(game)))

@@ -55,6 +55,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   kept their whole assembly from becoming source.
 - Fields that Unity does not save, such as an array of a generic type given a `float[,]` or a class of the game's own in
   a `System` namespace, made their object unreadable.
+- Games packed in one `data.unity3d`: objects that use a built-in script of the engine could not be read, and the engine's
+  `unity_builtin_extra` could be written into the game's own folder.
+- A game whose Il2Cpp metadata cannot be read ended with a traceback. It is now recovered without its code, and the report
+  says why.
+- The contents of the game's own asset bundles under `StreamingAssets` were left out without a word.
 
 ## 0.1.0 - 2026-12-23
 

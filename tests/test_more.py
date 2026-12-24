@@ -6,6 +6,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / 'shader_rebuild'), str(ROOT / 'il2cpp')]
 import animation_clips, project_text, recover, restore_burst, smolv, unpack  # noqa: E401,E402
 import assembly  # noqa: E402
+import UnityPy  # noqa: E402
+import compare_player_data as cpd  # noqa: E402
 
 
 def unity_fs(files):
@@ -55,6 +57,23 @@ class GameFolders(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'unsafe name'):
                 unpack.archive(a, to)
             self.assertFalse(Path(d, 'outside').exists())
+
+
+class OwnAssetBundles(unittest.TestCase):
+    def test_bundles_are_found_by_their_content_and_what_is_left_out_is_named(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d, 'StreamingAssets')
+            (root / 'more').mkdir(parents=True)
+            (root / 'sounds').write_bytes(unity_fs({'CAB-one': b'x' * 8}))
+            (root / 'more/pictures.pack').write_bytes(unity_fs({'CAB-one': b'y' * 8}))
+            (root / 'broken').write_bytes(b'UnityFS\0' + b'\xff' * 20)
+            (root / 'notes.txt').write_bytes(b'not a bundle')
+            side = object.__new__(cpd.Side)
+            side.data, side.env = Path(d), UnityPy.Environment()
+            side.own_bundles, side.bundles_left = [], []
+            side.load_bundles()
+            self.assertEqual(side.own_bundles, [])                  # nothing in them is an asset
+            self.assertEqual([n for n, _ in side.bundles_left], ['broken', 'sounds'])
 
 
 class UnreadableCode(unittest.TestCase):

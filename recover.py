@@ -161,6 +161,10 @@ class Recover:
                 self.catalog += catalog.decode(f)
             except Exception as e:  # noqa: BLE001
                 self.notes['addressables catalog not readable'].append(f'{f.name}: {type(e).__name__} {e}')
+        for rel, why in side.bundles_left:
+            self.notes['asset bundle not read'].append(f'{rel}: {why}')
+        for rel in side.own_bundles:
+            self.notes['asset bundle also written as assets: the game still loads the shipped file, so changes to them show only once the bundle is built again'].append(rel)
         entry = {r['internal'].lower(): r for r in self.catalog}
         self.catalog_file = {}
         for sf in side.bundle_files:

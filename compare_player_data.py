@@ -13,7 +13,7 @@ asset in a different sharedassets file.
 Stream offsets into .resS/.resource files are dropped (sizes kept); large arrays are hashed.
 Shaders are skipped (tools/shader-rebuild/compare_player.py proves those).
 
-With --bundles it compares the Addressables bundles instead (StreamingAssets/aa, one pool: vehicles,
+With --bundles it compares the asset bundles under StreamingAssets instead (one pool: vehicles,
 ammo clips, localization, fools2025), whose MonoBehaviours carry their own type trees.
 --prefix limits the comparison to objects under one hierarchy path or with one name (`/T55A`).
 
@@ -46,6 +46,11 @@ EXAMPLES = 12
 BOOST = TypeTreeHelper.read_typetree_boost
 
 
+def starts_like_a_bundle(path):
+    with open(path, 'rb') as f:
+        return f.read(8) == b'UnityFS\0'
+
+
 def settings_tree(obj):
     """(tree, bytes left over) of a settings object. Unity adds fields at the end of PlayerSettings within one release
     line, so a few unknown bytes behind the last known field are allowed there; everything before them reads the same."""
@@ -75,11 +80,31 @@ class Side:
         self.index: dict[int, dict] = {}      # id(SerializedFile) -> index
         self.names: dict[tuple, tuple] = {}   # (id(sf), path_id) -> canonical name
         self.scripts: dict[tuple, str] = {}
-        self.bundle_files = []
+        self.bundle_files, self.own_bundles, self.bundles_left = [], [], []
         if bundles:
-            for bundle in sorted((self.data / 'StreamingAssets/aa').rglob('*.bundle')):
-                self.env.load_file(str(bundle))
+            self.load_bundles()
             self.bundle_files = [f for f in self.env.cabs.values() if hasattr(f, 'objects')]
+
+    def load_bundles(self):
+        """Addressables' bundles, and the game's own asset bundles, which have any name or none."""
+        root = self.data / 'StreamingAssets'
+        addressed = sorted((root / 'aa').rglob('*.bundle'))
+        own = [p for p in sorted(root.rglob('*')) if p not in set(addressed) and p.is_file() and starts_like_a_bundle(p)]
+        seen = set()
+        for p in addressed + own:
+            rel = p.relative_to(root).as_posix()
+            try:
+                files = self.env.load_file(str(p)).files
+                inside = [n.lower() for n in files]
+            except Exception as e:  # noqa: BLE001 -- encrypted or damaged: named, and the others are read
+                self.bundles_left.append((rel, f'{type(e).__name__} {str(e)[:120]}'))
+                continue
+            if seen.intersection(inside):
+                self.bundles_left.append((rel, 'another bundle has a file of the same name, and only one of the two is read'))
+            seen.update(inside)
+            objects = (o for f in files.values() for o in getattr(f, 'objects', {}).values())
+            if p in own and any(o.type.name not in ('AssetBundle', 'AssetBundleManifest') for o in objects):
+                self.own_bundles.append(rel)
 
     def file(self, name: str):
         cab = self.env.get_cab(name)
