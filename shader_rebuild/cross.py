@@ -243,6 +243,7 @@ class Program:
     """One stage's text, translated. `hlsl(entry)` gives the file."""
 
     inherits = False
+    widened = False                     # whether a value the program computes at reduced precision comes back at full
 
     def __init__(self, text, stage, defines=None):
         self.stage = stage
@@ -1228,6 +1229,7 @@ class OpenGL(Writer):
             before = self.dims()
             name = self.next()
             if self.peek() == '(':
+                self.widened |= name != 'main' and ('mediump' in lay or 'lowp' in lay)
                 self.function(t, name)
                 continue
             t = lowered(t, lay)
@@ -1343,6 +1345,7 @@ class OpenGL(Writer):
         args = []
         while not self.take(')'):
             way = ''
+            self.widened |= self.peek() in ('mediump', 'lowp')           # parameters and results are declared at full precision
             while self.peek() in SKIP or self.peek() in ('in', 'out', 'inout', 'void'):
                 w = self.next()
                 way = w + ' ' if w in ('out', 'inout') else way

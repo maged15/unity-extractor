@@ -78,6 +78,7 @@ class Vulkan(Writer):
         self.types, self.val, self.uses = {}, {}, {}
         self.decor, self.fields, self.label = {}, {}, {}
         self.reads, self.left = {}, {}
+        self.narrow, self.operands = set(), []          # values HLSL computes at reduced precision; those the one at hand takes
         self.blocks, self.phi, self.local, self.constant = {}, {}, [], set()
         self.count_names = 0
         self.module()
@@ -193,6 +194,8 @@ class Vulkan(Writer):
                 raise Unsupported(f'{a[0]}-bit integers')
             return num('int' if a[1] else 'uint')
         if op == 22:
+            if a[0] != 32:
+                raise Unsupported(f'{a[0]}-bit floats')
             return num('float')
         if op == 23:
             return num(self.typed(a[0]).base, a[1])
@@ -360,6 +363,7 @@ class Vulkan(Writer):
         order = self.order[i] = []
         for k, m in enumerate(self.types[i][1]):
             n = 'value' if not k else f'value{k}'
+            self.widened |= 0 in self.fields.get(i, {}).get(k, {})
             self.structs[s][n] = self.typed(m)
             order.append(n)
         self.shown.add(s)
@@ -440,6 +444,7 @@ class Vulkan(Writer):
             if op == 55:
                 t = self.typed(a[0])
                 name = self.fresh(t)
+                self.widened |= 0 in self.decor.get(a[1], {})
                 self.val[a[1]] = E(name, t)
                 self.reads[a[1]] = {name}
                 args.append(f'{"inout " if t.info.get("place") == 7 else ""}{t.text} {name}{"".join(f"[{d}]" for d in t.dims)}')
@@ -626,6 +631,7 @@ class Vulkan(Writer):
             self.left[i] -= 1
             if self.left[i] <= 0:
                 self.pending.pop(i)
+        self.operands.append(i)
         self.seen |= self.reads.get(i, set())
         return e
 
@@ -654,6 +660,8 @@ class Vulkan(Writer):
         self.val[i] = E(name, replace(e.t, low=t.low))
         self.reads[i] = set()
         self.pending.pop(i, None)
+        if not t.low:
+            self.narrow.discard(i)
 
     def changing(self, name):
         """`name` is about to change: write out what still waits to read it."""
@@ -722,8 +730,17 @@ class Vulkan(Writer):
         if self.uses.get(i, 0) and any(x not in (self.root(e),) for x in self.seen):
             self.left[i] = self.uses[i]
 
+    def precision(self, i, op):
+        """Notes a result that RelaxedPrecision marks and HLSL computes at full: it follows what goes into an operation."""
+        e = self.val[i]
+        follows = not 86 <= op <= 107 and self.operands and all(x in self.narrow or x in self.constant or self.val[x].t.low for x in self.operands)
+        if e.t.low or follows:
+            self.narrow.add(i)
+        elif 0 in self.decor.get(i, {}) and e.t.kind == 'num' and e.t.base != 'bool':
+            self.widened = True
+
     def instruction(self, op, a):
-        self.seen = set()
+        self.seen, self.operands = set(), []
         if op in (8, 317, 0):
             return
         if op == 224 and self.stage == 'hull':
@@ -764,7 +781,8 @@ class Vulkan(Writer):
                 raise Unsupported('whole struct or array read')
             if e.t.info.get('buffer'):
                 self.seen.add('memory')
-            return self.give(a[1], E(e.text, replace(num(t.base, t.n), low=e.t.low), e.atom), simple=bool(re.fullmatch(r'[\w.]+(\[\d+\])?(\.[\w.]+)?', e.text)))
+            self.give(a[1], E(e.text, replace(num(t.base, t.n), low=e.t.low), e.atom), simple=bool(re.fullmatch(r'[\w.]+(\[\d+\])?(\.[\w.]+)?', e.text)))
+            return self.precision(a[1], op)
         if op == 57:
             name, t = self.functions[a[2]]
             args = []
@@ -895,7 +913,9 @@ class Vulkan(Writer):
             e = E(p.text, num(t.base))
         else:
             raise Unsupported(f'instruction {op}')
-        return self.give(a[1], e, simple)
+        self.give(a[1], e, simple)
+        if a[1] in self.val:
+            self.precision(a[1], op)
 
     def extended(self, t, what, a):
         if what in (58, 62):

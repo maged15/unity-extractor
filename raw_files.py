@@ -222,6 +222,8 @@ def shader(r, sf, pid, f):
             r.stats['shader programs decompiled'] += entry['programs']
             if entry.get('depth_not_recognised'):
                 r.notes['shader that only OpenGL draws in full: a depth use was not recognised'].append(f"{tree['m_ParsedForm']['m_Name']}: {'; '.join(entry['depth_not_recognised'])}")
+            if entry.get('precision_widened'):
+                r.notes[WIDENED].append(tree['m_ParsedForm']['m_Name'])
             if entry.get('fixed_texture_direction'):
                 r.notes['shader that other graphics APIs may draw upside down: the compiler fixed which way textures run'].append(f"{tree['m_ParsedForm']['m_Name']}: {', '.join(entry['fixed_texture_direction'])}")
             if entry.get('reversed_depth_only'):
@@ -232,6 +234,7 @@ def shader(r, sf, pid, f):
     r.w.put(f.rel, property_list(tree), pf.shader(f.guid))
 
 
+WIDENED = 'shader with values of reduced precision that are computed at full precision in the recovered code'
 PASS_TYPE = {'': 0, 'ALWAYS': 0, 'VERTEX': 1, 'VERTEXLM': 2, 'FORWARDBASE': 4, 'FORWARDADD': 5, 'SHADOWCASTER': 8, 'DEFERRED': 10, 'META': 11, 'MOTIONVECTORS': 12}
 
 
@@ -270,6 +273,8 @@ def compute(r, sf, pid, f):
             got = rebuild_compute.rebuild_compute(tree, r.out / f.rel, r.out / 'Assets', r.d3dasm)
             Path(f'{r.out / f.rel}.meta').write_text(pf.compute(f.guid), encoding='utf-8', newline='\n')
             r.stats['compute programs decompiled'] += got['programs']
+            if got.get('precision_widened'):
+                r.notes[WIDENED].append(tree['m_Name'])
             return
         except Exception as e:  # noqa: BLE001
             r.notes['compute shader not decompiled'].append(f"{tree['m_Name']}: {type(e).__name__} {str(e)[:160]}")

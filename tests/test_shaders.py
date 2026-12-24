@@ -672,6 +672,10 @@ class IntegerBits(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'function'):
             bits.keep('float fn(float a)\n{\n\treturn a;\n}\nvoid gl_main()\n{\n\tfloat r1;\n\tr1 = fn(asfloat(3u));\n}', set())
 
+    def test_integer_parameters_of_a_function_are_no_concern(self):
+        body = 'uint fn(inout uint a, inout int b)\n{\n\treturn a >> asuint(b);\n}\nvoid gl_main()\n{\n\tfloat r1;\n\tr1 = asfloat(3u);\n}'
+        self.assertEqual(bits.keep(body, set())[1], {'r1'})
+
     def test_spirv_writes_a_denormal_by_its_bits(self):
         for word in (3, 0x80000000, 0x7fc00000):
             self.assertEqual(spirv.Vulkan.real(None, word).text, f'asfloat(0x{word:08x}u)')
@@ -699,6 +703,17 @@ class Loops(unittest.TestCase):
         out = rebuild.plain_loops(text).split('\n')
         self.assertEqual(out.count('continue;'), 2)                  # the one before `y = 2;` and the one inside the switch
         self.assertEqual(out[out.index('if (b)') + 2], 'continue;')
+
+
+class PrecisionNamed(unittest.TestCase):
+    def test_a_relaxed_result_that_comes_out_at_full_precision_is_noted(self):
+        program = types.SimpleNamespace(decor={9: {0: []}}, narrow=set(), constant=set(), widened=False, operands=[8], val={8: cross.E('a', cross.num('float')), 9: cross.E('a * a', cross.num('float'))})
+        spirv.Vulkan.precision(program, 9, 133)
+        self.assertTrue(program.widened)
+        low = cross.replace(cross.num('float'), low='min16float')
+        program.widened, program.val[8] = False, cross.E('a', low)
+        spirv.Vulkan.precision(program, 9, 133)                  # HLSL computes this at reduced precision by itself
+        self.assertEqual((program.widened, 9 in program.narrow), (False, True))
 
 
 if __name__ == '__main__':

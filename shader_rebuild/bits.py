@@ -227,7 +227,7 @@ def keep(body, given):
         f = FUNCTION.match(line)
         if f:
             functions.add(f[2])
-            parameters |= {p.split()[-1].split('[')[0] for p in parts(f[3]) if p}
+            parameters |= {p.split()[-1].split('[')[0] for p in parts(f[3]) if re.search(r'\bfloat[234]? \w+(\[\w*\])*$', p)}
             continue
         d = declared(line)
         if d:
