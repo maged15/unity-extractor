@@ -282,13 +282,16 @@ class Writer:
                 at.stmts.insert(len(at.stmts) if at is b else 0, e)
 
     def under(self, b):
-        """Where to write the check at the end of a block: within the try blocks its error is raised in, which may begin only behind it."""
-        n, passed = b, set()
+        """Where to write the check at the end of a block. Its error may be raised in a try block that begins only behind
+        it. Where other code comes first, the check stood before the try block, and only the compiler let both share the raise."""
+        n, entered = b, False
         while not all(n in t.body for t in b.within):
+            entered = entered or n.term[0] == 'try' and any(n.term[1] in t.body for t in b.within)
             ways = self.x.targets(n)[:1 if n.term[0] == 'try' else None]
-            if len(ways) != 1 or n in passed or n is not b and any(q.op in EFFECTS for q in n.stmts) or sum(ways[0] in self.x.targets(q) for q in self.blocks) != 1:
-                raise Unknown('a check that a handler has to see cannot be put where it sees it')
-            passed.add(n)
+            if len(ways) != 1 or n is not b and any(q.op in EFFECTS for q in n.stmts) or sum(ways[0] in self.x.targets(q) for q in self.blocks) != 1:
+                if entered:
+                    raise Unknown('a check that a handler has to see cannot be put where it sees it')
+                return b
             n = ways[0]
         return n
 

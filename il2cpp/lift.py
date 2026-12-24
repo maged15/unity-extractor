@@ -2293,6 +2293,9 @@ class Lifter:
         if v.op == 'or':
             return self.occupied(v.a[0]) | self.occupied(v.a[1])
         if v.op == 'and':
+            c = real(v.a[1])                        # what is kept beside a byte or two just written is left over from before
+            if isc(c) and c.a & mc.MASK[v.w] in {~(m << s) & mc.MASK[v.w] for m in (255, 65535) for s in range(0, v.w, 8)}:
+                return 0
             return self.occupied(v.a[0]) & self.occupied(v.a[1])
         all_of_it = (1 << (v.w + 7) // 8) - 1
         if v.op == 'shl' and isc(real(v.a[1])) and not real(v.a[1]).a % 8:

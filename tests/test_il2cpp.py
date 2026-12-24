@@ -787,6 +787,18 @@ class SmallNumbers(unittest.TestCase):
         x.home_store((16, None, 0), 16, E('cat', (E('load', ('obj', None, None, ()), 32), E('load', ('obj', None, None, ('p',)), 32)), 64), 8)
         self.assertEqual((x.left, len(x.out)), ([], 1))
 
+    def test_bytes_left_beside_a_field_that_was_set_are_no_other_use(self):
+        x = self.lifter()
+        old, new = E('load', ('obj', None, None, ()), 32), E('load', ('obj', None, None, ('b',)), 8)
+        x.home_store((16, None, 0), 16, binary('or', binary('and', old, const(0xffffff00, 32)), zx(new, 32)), 4)
+        self.assertEqual((x.left, len(x.out)), ([], 1))
+
+    def test_bytes_put_together_beyond_the_field_are_another_use(self):
+        x = self.lifter()
+        parts = [zx(E('load', ('obj', None, None, (n,)), 8), 32) for n in 'fgh']
+        x.home_store((16, None, 0), 16, binary('or', parts[0], binary('or', binary('shl', parts[1], const(8, 8)), binary('shl', parts[2], const(16, 8)))), 4)
+        self.assertEqual(x.left, [16])
+
     def test_a_place_is_used_again_only_behind_the_point_where_it_was(self):
         """The blocks of another way may come later in the order, and there the struct still lives."""
         x = object.__new__(lift.Lifter)
@@ -859,9 +871,15 @@ class CheckedBeforeTheTryBlock(unittest.TestCase):
         a.within = ()
         self.assertIs(w.under(a), a)
 
-    def test_it_is_refused_where_there_is_no_such_place(self):
+    def test_it_stays_where_other_code_comes_first(self):
         w, a, first = self.writer()
         a.term = ('if', const(1, 1), w.blocks[1], w.blocks[3])
+        self.assertIs(w.under(a), a)
+
+    def test_it_is_refused_where_the_try_block_cannot_take_it(self):
+        """The first block of the try block is a loop, which would check again each time round."""
+        w, a, first = self.writer()
+        w.blocks[3].term = ('jump', first)
         with self.assertRaises(Unknown):
             w.under(a)
 
