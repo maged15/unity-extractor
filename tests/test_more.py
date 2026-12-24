@@ -1,5 +1,5 @@
 """More checks that need no game. Everything here is made up on the spot. Belongs in tests/."""
-import collections, json, os, struct, sys, tempfile, types, unittest
+import collections, gc, json, os, struct, sys, tempfile, types, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -80,6 +80,8 @@ class OwnAssetBundles(unittest.TestCase):
             self.assertEqual([n for n, _ in side.bundles_left], ['broken', 'half', 'odd', 'old_build', 'sounds'])
             self.assertNotIn('sharedassets0.assets', side.env.cabs)      # the game's own file is still to be read
             self.assertEqual(side.env.cabs['cab-one.ress'].bytes, b'y' * 8)
+            side.env = None                                         # bundles stay open while they are read, and Windows deletes no open file
+            gc.collect()
 
 
 class UnreadableCode(unittest.TestCase):
