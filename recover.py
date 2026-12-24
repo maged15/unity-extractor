@@ -97,7 +97,8 @@ class Recover:
         self.b = Build(self.game, None, True, self.version, self.managed if self.il2cpp else None)
         if self.codeless:
             broken.headers_only()
-            self.b.codeless, a.no_join = True, True         # without their values, different assets would pass for copies
+            self.b.codeless = self.b.side.generator.codeless = True
+            a.no_join = True                                # without their values, different assets would pass for copies
         self.at, self.files, self.taken, self.same = {}, {}, set(), {}
         self.folders = {f.lower(): f for f in ('Assets', 'Assets/Editor', 'Assets/Plugins', 'Assets/Resources', 'Assets/Scripts', 'Assets/StreamingAssets')}
         self.h, self.script_refs, self.words, self.field_names = {}, {}, {}, {}
@@ -440,7 +441,7 @@ class Recover:
 
     def written(self, sf, pid, fid, guid, ref):
         obj = sf.objects[pid]
-        t = obj.type.name
+        t, node = obj.type.name, None
         try:
             tree = self.plain(sf, pid)
         except Exception as e:  # noqa: BLE001
@@ -450,6 +451,7 @@ class Recover:
             head = obj.parse_monobehaviour_head()
             g = lambda p: {'m_FileID': p.m_FileID, 'm_PathID': p.m_PathID}
             tree = {'m_GameObject': g(head.m_GameObject), 'm_Enabled': head.m_Enabled, 'm_Script': g(head.m_Script), 'm_Name': head.m_Name}
+            node = ut.editor_layout(obj.type.value)                    # the script's own layout is what could not be had
         if t == 'AnimatorController':
             return ef.controller_docs(tree, guid, ref, self.names, lambda why: self.notes['controller simplified'].append(f"{tree['m_Name']}: {why}"))
         if t == 'AnimationClip':
@@ -467,7 +469,9 @@ class Recover:
             tree = ef.atlas_tree(self, sf, tree)
         elif t == 'Sprite' and (sf.name, pid) in getattr(self, 'cutouts', ()):
             tree = ef.with_cutouts(self, (sf.name, pid), tree)
-        node = self.b.node(sf, pid)
+        node = node or self.b.node(sf, pid)
+        if self.codeless and t == 'MonoBehaviour' and tree.keys() <= {'m_GameObject', 'm_Enabled', 'm_Script', 'm_Name', 'm_ObjectHideFlags'}:
+            self.stats['MonoBehaviour without its values'] += 1
         ut.numbered.clear()
         text = ut.document(obj.type.value, fid, node, tree, ref)
         for why in dict.fromkeys(why for _, why in ut.numbered):

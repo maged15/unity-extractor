@@ -16,7 +16,7 @@ UnityPy misread real objects, or nothing at all, or name values as Unity does no
 The nodes are fixed before UnityPy builds its tree: its C reader copies the flags at construction, so
 changing a finished node does nothing.
 """
-import ctypes, os, re, struct, sys
+import contextlib, ctypes, os, re, struct, sys
 
 import signatures
 from UnityPy.helpers.TypeTreeGenerator import TypeTreeGenerator
@@ -53,20 +53,53 @@ def completed(rows):
     return out
 
 
+@contextlib.contextmanager
+def silenced():
+    """The library prints its own errors, which name nothing: what fails is raised here, and named by whoever asked."""
+    try:
+        sys.stdout.flush()
+        kept, null = os.dup(1), os.open(os.devnull, os.O_WRONLY)
+    except (OSError, AttributeError, ValueError):               # no output to speak of, as in a windowed program
+        yield
+        return
+    try:
+        os.dup2(null, 1)
+        yield
+    finally:
+        os.dup2(kept, 1)
+        os.close(kept)
+        os.close(null)
+
+
 class ShippedLayouts(TypeTreeGenerator):
+    codeless = False        # no code was recovered: asking the library would only print an error per object
+
     def load_dll(self, dll):
         try:
             dll = signatures.saved_only(dll)
         except (ValueError, KeyError, IndexError, struct.error):     # not an assembly as expected: the library gets it as it is
             pass
+        name = re.search(rb'\0(UnityEngine\.\w+Module\.dll)\0', dll)
+        if name:
+            self.__dict__.setdefault('modules', {})[name[1].decode()] = dll
         super().load_dll(dll)
+
+    def homes(self, assembly, fullname):
+        """Where a class may be. The engine's built-in scripts name UnityEngine, which only forwards to its modules, and
+        the assemblies rebuilt from Il2Cpp metadata forward nothing: the modules that name the class are asked first."""
+        if assembly == 'UnityEngine.dll':
+            space, _, cls = fullname.rpartition('.')
+            yield from (m for m, data in sorted(self.__dict__.get('modules', {}).items()) if f'\0{cls}\0'.encode() in data and f'\0{space}\0'.encode() in data)
+        yield assembly
 
     def get_nodes(self, assembly, fullname):
         """The library's own, with names in UTF-8, which the library underneath reads and writes."""
         native = sys.modules['TypeTreeGeneratorAPI.TypeTreeGenerator']
         nodes, count = ctypes.POINTER(native.TypeTreeNodeNative)(), ctypes.c_int()
-        if native.DLL.TypeTreeGenerator_generateTreeNodesRaw(self.ptr, assembly.encode(), fullname.encode(), ctypes.byref(nodes), ctypes.byref(count)):
-            raise AssertionError(f'no layout for {fullname}: the library could not make one (an assembly that {assembly} refers to may be missing from the build)')
+        with silenced():
+            failed = native.DLL.TypeTreeGenerator_generateTreeNodesRaw(self.ptr, assembly.encode(), fullname.encode(), ctypes.byref(nodes), ctypes.byref(count))
+        if failed:
+            raise AssertionError(f'no layout for {fullname}: it or a class it needs is not in the build ({assembly})')
         try:
             array = ctypes.cast(nodes, ctypes.POINTER(native.TypeTreeNodeNative * count.value)).contents
             return [native.TypeTreeNode(n.m_Type.decode(), n.m_Name.decode(), n.m_Level, n.m_MetaFlag) for n in array]
@@ -76,7 +109,15 @@ class ShippedLayouts(TypeTreeGenerator):
     def get_nodes_up(self, assembly, fullname):
         key = (assembly, fullname)
         if key not in self.cache:
-            raw = self.get_nodes(assembly if assembly.endswith('.dll') else assembly + '.dll', fullname)
+            if self.codeless:
+                raise AssertionError(f'no layout for {fullname}: the code of this game was not recovered')
+            *first, last = self.homes(assembly if assembly.endswith('.dll') else assembly + '.dll', fullname)
+            for home in first:
+                with contextlib.suppress(AssertionError):
+                    raw = self.get_nodes(home, fullname)
+                    break
+            else:
+                raw = self.get_nodes(last, fullname)
             nodes = []
             for i, n in enumerate(raw):
                 kind, flag = n.m_Type, n.m_MetaFlag

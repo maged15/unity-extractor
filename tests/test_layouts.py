@@ -151,6 +151,14 @@ class Names(unittest.TestCase):
         self.assertEqual((asked, got), ([('Spiel.dll', 'Игра.Танк')], [('Данные', '速度', 0, 4)]))
 
 
+class Engine(unittest.TestCase):
+    def test_a_built_in_script_is_looked_for_in_the_module_that_has_it(self):
+        side = types.SimpleNamespace(modules={'UnityEngine.EmptyModule.dll': b'\0Other\0', 'UnityEngine.TileModule.dll': b'\0Invented.Tiles\0Slab\0'})
+        homes = lambda a, n: list(layouts.ShippedLayouts.homes(side, a, n))
+        self.assertEqual(homes('UnityEngine.dll', 'Invented.Tiles.Slab'), ['UnityEngine.TileModule.dll', 'UnityEngine.dll'])
+        self.assertEqual(homes('Game.dll', 'Invented.Tiles.Slab'), ['Game.dll'])
+
+
 class Written(unittest.TestCase):
     def test_a_character_beyond_the_first_plane_is_one_escape(self):
         for name in ('Box \U0001F600', '\U00020BB7\u540d', 'a\\ud83d \u00e9'):
