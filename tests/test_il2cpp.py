@@ -786,3 +786,66 @@ class Addresses(unittest.TestCase):
     def test_no_field_of_the_type_is_refused(self):
         with self.assertRaises(Unknown):
             self.lifter().pointed(E('local', (0,), 64, False, self.OUTER.ref()), program.prim('float').ref())
+
+
+class Raising(unittest.TestCase):
+    """A way that ends in an error is left out only when an instruction of IL raises that error itself."""
+    NAMES = {0x100: None, 0x200: 'System.NullReferenceException', 0x300: 'System.OverflowException', 0x400: None}
+    ROLES = {0x400: 'raise'}
+
+    def checks(self, *calls):
+        x = x64.X64.__new__(x64.X64)
+        x.r = SimpleNamespace(what=self.ROLES.get, thrower=lambda a: False, ends_here=lambda a: True, error=self.NAMES.get)
+        x.candidates = lambda a: []
+        x.guard = True
+        x.handed = lambda b, pc: False
+        code = [(0x10 + 5 * i, 5, 'call', hex(a)) for i, a in enumerate(calls)]
+        return x.checks(SimpleNamespace(end=('stop',), code=code, next=[]))
+
+    def test_the_runtime_checks_of_il(self):
+        self.assertTrue(self.checks(0x200))
+        self.assertTrue(self.checks(0x200, 0x400))
+
+    def test_passing_on_an_exception_stays(self):
+        self.assertFalse(self.checks(0x100))                           # the function that raises what it is handed
+        self.assertFalse(self.checks(0x400))
+        self.assertFalse(self.checks(0x100, 0x400))
+
+    def test_an_error_no_instruction_raises_stays(self):
+        self.assertFalse(self.checks(0x300))
+        self.assertFalse(self.checks(0x300, 0x400))
+
+    def test_the_check_of_a_new_delegate(self):
+        x = x64.X64.__new__(x64.X64)
+        library = Library()
+        library.put(0x1000, x64.NULL_TARGET + b'\0')
+        x.p = SimpleNamespace(l=library)
+        x.r = SimpleNamespace(what=self.ROLES.get, thrower=lambda a: False, ends_here=lambda a: True, error=lambda a: 'System.ArgumentException' if a == 0x300 else None)
+        x.candidates = lambda a: []
+        code = [(0x10, 7, 'lea', 'rsi, [rip + 0xfe9]'), (0x17, 5, 'call', '0x300'), (0x1c, 5, 'call', '0x400')]
+        self.assertTrue(x.checks(SimpleNamespace(end=('stop',), code=code, next=[])))
+        self.assertFalse(x.checks(SimpleNamespace(end=('stop',), code=code[1:], next=[])))
+
+
+class Lost(unittest.TestCase):
+    """A call that passes an exception on has to be a way out of the result as well."""
+    def lifter(self, term, code, trys=(1,)):
+        x = lift.Lifter.__new__(lift.Lifter)
+        x.r = SimpleNamespace(what=lambda a: None, ends_here=lambda a: a == 0x100, error=lambda a: None, thrower=lambda a: False)
+        x.candidates, x.only_throws, x.trys, x.conv = lambda a: [], lambda b: False, list(trys), SimpleNamespace(ints=('rcx', 'rdx'))
+        x.blocks = [SimpleNamespace(index=0, at=0x10, term=term, code=code)]
+        x.reached = {0}
+        return x
+
+    def test_it_is_still_there(self):
+        self.lifter(('throw', None), [(0x10, 5, 'call', '0x100')]).nothing_lost()
+
+    def test_it_was_lost(self):
+        with self.assertRaises(Unknown):
+            self.lifter(('return', None), [(0x10, 5, 'call', '0x100')]).nothing_lost()
+
+    def test_nothing_waits_without_a_try_block(self):
+        code = [(0x10, 2, 'xor', 'edx, edx'), (0x12, 5, 'call', '0x100')]
+        self.lifter(('return', None), code, ()).nothing_lost()
+        with self.assertRaises(Unknown):
+            self.lifter(('return', None), code).nothing_lost()

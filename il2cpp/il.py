@@ -1975,6 +1975,8 @@ class Writer:
         elif t[0] == 'fail':
             self.fail(t[1])
         elif t[0] == 'stop':
+            if any(q.op == 'helper' for q in b.stmts):                  # it ends in a function that is not known: what that raises is not null's error
+                raise Unknown('an end in a function of the runtime')
             if not any(q.op == 'throw' for q in b.stmts):
                 self.op(0x14)
                 self.op(0x7a)
