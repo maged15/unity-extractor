@@ -214,7 +214,14 @@ class Side:
             script = obj.parse_monobehaviour_head().m_Script
         except Exception:
             return '?'
-        return self.script_class(sf, {'m_FileID': script.m_FileID, 'm_PathID': script.m_PathID})
+        name = self.script_class(sf, {'m_FileID': script.m_FileID, 'm_PathID': script.m_PathID})
+        if name.startswith('unity default resources:'):               # one of the engine's own, whose record says what it is
+            try:
+                s = script.deref_parse_as_object()
+                return f'{s.m_Namespace}.{s.m_ClassName}'.lstrip('.')
+            except Exception:  # noqa: BLE001 -- the file is not in this build: the number stays its name
+                pass
+        return name
 
     def name(self, sf, pid: int) -> tuple:
         """What an object is, in terms that do not depend on file layout or path ids."""

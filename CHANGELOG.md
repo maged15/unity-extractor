@@ -60,6 +60,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 - A game whose Il2Cpp metadata cannot be read ended with a traceback. It is now recovered without its code, and the report
   says why.
 - Il2Cpp games: objects of the engine's own scripts, such as tiles and style sheets, could not be read.
+- Assets of the engine's own scripts went into a folder named after a number instead of their class.
 - A MonoBehaviour whose layout cannot be had was dropped from its GameObject. It keeps its name and place.
 - The layout library no longer prints errors that name nothing; the report names what could not be read.
 - The contents of the game's own asset bundles under `StreamingAssets` were left out without a word.
