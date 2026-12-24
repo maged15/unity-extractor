@@ -470,6 +470,13 @@ class DepthOfOtherAPIs(unittest.TestCase):
         linear = loop.replace('vec4(u_xlat2)', 'vec4(_ZBufferParams.z * u_xlat2)')
         self.assertEqual(self.unfold(fragment=linear)[0], [])
 
+    def test_a_register_rebuilt_in_an_inner_loop_is_not_the_clip_depth_of_the_last_turn(self):
+        inner = ('u_xlati0 = 0;\n    while(true){\n        if(u_xlati0 >= 3){break;}\n        for(int k = 0 ; k < 3 ; k++){\n            u_xlat0.xyz = in_POSITION0.xyz;\n'
+                 '            u_xlat1 = u_xlat0.z;\n            u_xlat0 = in_POSITION0 + vec4(u_xlat1);\n            gl_Position = u_xlat0;\n        }\n        u_xlati0 = u_xlati0 + 1;\n    }')
+        plain = lambda text: self.unfold(vertex='float u_xlat1;\n    int u_xlati0;\n    ' + text)[0]
+        self.assertNotIn('clip space depth used by the vertex program', plain(inner))
+        self.assertIn('clip space depth used by the vertex program', plain(inner.replace('u_xlat0.xyz = in_POSITION0.xyz;', 'u_xlat1 = 0.0;')))
+
     def test_the_other_direction_is_named_by_what_the_code_does(self):
         self.assertEqual(gl_depth.one_way('o0 = mul(unity_MatrixVP, r0);\nr1.x = _ProjectionParams.x * r0.y;'), set())
         for text, use in (('r0.x = r0.z * unity_FogParams.z;', 'fog'), ('a = tex.x + _LightProjectionParams.y;', 'a point light shadow'),
@@ -770,6 +777,7 @@ class TextureDirection(unittest.TestCase):
         self.assertTrue(gl_depth.fixed_direction(direct3d, False) and gl_depth.fixed_direction(vulkan, False) and gl_depth.fixed_direction(opengl, True))
         self.assertFalse(gl_depth.fixed_direction(screen, False) or gl_depth.fixed_direction(screen, True) or gl_depth.fixed_direction(opengl, False))
         self.assertTrue(gl_depth.fixed_direction('uint m0 : SV_VertexID;\nfloat2 m1 : TEXCOORD0;', False))
+        self.assertFalse(gl_depth.fixed_direction('float4 m0 : POSITION0;\nuint m1 : SV_VertexID;\nfloat2 m2 : TEXCOORD0;', False))   # a mesh's own
         self.assertFalse(gl_depth.fixed_direction('StructuredBuffer<X> p;\nuint m0 : SV_VertexID;\nfloat2 m1 : TEXCOORD0;', False))
 
 

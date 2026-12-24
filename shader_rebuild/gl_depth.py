@@ -246,12 +246,19 @@ class Pass:
                     break
                 replaced = level(lines[i])
         head = loop_around(lines, start - 1) if start else None
+        replaced = 0
         if head is not None:                            # a loop brings the value round to the lines above the one that made it
             for i in range(head, start - 1):
+                if replaced:
+                    if level(lines[i]) >= replaced:
+                        continue
+                    replaced = 0
                 if not self.holds(stage, i, name, c, clip):
                     return False
-                if writes(lines[i], name, c) and level(lines[i]) == level(lines[head]) + 1:
-                    break
+                if writes(lines[i], name, c):
+                    if level(lines[i]) == level(lines[head]) + 1:
+                        break
+                    replaced = level(lines[i])          # an inner block has its own value from here to its end
         return True
 
     def holds(self, stage, i, name, c, clip):
@@ -415,6 +422,7 @@ def fixed_direction(text, opengl):
             # A grab position: its y alone, with w beside it, or x and y as a pair where the compiler shares w * 0.5 with ComputeScreenPos
             if 'y' in a and values[min(a.index('y'), len(values) - 1)] == 0.5 * sign and (len(a) == 1 or 'w' in a or a == 'xy' and values[0] == 0.5):
                 found.add('a screen position turned by a fixed number (ComputeGrabScreenPos)')
-    if 'SV_VertexID' in text and re.search(r': TEXCOORD\d', text) and not re.search(r'StructuredBuffer|ByteAddressBuffer|unity_MatrixVP|unity_ObjectToWorld', text):
+    # a mesh position says that the triangle is not made from the number
+    if 'SV_VertexID' in text and re.search(r': TEXCOORD\d', text) and not re.search(r':\s*POSITION\d*\b', text) and not re.search(r'StructuredBuffer|ByteAddressBuffer|unity_MatrixVP|unity_ObjectToWorld', text):
         found.add('a texture coordinate made from the vertex number alone (GetFullScreenTriangleTexCoord)')
     return found
