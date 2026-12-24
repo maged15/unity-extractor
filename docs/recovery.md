@@ -2,8 +2,8 @@
 
 This page says how each part is done, not how far each part is proven. Read it together with
 [what has been tested](../README.md#what-has-been-tested) and [not there yet](../README.md#not-there-yet). For example:
-Direct3D 12 programs are not read, geometry and tessellation programs come back from Direct3D 11 only, and which prefab a
-variant was made from is judged, not read.
+programs compiled to DXIL are not read, tessellation programs do not come back from Metal, and which prefab a variant was
+made from is judged, not read.
 
 | | |
 |---|---|
