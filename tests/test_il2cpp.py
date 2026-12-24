@@ -918,3 +918,20 @@ class Lent(unittest.TestCase):
 
     def test_another_place(self):
         self.assertEqual(self.wanted([(False, -40, 8)]), set())
+
+
+class Vacated(unittest.TestCase):
+    """A place on the stack that held a variable and now holds something else."""
+    def spilled(self, vacated):
+        x, t = x64.X64.__new__(x64.X64), SimpleNamespace(index=1)
+        x.s = SimpleNamespace(struct=lambda t: True, measure=lambda t: (16, 8), leaves=lambda t: [])
+        x.homes, x.housed, x.vacated, x.vars = {-48: t}, {-48: (t, 0)}, vacated, [t]
+        x.homeless, x.wanted, x.trys, x.lent = set(), set(), [], []
+        x.b, x.step_no = SimpleNamespace(index=1), 0
+        return x.spill(-48, t)
+
+    def test_the_variable_itself(self):
+        self.assertEqual(self.spilled({}), 0)
+
+    def test_not_once_it_has_another_use(self):
+        self.assertEqual(self.spilled({-48: (0, 3)}), 1)

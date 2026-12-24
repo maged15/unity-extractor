@@ -2368,7 +2368,7 @@ class Lifter:
                         not self.s.struct(t) and any((o != off or u != t) and off < o + self.s.measure(u)[0] and o < off + size for o, u in self.homes.items())):
             raise Unknown('a variable passed by reference in a try block that cannot be kept in one place')
         if (self.s.struct(t) or watched) and None not in self.homeless:
-            if off in self.housed and self.housed[off][0] == t:
+            if off in self.housed and self.housed[off][0] == t and self.home(off, self.s.measure(t)[0]):   # not once the place has another use
                 return self.housed[off][1]
             there = self.homes.get(off)
             if there is not None and there.index == t.index and there != t:
