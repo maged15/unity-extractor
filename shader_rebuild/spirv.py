@@ -61,8 +61,9 @@ class Names:
 
 
 class Vulkan(Writer):
-    def __init__(self, words, names, flips=True):
+    def __init__(self, words, names, flips=True, located=False):
         super().__init__('', '')
+        self.located = located              # whether varyings are named by their location alone
         self.flips = flips                  # whether this vertex or geometry program turns its positions upside down
         self.private, self.shown = {}, set()
         self.names = names
@@ -415,7 +416,7 @@ class Vulkan(Writer):
             if sem is None:
                 raise Unsupported(f'vertex input {at} has no channel')
         else:
-            m = re.fullmatch(r'[a-z]+_([A-Z]+\d+)', self.named.get(i, ''))
+            m = None if self.located else re.fullmatch(r'[a-z]+_([A-Z]+\d+)', self.named.get(i, ''))
             sem = m[1] if m else f'TEXCOORD{at + 10}'
         name = f'{"out" if out else "in"}_{sem}'
         if self.stage in ('hull', 'domain'):
@@ -1069,6 +1070,8 @@ def vulkan(code, params, channels):
     stage_of = lambda w: STAGE[w[next(entries(w)) + 1]]
     for words in modules:
         last = 'geometry' if 3 in stages else 'domain' if 2 in stages else 'vertex'        # the one that turns positions over
-        p = Vulkan(words, names, stage_of(words) == last)
+        # Vulkan links varyings by location, and a module may keep the name of one side only. Tessellation needs both sides to
+        # agree (see cross.copies_points), so there the locations name them.
+        p = Vulkan(words, names, stage_of(words) == last, 1 in stages)
         out[p.stage] = p
     return out

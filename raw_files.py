@@ -221,7 +221,9 @@ def shader(r, sf, pid, f):
             (r.out / f'.unity-extractor/shaders/{f.guid}.json').write_text(json.dumps({**entry, 'guid': f.guid}), encoding='utf-8')
             r.stats['shader programs decompiled'] += entry['programs']
             if entry.get('depth_not_recognised'):
-                r.notes['shader with a depth use to check on other graphics APIs'].append(f"{tree['m_ParsedForm']['m_Name']}: {'; '.join(entry['depth_not_recognised'])}")
+                r.notes['shader that only OpenGL draws in full: a depth use was not recognised'].append(f"{tree['m_ParsedForm']['m_Name']}: {'; '.join(entry['depth_not_recognised'])}")
+            if entry.get('reversed_depth_only'):
+                r.notes['shader that OpenGL and OpenGL ES draw differently: its code is for a reversed depth buffer'].append(f"{tree['m_ParsedForm']['m_Name']}: {', '.join(entry['reversed_depth_only'])}")
             return
         except Exception as e:  # noqa: BLE001
             r.notes['shader kept as property list'].append(f"{tree['m_ParsedForm']['m_Name']}: {type(e).__name__} {str(e)[:160]}")

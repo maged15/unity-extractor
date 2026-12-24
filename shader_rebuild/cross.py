@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 TOKEN = re.compile(r'\s+|//[^\n]*|/\*.*?\*/|(?P<num>0[xX][0-9a-fA-F]+[uU]?|(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?[uUfFhH]?)|(?P<id>[A-Za-z_][\w]*(?:::[A-Za-z_]\w*)*)|(?P<op>\[\[|\]\]|<<=|>>=|\+\+|--|&&|\|\||<<|>>|[-+*/%&|^<>=!]=|[-+*/%&|^<>=!~?:;,.(){}\[\]])', re.S)
 BINARY = [('||',), ('&&',), ('|',), ('^',), ('&',), ('==', '!='), ('<', '>', '<=', '>='), ('<<', '>>'), ('+', '-'), ('*', '/', '%')]
 SKIP = {'highp', 'mediump', 'lowp', 'precise', 'const', 'invariant', 'readonly', 'writeonly', 'coherent', 'restrict', 'smooth', 'constant', 'device', 'thread', 'UNITY_UNIFORM', 'volatile'}
-RENAMED = {'fract': 'frac', 'mix': 'lerp', 'inversesqrt': 'rsqrt', 'roundEven': 'round', 'rint': 'round', 'fma': 'mad', 'dFdx': 'ddx', 'dFdy': 'ddy', 'dfdx': 'ddx', 'dfdy': 'ddy', 'dFdxCoarse': 'ddx', 'dFdyCoarse': 'ddy',
+RENAMED = {'fract': 'frac', 'mix': 'lerp', 'inversesqrt': 'rsqrt', 'roundEven': 'round', 'rint': 'round', 'fma': 'mad', 'dFdx': 'ddx', 'dFdy': 'ddy', 'dfdx': 'ddx', 'dfdy': 'ddy', 'dFdxCoarse': 'ddx_coarse', 'dFdyCoarse': 'ddy_coarse',
            'dFdxFine': 'ddx_fine', 'dFdyFine': 'ddy_fine', 'bitCount': 'countbits', 'popcount': 'countbits', 'bitfieldReverse': 'reversebits', 'reverse_bits': 'reversebits', 'findMSB': 'firstbithigh', 'findLSB': 'firstbitlow',
            'fmod': 'fmod', 'isnan': 'isnan', 'isinf': 'isinf', 'atan2': 'atan2'}
 SAME = {'abs', 'acos', 'asin', 'atan', 'ceil', 'clamp', 'cos', 'cosh', 'cross', 'exp', 'exp2', 'floor', 'log', 'log2', 'max', 'min', 'normalize', 'pow', 'reflect', 'round', 'rsqrt', 'saturate', 'sign', 'sin', 'sinh', 'sqrt', 'tan', 'tanh', 'trunc', 'step', 'smoothstep', 'ldexp'}
@@ -833,6 +833,8 @@ def tessellated(stages):
     hulls, domains = stages.get('hull'), stages.get('domain')
     if not hulls or not domains:
         raise Unsupported('a hull program without a domain program, or the reverse')
+    for p in hulls:
+        copies_points(p)
     patches = {}
     for p in [*hulls, *domains]:
         for port in p.patches:
@@ -840,6 +842,16 @@ def tessellated(stages):
             patches[port.semantic] = Port('', port.semantic, port.t if have is None or port.t.n > have.t.n else have.t)
     for p in [*hulls, *domains]:
         p.tess, p.points, p.agreed = domains[0].tess, hulls[0].points, [patches[k] for k in sorted(patches)]
+
+
+def copies_points(hull):
+    """fxc leaves out a control point phase that only copies, and what it takes then reaches the domain program register by register.
+    That works only while both sides give the registers the same names."""
+    taken = {p.name: p.semantic for p in hull.inputs}
+    handed = {p.name: p.semantic for p in hull.outputs}
+    copies = dict(re.findall(r'^\s*(\w+)\[gl_InvocationID\] = (\w+)\[gl_InvocationID\];$', '\n'.join(hull.lines), re.M))
+    if handed and all(n in copies and copies[n] in taken for n in handed) and any(handed[n] != taken[copies[n]] for n in handed):
+        raise Unsupported('a hull program that only copies its control points under other names')
 
 
 FACTORS = {'triangles': ('tri', 3, 1), 'quads': ('quad', 4, 2), 'isolines': ('isoline', 2, 0)}       # domain, edge factors, inside factors

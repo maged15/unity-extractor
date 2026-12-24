@@ -29,6 +29,7 @@ import UnityPy
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import cross  # noqa: E402
+import gl_depth  # noqa: E402
 import naming  # noqa: E402
 import plan as planning  # noqa: E402
 import shaderlab as sl  # noqa: E402
@@ -49,11 +50,11 @@ CUBE_SHADOWS = '''#if !defined(SHADER_API_D3D11) && defined(SHADER_STAGE_FRAGMEN
 #endif
 '''
 
-PLAIN_BUFFERS = '''#if defined(SHADER_API_D3D11) || defined(SHADER_API_VULKAN)
+PLAIN_BUFFERS = '''#if defined(SHADER_API_D3D11)
 #define BUFFER(name, slot) cbuffer name : register(slot) {
 #define AT(place) : packoffset(place)
 #define END_BUFFER };
-#else // as in Unity's own shaders: OpenGL wants a buffer declared the same in all programs of a pass, and these hold only what each uses
+#else // OpenGL and Vulkan want a buffer laid out the same in all programs of a pass, and these hold only what each uses
 #define BUFFER(name, slot)
 #define AT(place)
 #define END_BUFFER
@@ -298,8 +299,13 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
         lines.append('\t}')
     depth = sorted(blob.__dict__.get('depth_notes', ()))
     if depth:
-        lines.insert(2, f'\t// Check on other graphics APIs: the OpenGL code this comes from has a depth use that was not recognised ({"; ".join(depth)}).')
+        lines.insert(2, f'\t// Only OpenGL draws all of this shader: the OpenGL code it comes from has a depth use that was not recognised ({"; ".join(depth)}).')
         whitelist['depth_not_recognised'] = depth
+    elif platform not in (us.GLCORE, us.GLES3, us.GLES2):       # D3D, Vulkan and Metal all reverse depth
+        uses = sorted(set().union(*map(gl_depth.one_way, files.values())))
+        if uses:
+            lines.insert(2, f'\t// Made for a reversed depth buffer. OpenGL and OpenGL ES draw it differently: it uses {", ".join(uses)}.')
+            whitelist['reversed_depth_only'] = uses
     if pf['m_FallbackName']:
         lines.append(f'\tFallback {sl.quote(pf["m_FallbackName"])}')
     for dep in pf['m_Dependencies']:  # {'from': 'BaseMapShader', 'to': 'Hidden/..._Base...'}

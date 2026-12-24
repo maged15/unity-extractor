@@ -1,5 +1,5 @@
 """Checks of the shader rebuild on programs made up on the spot: python -m unittest discover tests"""
-import collections, struct, sys, tempfile, types, unittest
+import base64, collections, struct, sys, tempfile, types, unittest, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -424,6 +424,125 @@ class PassMacros(unittest.TestCase):
         self.assertEqual(sorted(sorted(v.keywords) for v in made.stages['progVertex']), [['SHADOWS_CUBE'], ['SHADOWS_DEPTH']])
 
 
+def glsl(fragment='SV_Target0 = vec4(0.0);', vertex='gl_Position = in_POSITION0;'):
+    """A pass made up of the two bodies, as Unity writes OpenGL code."""
+    shared = ''.join(f'uniform {t} {n};\n' for t, n in (('vec4', '_ZBufferParams'), ('vec4', '_LightProjectionParams'), ('sampler2D', '_CameraDepthTexture')))
+    return (f'#ifdef VERTEX\n#version 410\n{shared}in vec4 in_POSITION0;\nlayout(location = 0) out vec4 vs_TEXCOORD0;\nvec4 u_xlat0;\n'
+            f'void main()\n{{\n    vs_TEXCOORD0 = in_POSITION0;\n    {vertex}\n    return;\n}}\n#endif\n'
+            f'#ifdef FRAGMENT\n#version 410\n{shared}layout(location = 0) in vec4 vs_TEXCOORD0;\nlayout(location = 0) out vec4 SV_Target0;\nvec4 u_xlat0;\nfloat u_xlat1;\nfloat u_xlat2;\nint u_xlati0;\n'
+            f'void main()\n{{\n    {fragment}\n    return;\n}}\n#endif\n')
+
+
+class DepthOfOtherAPIs(unittest.TestCase):
+    def unfold(self, **bodies):
+        stages = cross.opengl(glsl(**bodies))
+        notes = gl_depth.unfold(stages)
+        return notes, {s: '\n'.join(p.lines) for s, p in stages.items()}
+
+    def refused(self, note, stage='fragment', **bodies):
+        notes, text = self.unfold(**bodies)
+        self.assertIn(note, notes)
+        self.assertIn('#error Only OpenGL draws this program', text[stage])
+
+    def test_an_ordinary_program_is_left_alone(self):
+        notes, text = self.unfold()
+        self.assertEqual(notes, [])
+        self.assertNotIn('#error', text['vertex'] + text['fragment'])
+
+    def test_the_distance_of_a_cube_shadow_is_turned_over(self):
+        notes, text = self.unfold(fragment='u_xlat1 = _LightProjectionParams.y / vs_TEXCOORD0.x;\n    u_xlat1 = u_xlat1 + (-_LightProjectionParams.x);\n    SV_Target0 = vec4(u_xlat1);')
+        self.assertEqual(notes, [])
+        self.assertIn('u_xlat1 = 1.0 - u_xlat1;', text['fragment'])
+
+    def test_a_clip_depth_of_its_own_is_refused(self):
+        for line in ('u_xlat0 = in_POSITION0;\n    gl_Position.z = u_xlat0.w * 0.999999;\n    gl_Position.xyw = u_xlat0.xyw;',
+                     'u_xlat0 = in_POSITION0;\n    gl_Position.z = u_xlat0.z + u_xlat0.w * 0.03;\n    gl_Position.xyw = u_xlat0.xyw;'):
+            self.refused('a clip space depth set by the vertex program in an unknown way', 'vertex', vertex=line)
+
+    def test_depth_written_or_read_raw_is_refused(self):
+        self.refused('SV_Depth written in an unknown way', fragment='gl_FragDepth = vs_TEXCOORD0.z;')
+        self.refused('a raw depth value used in an unknown way', fragment='u_xlat1 = texture(_CameraDepthTexture, vs_TEXCOORD0.xy).x;\n    SV_Target0 = vec4(u_xlat1 * 37.0);')
+
+    def test_a_raw_depth_carried_round_a_loop_is_followed(self):
+        loop = ('u_xlat2 = 0.0;\n    u_xlati0 = 0;\n    while(true){\n        if(u_xlati0 >= 3){break;}\n        SV_Target0 = vec4(u_xlat2);\n'
+                '        u_xlat1 = texture(_CameraDepthTexture, vs_TEXCOORD0.xy).x;\n        u_xlat2 = u_xlat1;\n        u_xlati0 = u_xlati0 + 1;\n    }')
+        self.refused('a raw depth value used in an unknown way', fragment=loop)
+        linear = loop.replace('vec4(u_xlat2)', 'vec4(_ZBufferParams.z * u_xlat2)')
+        self.assertEqual(self.unfold(fragment=linear)[0], [])
+
+    def test_the_other_direction_is_named_by_what_the_code_does(self):
+        self.assertEqual(gl_depth.one_way('o0 = mul(unity_MatrixVP, r0);\nr1.x = _ProjectionParams.x * r0.y;'), set())
+        for text, use in (('r0.x = r0.z * unity_FogParams.z;', 'fog'), ('a = tex.x + _LightProjectionParams.y;', 'a point light shadow'),
+                          ('z = unity_LightShadowBias.x / w;', 'a shadow bias'), ('out float d : SV_Depth)', 'SV_Depth'),
+                          ('r0.x = _CameraDepthTexture.Sample(s, v1.xy).x;', 'a depth texture'), ('r0.z = r0.z / _ProjectionParams.y;', 'the near or far plane'),
+                          ('void frag(float4 _i0xyzw : SV_POSITION0)\n    o0.x = v0.z;', 'the fragment depth'),
+                          ('gl_Position.z = r1.z * 1e-06;', 'a position depth of its own'),
+                          ('out float4 _o0xyzw : SV_POSITION0)\n    o0.z = mad(-_Push, r0.w, r0.z);', 'a position depth of its own')):
+            self.assertEqual(gl_depth.one_way(text), {use}, text)
+
+
+class TranslatedForms(unittest.TestCase):
+    def test_vulkan_gets_plain_globals_as_opengl_does(self):
+        text = rebuild.plain_buffers('cbuffer UnityPerDraw : register(b0)\n{\n    float4 a : packoffset(c0);\n};\n')
+        self.assertIn('#if defined(SHADER_API_D3D11)\n', text)
+        self.assertNotIn('SHADER_API_VULKAN', text)
+
+    def test_a_coarse_derivative_stays_coarse_and_asks_for_shader_model_5(self):
+        text = cross.opengl(glsl(fragment='SV_Target0 = dFdxCoarse(vs_TEXCOORD0);'))['fragment']
+        self.assertIn('ddx_coarse(', '\n'.join(text.lines))
+        self.assertTrue(cross.SM5.search('\n'.join(text.lines)))
+
+    def test_control_points_copied_under_other_names_are_refused(self):
+        stages = cross.opengl(TESSELLATION)
+        cross.links({k: [v] for k, v in stages.items()})
+        renamed = cross.opengl(TESSELLATION.replace('hs_TEXCOORD0', 'hs_TEXCOORD11'))
+        with self.assertRaisesRegex(cross.Unsupported, 'under other names'):
+            cross.links({k: [v] for k, v in renamed.items()})
+
+    def test_vulkan_names_varyings_by_location_where_there_is_tessellation(self):
+        module = assembled((15, 0, 1, *string('main'), 10), (5, 10, *string('vs_TEXCOORD0')), (71, 10, 30, 1),
+                           (19, 2), (33, 3, 2), (22, 4, 32), (23, 5, 4, 4), (32, 6, 3, 5), (59, 6, 10, 3), (54, 2, 1, 0, 3), (248, 30), (253,), (56,))
+        names = types.SimpleNamespace()
+        self.assertIn(': TEXCOORD0;', spirv.Vulkan(module, names, False).finish())
+        self.assertIn(': TEXCOORD11;', spirv.Vulkan(module, names, False, True).finish())
+        keep, made = (spirv.smolv.programs, spirv.Names, spirv.Vulkan), []
+        entry = lambda model: assembled((15, model, 1, *string('main')))
+        spirv.Names = lambda *a: None
+        spirv.Vulkan = lambda words, names, flips, located: made.append(located) or types.SimpleNamespace(stage=len(made))
+        try:
+            for models in ((0, 4), (0, 1, 2, 4)):
+                spirv.smolv.programs = lambda code, m=models: [entry(x) for x in m]
+                spirv.vulkan(b'', None, [])
+        finally:
+            spirv.smolv.programs, spirv.Names, spirv.Vulkan = keep
+        self.assertEqual(made, [False] * 2 + [True] * 4)
+
+
+# a point in, a quad out, with SV_PrimitiveID: compiled by fxc from a test shader, names stripped
+PRIMITIVE_ID_GEOMETRY = (b'c-p;E&1+LZ5TD&`Umj^`YK)#l0$zIX6j6FIrAc2KD1EiBloZtBp=b(TLhZTd(hm?1LJ>TP5)VCk5DL;iq$lt8;8kbd&Lo@1Cbl3Q7<RsQ<~LJs&epz1PtFd0'
+           b'eVh7x=fS<h<Glq10HqMX;CmnW9Qi#O8_E3ASCmJQ(G9y`iQ)~*g#y4n^vJNE>~Ax6O|P+b<=BaHIe=rf<=FoRNuiLeZ7j!0W3>@4K`ma4S73FnS&QS9dg^Mo'
+           b'UbnVeJDZI<bUJY||M0}=ndqIbZ+<^|dN<=%|KjQ2%~P4WYNF@UPTmO36!y>2oxl#%Nfzds+X28bW`4keTOp`*OpOl9-8!Pvf47id;FuSa<-R^PFh*>mS6J7q'
+           b'w^=t<*MNY%!k7AdhW{R=t{Z91r&FL_QqA&Y_m55VS5Oz3e46DV%7*1O%2e|?*Ph0e6v5WX@7lR2PtBy_=_8zHmi=ra3NP3e<n0^XEq9&M?5AGVM%m986_G3W'
+           b'mH5R@lLcHeny@}!+)d<9d4HVyPYL;Vp+Amh5zNTOG$y&4XJ)R_8<l#PP`+RsaSqx7!CEljzeWUibz<WL`>5EvpEu545x21l&l@<qaQdoB(^xP3!LfP<e3b5h'
+           b'@^2ToXU~od???~Wk@4(EGk#`3ob1RKr#(Az<FY%-;{G%L|8aNkS#HI}3fy}hf~Ee)z3U<Ot_Q?r?_FQ=-u2b)y()ao_uhw_x&m(MlDPTelm|C81UGdJH@M@-'
+           b'k1_2pw}Gqf')
+
+
+class PrimitiveId(unittest.TestCase):
+    def test_the_primitive_id_is_a_parameter_of_its_own_and_no_member_of_a_vertex(self):
+        if not rebuild.D3DASM.is_file():
+            self.skipTest('d3dasm is not there')
+        dxbc = zlib.decompress(base64.b85decode(PRIMITIVE_ID_GEOMETRY))
+        with tempfile.TemporaryDirectory() as out:
+            keep, rebuild.CACHE = rebuild.CACHE, Path(out)
+            try:
+                text = rebuild.decompile(dxbc, 'test')
+            finally:
+                rebuild.CACHE = keep
+        self.assertIn('uint vPrim_raw : SV_PrimitiveID', text)
+        self.assertEqual(text.count('SV_PrimitiveID'), 1)
+
+
 class Report(unittest.TestCase):
     def test_a_depth_use_that_was_not_recognised_reaches_the_report(self):
         try:
@@ -441,8 +560,13 @@ class Report(unittest.TestCase):
                     r = types.SimpleNamespace(a=types.SimpleNamespace(no_shaders=False), out=Path(out), w=types.SimpleNamespace(folder=lambda p: (Path(out) / p).mkdir(parents=True, exist_ok=True)),
                                               variants={}, d3dasm=None, stats=collections.Counter(), notes=collections.defaultdict(list))
                     raw_files.shader(r, sf, 1, types.SimpleNamespace(rel='Assets/A.shader', guid='0' * 32))
-                    self.assertEqual(dict(r.notes), {'shader with a depth use to check on other graphics APIs': ['Lab/Depth: a raw depth value used in an unknown way']} if found else {})
+                    self.assertEqual(dict(r.notes), {'shader that only OpenGL draws in full: a depth use was not recognised': ['Lab/Depth: a raw depth value used in an unknown way']} if found else {})
                     self.assertEqual(r.stats['shader programs decompiled'], 2)
+                    entry, found = {'programs': 2, 'reversed_depth_only': ['fog']}, None
+                    r.notes.clear()
+                    raw_files.shader_tools = lambda: types.SimpleNamespace(rebuild=lambda *a: entry)
+                    raw_files.shader(r, sf, 1, types.SimpleNamespace(rel='Assets/A.shader', guid='0' * 32))
+                    self.assertEqual(dict(r.notes), {'shader that OpenGL and OpenGL ES draw differently: its code is for a reversed depth buffer': ['Lab/Depth: fog']})
             finally:
                 raw_files.shader_tools = keep
 

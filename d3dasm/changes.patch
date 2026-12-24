@@ -2875,7 +2875,7 @@ index 3634ac1..74462e4 100644
      }
  
 diff --git a/crates/decompiler/src/render/interface.rs b/crates/decompiler/src/render/interface.rs
-index 81105c6..00b9d5a 100644
+index 81105c6..c48ecdd 100644
 --- a/crates/decompiler/src/render/interface.rs
 +++ b/crates/decompiler/src/render/interface.rs
 @@ -4,17 +4,27 @@ use std::fmt::Write as _;
@@ -3257,7 +3257,7 @@ index 81105c6..00b9d5a 100644
                  ) => Some(1),
                  _ => None,
              };
-@@ -625,27 +782,477 @@ impl Renderer<'_> {
+@@ -625,27 +782,478 @@ impl Renderer<'_> {
              }
              parameters.push(format!("{interpolation}float4 {name} : {semantic}"));
          }
@@ -3565,7 +3565,8 @@ index 81105c6..00b9d5a 100644
 +        let count = geometry.vertices;
 +        self.line("struct GsInput");
 +        self.line("{");
-+        for element in &elements_in {
++        // An element with no register (the primitive id) is a parameter of its own, not part of a vertex.
++        for element in elements_in.iter().filter(|e| e.register != u32::MAX) {
 +            let (ty, name, text) = (
 +                element_type(element),
 +                element_name(element, 'i'),
