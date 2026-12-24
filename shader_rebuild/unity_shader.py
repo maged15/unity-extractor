@@ -28,6 +28,7 @@ from pathlib import Path
 from UnityPy.helpers import CompressionHelper
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dxil  # noqa: E402
 import unity_param_blob  # noqa: E402
 
 D3D11, GLES2, GLES3, METAL, GLCORE, VULKAN = 4, 5, 9, 14, 15, 18
@@ -313,8 +314,13 @@ def stage_variants(blob: ShaderBlob, pass_tree: dict, stage_name: str, keyword_n
                 own = attached(entry)
                 params = _merge_blob(params, own) if own else params
             if blob.platform == D3D11:
-                variants.append(Variant(keywords=keywords, dxbc=_program_dxbc(entry), gpu_type=sub['m_GpuProgramType'],
-                                        requirements=sub['m_ShaderRequirements'], params=params))
+                container, program = _program_dxbc(entry), None
+                if dxil.is_dxil(container):
+                    key = (sub['m_BlobIndex'], param_indices[i] if i < len(param_indices) else -1)
+                    store = blob.__dict__.setdefault('programs', {})
+                    program = store[key] = store.get(key) or dxil.Dxil(container, params)
+                variants.append(Variant(keywords=keywords, dxbc=b'' if program else container, gpu_type=sub['m_GpuProgramType'],
+                                        requirements=sub['m_ShaderRequirements'], params=params, program=program, code=container if program else b''))
                 continue
             stages, code = translated(blob, sub['m_BlobIndex'], entry, param_indices[i] if i < len(param_indices) else -1, params, stage_name)
             if STAGE_NAMES[stage_name] in stages:

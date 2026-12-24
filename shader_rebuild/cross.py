@@ -28,6 +28,7 @@ HELPERS = {
     'gl_extract': 'uint gl_extract(uint v, int at, int n) { return n == 0 ? 0u : (v << (32 - n - at)) >> (32 - n); }\nint gl_extract(int v, int at, int n) { return n == 0 ? 0 : (v << (32 - n - at)) >> (32 - n); }',
     'gl_pack_half': 'uint gl_pack_half(float2 v) { return f32tof16(v.x) | f32tof16(v.y) << 16; }',
     'gl_unpack_half': 'float2 gl_unpack_half(uint v) { return float2(f16tof32(v), f16tof32(v >> 16)); }',
+    'gl_wide': 'uint64_t gl_long(double x) { uint l, h; asuint(x, l, h); return (uint64_t)h << 32 | l; }\ndouble gl_double(uint64_t x) { return asdouble((uint)x, (uint)(x >> 32)); }\ndouble gl_double(int64_t x) { return gl_double((uint64_t)x); }',
     'gl_mul_high': 'uint gl_mul_high(uint a, uint b) { uint l = (a & 0xffffu) * (b & 0xffffu), m = (a >> 16) * (b & 0xffffu) + (l >> 16), n = (a & 0xffffu) * (b >> 16) + (m & 0xffffu); return (a >> 16) * (b >> 16) + (m >> 16) + (n >> 16); }\nint gl_mul_high(int a, int b) { return asint(gl_mul_high(asuint(a), asuint(b))) - (a < 0 ? b : 0) - (b < 0 ? a : 0); }',
     'gl_mod': 'float4 gl_mod(float4 a, float4 b) { return a - b * floor(a / b); }',
     'gl_column': 'float4 gl_column(float4x4 m, uint i) { return float4(m[0][i], m[1][i], m[2][i], m[3][i]); }',
@@ -612,7 +613,7 @@ class Program:
     def size_helper(self, e, lod):
         i = e.t.info
         shape = ('Texture2DMS' if i['ms'] else 'Texture' + i['dim']) + ('Array' if i['array'] else '')
-        kind = f'RW{shape}<{self.item(i)}>' if i['image'] else 'Buffer<float4>' if i['dim'] == 'Buffer' else f'{shape}<{i.get("low") or i["base"]}{"" if i.get("single") else 4}>'
+        kind = f'RW{"Buffer" if i["dim"] == "Buffer" else shape}<{self.item(i)}>' if i['image'] else 'Buffer<float4>' if i['dim'] == 'Buffer' else f'{shape}<{i.get("low") or i["base"]}{"" if i.get("single") else 4}>'
         n = (2 if i['dim'] == 'Cube' else COORDS[i['dim']]) + i['array']
         v = ', '.join('whde'[k] for k in range(n))
         levels = not (i['ms'] or i['image'] or i['dim'] == 'Buffer')

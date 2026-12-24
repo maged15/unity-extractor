@@ -82,7 +82,7 @@ def without_names(dxbc: bytes) -> bytes:
     count = struct.unpack_from('<I', dxbc, 28)[0]
     chunks = [dxbc[at:at + 8 + struct.unpack_from('<I', dxbc, at + 4)[0]] for at in struct.unpack_from(f'<{count}I', dxbc, 32)]
     if any(c[:4] == b'DXIL' for c in chunks):          # the same container, with LLVM bitcode inside
-        raise RebuildError('a program compiled to DXIL (#pragma use_dxc or shader model 6), which cannot be decompiled')
+        raise RebuildError('a DXIL program where bytecode of shader model 4 or 5 was expected')
     kept = [c for c in chunks if c[:4] not in (b'RDEF', b'SDBG', b'SPDB', b'STAT')]
     if len(kept) == count:
         return dxbc
@@ -128,6 +128,8 @@ def plain_loops(text: str) -> str:
 
 def decompile(dxbc: bytes, stamp: str) -> str:
     dxbc = without_names(dxbc)
+    if stamp is None:
+        raise RebuildError('Direct3D 11 programs need d3dasm')
     sha = hashlib.sha256(dxbc).hexdigest()
     folder = CACHE / stamp
     folder.mkdir(parents=True, exist_ok=True)
@@ -198,6 +200,11 @@ def guid_for(path: str) -> str:
     return hashlib.md5(('unity-extractor/' + path).encode()).hexdigest()
 
 
+def is_translated(plan) -> bool:
+    """Whether the programs of a pass are translated, not decompiled from Direct3D 11 bytecode."""
+    return any(v.program is not None for vs in plan.stages.values() for v in vs)
+
+
 def linked(plan) -> tuple[dict, dict]:
     """({stage: [(keywords, all keywords they are picked from, variant, text)]}, {stage: fallback text}) of translated programs.
     The varyings between stages are agreed for each keyword combination by itself, so a program carries only what its partners there
@@ -235,9 +242,6 @@ def rebuild(tree: dict, shader_path: Path, assets: Path, stamp: str, more=(), vi
     `visible`: the folder is called `_programs`, and Unity imports every program as an asset of its own."""
     failed = []
     for platform in us.platforms(tree):
-        if platform == us.D3D11 and stamp is None:
-            failed.append('Direct3D 11 programs need d3dasm')
-            continue
         try:
             return rebuild_from(tree, shader_path, assets, stamp, platform, [t for t in more if platform in us.platforms(t)], visible)
         except Exception as e:  # noqa: BLE001
@@ -256,6 +260,7 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
     folder = shader_path.parent / folder_name
     files: dict[str, str] = {}
     lines = [f'Shader {sl.quote(pf["m_Name"])}', '{']
+    at = len(lines)
     lines += ['\t// Rebuilt from the shipped game: every program is the shipped Direct3D code',
               '\t// decompiled by d3dasm (proven equivalent) with Unity\'s parameter names restored.'] if platform == us.D3D11 else \
              [f'\t// Rebuilt from the shipped game: every program is translated from the shipped {api} code.']
@@ -268,6 +273,10 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
         for pi, p in enumerate(ss['m_Passes']):
             if p['m_Type'] == 0:
                 plans[(si, pi)] = planning.plan_pass(blob, p, names, flags, [(b, q['m_SubShaders'][si]['m_Passes'][pi], *us.keywords(q)) for b, q in more])
+    newer = [is_translated(pl) for pl in plans.values() if pl]
+    if platform == us.D3D11 and any(newer):
+        lines[at:at + 2] = ['\t// Rebuilt from the shipped game: ' + ('every program is translated from the shipped Direct3D 12 code (DXIL).' if all(newer) else
+                            'the programs are the shipped Direct3D code, decompiled by d3dasm or, for Direct3D 12 (DXIL), translated.')]
     used = set().union(*[set().union(*pl.combos) | pl.defined for pl in plans.values() if pl])
     every = dict(zip(names, flags))
     for _, q in more:
@@ -308,7 +317,7 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
                 inner += (['#pragma target 5.0'] if instanced or plan.stages.get('progHull') else plan.targets) + plan.declarations + unused
                 unused = []
                 first = True
-                translated, fallback = linked(plan) if platform != us.D3D11 else ({}, {})
+                translated, fallback = linked(plan) if is_translated(plan) else ({}, {})
                 for stage, variants in plan.stages.items():
                     inner.append(f'#{"if" if first else "elif"} defined({sl.STAGE_MACRO[stage]})')
                     first = False
@@ -318,7 +327,7 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
                         header = (f'// {pf["m_Name"]}, pass {si}.{pi} {state["m_Name"] or ""} {stage[4:].lower()} '
                                   f'program for keywords [{" ".join(sorted(v.keywords))}]\n'
                                   + (f'// shipped DXBC sha256 {v.digest}; decompiled by d3dasm, names from Unity\n' if v.program is None else
-                                     f'// translated from {api} code, sha256 {v.digest}\n'))
+                                     f'// translated from {"Direct3D 12" if platform == us.D3D11 else api} code, sha256 {v.digest}\n'))
                         text = body(named, stage, header) if v.program is None else header + named
                         key = hashlib.sha256(text.split('\n', 2)[2].encode()).hexdigest()[:16]
                         fname = f'{PREFIX[stage]}_{key}.hlsl'
@@ -327,9 +336,9 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
 
                     for keywords, relevant, v, named in translated.get(stage, ()):
                         chosen.setdefault((keywords, frozenset(relevant)), store(v, named))
-                    feeds = platform == us.D3D11 and stage == next((s for s in ('progGeometry', 'progDomain', 'progVertex') if s in plan.stages), None)
+                    feeds = not translated and stage == next((s for s in ('progGeometry', 'progDomain', 'progVertex') if s in plan.stages), None)
                     readers = [decompile(v.dxbc, stamp) for v in plan.stages.get('progFragment', ())] if feeds else []
-                    for v in variants if platform == us.D3D11 else ():
+                    for v in variants if not translated else ():
                         named, report = naming.name_program(decompile(v.dxbc, stamp), v.params)
                         named = plain_buffers(interpolated(named, readers))
                         if re.search(r'^TextureCube\w*<[^;]*> (\w+)[^;]*;(?=[\s\S]*\b\1\.SampleCmpLevelZero\()', named, re.M):

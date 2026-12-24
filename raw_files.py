@@ -356,4 +356,4 @@ def prepare(r):
         if tool.D3DASM and Path(tool.D3DASM).exists():
             r.d3dasm = tool._tool_stamp()
         else:
-            r.log('shaders: d3dasm not found (set D3DASM), so Direct3D programs keep only their properties; Vulkan, OpenGL and Metal ones are still translated')
+            r.log('shaders: d3dasm not found (set D3DASM), so Direct3D 11 programs keep only their properties; Vulkan, OpenGL and Metal ones are still translated')

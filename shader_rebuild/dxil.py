@@ -16,7 +16,7 @@ from pathlib import Path
 
 import cross
 import naming
-from cross import AXES, E, T, Port, Resource, Unsupported, num
+from cross import AXES, E, T, Resource, Unsupported, lowered, num
 from spirv import BUILT, Vulkan
 
 HERE = Path(__file__).resolve().parent
@@ -74,7 +74,7 @@ REMAP = {k: ct.CFUNCTYPE(ct.c_ubyte, ct.c_void_p, ct.POINTER(d), ct.POINTER(v)) 
          ((CBV, D3D, CbvVulkan), (SRV, D3D, SrvVulkan), (UAV, UavD3D, UavVulkan), (SAMPLER, D3D, Binding))}
 LOG = ct.CFUNCTYPE(None, ct.c_void_p, ct.c_int, ct.c_char_p)
 # demote on discard, buffers of any alignment, typed reads without a format, keep the marks of reduced precision, byte addresses wrap as they are
-OPTIONS = {1: (1,), 9: (1,), 10: (1,), 23: (1,), 52: (1, 1), 45: (0,), 54: (0,), 40: (1, 1)}
+OPTIONS = {1: (1,), 9: (1,), 10: (1,), 23: (1,), 52: (1, 1), 45: (0,), 54: (0,), 40: (1, 1), 51: (1,), 27: (0,)}
 _library = None
 
 
@@ -236,20 +236,30 @@ def signature(chunk: bytes) -> list[tuple]:
 SCALARS = {1: 'float', 2: 'float2', 3: 'float3', 4: 'float4'}
 CLIP = {3: 'SV_ClipDistance', 4: 'SV_CullDistance'}
 WAVE = {349: 'Sum', 350: 'Sum', 351: 'Product', 352: 'Product', 353: 'Min', 354: 'Min', 355: 'Min', 356: 'Max', 357: 'Max', 358: 'Max', 359: 'BitAnd', 360: 'BitOr', 361: 'BitXor'}
-SM6 = re.compile(r'\b(?:Wave\w+|Quad(?:Read|Any|All)\w*|IsHelperLane)\(')
+WIDE = ('double', 'int64_t', 'uint64_t', 'float16_t', 'int16_t', 'uint16_t')
+UNORDERED = {181: ('<', '||', '>'), 185: '>=', 187: '<=', 189: '>', 191: '<'}         # true for what is not a number, which HLSL says by turning the opposite over
+NEEDS = {'wavebasic': r'WaveIsFirstLane|WaveGetLane|IsHelperLane', 'wavevote': 'WaveActiveAll|WaveActiveAny', 'waveballot': 'WaveActiveBallot|WaveReadLaneFirst', 'waveshuffle': 'WaveReadLaneAt',
+         'wavemath': r'WaveActive(?:Sum|Product|Min|Max|Bit|Count)|WavePrefix(?:Sum|Product|Count)', 'quadshuffle': r'Quad(?:Read|Any|All)',
+         'int64': 'u?int64_t', 'native16bit': r'(?:float|int|uint)16_t'}
+
+
+def sign(v, n):
+    return v - (v >> n - 1 << n)
 
 
 class Dxil(Vulkan):
     """`params`: Unity's record of the program, whose names replace the registers."""
 
     turned = False                      # Direct3D: nothing is upside down
+    plain_samples = True                # only programs with gradients hold a lookup that wants them
 
     def __init__(self, container, params):
         words, self.found = convert(container)
         parts = chunks(container)
         self.container, self.params = container, params
         self.ins, self.outs, self.constants = (signature(parts.get(k, b'')) for k in (b'ISG1', b'OSG1', b'PSG1'))
-        self.names_of, self.sampler_kind, self.phis, self.parts = {}, {}, {}, {}
+        self.sampler_kind = {}
+        self.native = bool(int.from_bytes(parts.get(b'SFI0', b'')[:8], 'little') & 0x40000)          # 16-bit numbers as such, not min16
         super().__init__(words, None, flips=False)
 
     # ---- resources
@@ -278,7 +288,10 @@ class Dxil(Vulkan):
             name = f'cb{register}'
             size = (about.size + 15) // 16
             self.resources[name] = Resource(name, 'block', f'cbuffer {name}_buffer : register(b{register})\n{{\n    float4 {name}[{size}];\n}};')
-            self.val[i] = E(name, T('float', 4, (size,), 'num', {'whole': True, 'cb': name}))
+            lanes = self.typed(self.types[t.info['id']][1][0])       # the library may also see it as an array of single numbers
+            if lanes.base not in ('float', 'uint') or lanes.n not in (1, 4):
+                raise Unsupported(f'constants of {lanes.text}')
+            self.val[i] = E(name, T('float', 4, (size,), 'num', {'whole': True, 'cb': name, 'lanes': lanes.n}))
         elif kind == COUNTER:
             self.val[i] = E(f'u{register}', T('uint', 1, (), 'num', {'buffer': True, 'whole': True}), True, ('counter', f'u{register}'))
         else:
@@ -316,8 +329,12 @@ class Dxil(Vulkan):
             return E('0u', num('uint'))
         if builtin in (36, 41):
             return E({36: 'WaveGetLaneCount()', 41: 'WaveGetLaneIndex()'}[builtin], num('uint'))
-        if builtin in CLIP and not (self.stage in ('geometry', 'hull', 'domain') and not out):
+        if builtin in CLIP:
             return self.clip(CLIP[builtin], t, out)
+        if builtin in (20, 5292):
+            name, sem = f'gl_{"Out" if out else ""}Coverage{"" if builtin == 20 else "Inner"}', 'SV_Coverage' if builtin == 20 else 'SV_InnerCoverage'
+            self.port(name, sem, num('uint'), '', out)
+            return E(name, num('uint'), True, ('each', [E(name, num('uint'))])) if builtin == 20 else E(f'({name} != 0u)', num('bool'))
         if builtin is not None:
             return self.system_port(i, BUILT.get(builtin), t, out)
         name = self.named.get(i, '')
@@ -346,13 +363,22 @@ class Dxil(Vulkan):
             if name.upper().startswith(sem.upper()):
                 n = bin(mask & 15).count('1')
                 var = f'{"out" if out else "in"}_{sem}{name[len(sem):]}'
-                self.port(var, sem + name[len(sem):], num('float', n), '', out)
+                index = sem + name[len(sem):]
+                if self.stage == 'geometry' and not out:
+                    self.corners(var, index, T('float', n, t.dims[:1]), '')
+                elif self.stage in ('hull', 'domain') and not (self.stage == 'domain' and out):
+                    self.control(var, T('float', n, t.dims[:1]), '', out, -1, False, index)
+                else:
+                    self.port(var, index, num('float', n), '', out)
+                if len(t.dims) > 1:
+                    at += [(var, '' if n == 1 else f'.{AXES[k]}') for k in range(n)]
+                    continue
                 at += [E(var if n == 1 else f'{var}.{AXES[k]}', num('float')) for k in range(n)]
         return E(sem, T('float', 1, (len(at),), 'num'), True, ('each', at))
 
     def system_port(self, i, name, t, out):
         if name is None or name == 'gl_PointSize':
-            raise Unsupported('built-in value')
+            raise Unsupported(f'built-in value {self.decor[i][11][0]}')
         if name.startswith('gl_TessLevel') or name == 'gl_TessCoord':
             self.system(name)
             return E(name, self.private[name])
@@ -388,17 +414,37 @@ class Dxil(Vulkan):
     def module(self):
         self.made = {a[1]: (op, a[2:]) for op, a in self.code if op in (1, 124, 128, 130, 132, 194, 196, 197, 199, 245)}
         self.bases, self.copies, self.kept = set(), {}, {}
+        entry, inside = next(a[1] for op, a in self.code if op == 15), False
+        self.halves = []
+        for op, a in self.code:
+            inside = a[1] == entry if op == 54 else inside
+            if inside and op == 57:
+                self.halves.append(a[2])
         self.bound = {a[1] for op, a in self.code if op == 59}
         self.steady = {f'in_{s}' for s, *_ in self.ins} | {'gl_FragCoord', 'gl_VertexIndex', 'gl_InstanceIndex', 'gl_FrontFacing', 'gl_GlobalInvocationID', 'gl_LocalInvocationID', 'gl_WorkGroupID', 'gl_LocalInvocationIndex'}
         super().module()
 
     def function(self, code, main):
+        name = code[0][1][1]
+        if self.stage == 'hull' and main:                            # it only calls the part for each control point and the one for the patch
+            return None
+        if self.stage == 'hull' and name in self.halves:
+            patch = self.halves.index(name)
+            head = len(self.lines)
+            self.addresses(code)
+            super().function(code, not patch)
+            if patch:
+                self.lines[head:] = [re.sub(rf'^void fn{name}\(', 'void gl_patch(', x) for x in self.lines[head:]]
+            return None
+        self.addresses(code)
+        return super().function(code, main)
+
+    def addresses(self, code):
         for op, a in code:
             if op in (65, 66) and len(a) > 4 and self.val.get(a[2]) and self.val[a[2]].t.info.keys() & {'cb', 'words'}:
                 leaf = self.linear(a[4])[0]
                 if leaf is not None:
                     self.bases.add(leaf)
-        super().function(code, main)
 
     def flow(self, at, around):
         """Statements from block `at` on. `around`: ('loop', where it ends), ('next', its last part), ('again', its first block),
@@ -624,6 +670,16 @@ class Dxil(Vulkan):
     def cast(self, e, base):
         if e.t.base == base:
             return e
+        if e.t.base in WIDE or base in WIDE:
+            t = num(base, e.t.n)
+            if 'float16_t' in (e.t.base, base):
+                return E(f'as{base.removesuffix("_t")}({e.text})', t)
+            if 'int' in e.t.base and 'int' in base:                   # of one width: only the sign is seen differently
+                return E(f'({t.text}){e.p}', t, False)
+            if e.t.n > 1:
+                raise Unsupported('bits of doubles in a vector')
+            self.helpers.add('gl_wide')
+            return E(f'gl_{"double" if base == "double" else "long"}({e.text})' if base != 'int64_t' else f'(int64_t)gl_long({e.text})', t, base != 'int64_t')
         if e.special[:1] == ('bits',):                               # only the last of several matters
             return self.cast(e.special[1], base)
         if e.special[:1] == ('items',) and base != 'uint':
@@ -644,6 +700,36 @@ class Dxil(Vulkan):
         if 'cb' in e.t.info:
             got.t.info = {**got.t.info, 'cb': e.t.info['cb']}
         return got
+
+    # ---- numbers of other widths
+    def typed(self, i):
+        op, a = self.types[i]
+        if a and a[0] == 16 and op in (21, 22) and not self.native:              # reduced precision, which the library holds in 16 bits here
+            return lowered(num('float' if op == 22 else 'int' if a[1] else 'uint'), ('mediump',))
+        if op == 21 and a[0] in (16, 64):
+            return num(f'{"" if a[1] else "u"}int{a[0]}_t')
+        if op == 22 and a[0] in (16, 64):
+            return num('double' if a[0] == 64 else 'float16_t')
+        return super().typed(i)
+
+    def sided(self, base, signed):
+        width = {'double': '64_t', 'float16_t': '16_t'}.get(base) or re.sub('^u?int', '', base) if base not in ('float', 'bool') else ''
+        return ('int' if signed else 'uint') + width
+
+    def const(self, op, t, a):
+        if op in (43, 50) and t.base in WIDE:
+            raw = a[0] | (a[1] << 32 if len(a) > 1 else 0)
+            if t.base == 'double':
+                v, = struct.unpack('<d', struct.pack('<Q', raw))
+                if v != v or v in (float('inf'), float('-inf')):
+                    return E(f'asdouble({raw & 0xffffffff}u, {raw >> 32}u)', t)
+                return E(f'{v!r}L' if '.' in repr(v) or 'e' in repr(v) else f'{v!r}.0L', t, v >= 0)
+            if t.base == 'float16_t':
+                return E(f'asfloat16((uint16_t){raw & 0xffff}u)', t)
+            if t.base.endswith('16_t'):
+                return E(f'({t.base}){sign(raw, 16) if t.base[0] == "i" else raw & 0xffff}', t, False)
+            return E(f'{raw}ull' if t.base[0] == 'u' else f'{sign(raw, 64)}ll' if raw != 1 << 63 else '(int64_t)9223372036854775808ull', t, t.base[0] == 'u' or raw >> 63 == 0)
+        return super().const(op, t, a)
 
     # ---- addresses
     def number(self, i):
@@ -706,11 +792,13 @@ class Dxil(Vulkan):
         base = self.val[a[0]]
         info = base.t.info
         if base.special[:1] == ('each',):
-            k = self.number(a[1])
+            k = self.number(a[-1])
             if k is None:
                 raise Unsupported('computed clip distance')
             e = base.special[1][k]
-            self.val[i], self.reads[i] = E(e.text, replace(e.t, info={'place': 1})), {self.root(e)}
+            if isinstance(e, tuple):                                 # of a control point or a corner
+                e = E(f'{e[0]}[{self.use(a[1]).text}]{e[1]}', num('float'))
+            self.val[i], self.reads[i] = E(e.text, replace(e.t, info={'place': 1})), {self.root(e), *self.reads.get(a[1], ())}
             return None
         if base.special[:1] == ('counter',) or not ('cb' in info or 'words' in info) or not info.get('whole'):
             return super().pointer(i, a)
@@ -718,6 +806,8 @@ class Dxil(Vulkan):
         self.use(a[2])
         v, d, f, m, o = self.linear(a[2])
         lane = a[3] if len(a) > 3 else None
+        if 'cb' in info and info['lanes'] == 1:
+            return self.lane_read(i, a[2], base)
         if 'cb' in info:
             if d != 1:
                 v, d, f, m, o = a[2], 1, 1, None, 0
@@ -775,6 +865,31 @@ class Dxil(Vulkan):
         self.reads[i] = {'memory', *self.seen}
         return None
 
+    def lane_read(self, i, at, base):
+        """A read of a constant buffer that the library addresses by single numbers."""
+        self.seen = set()
+        self.use(at)
+        v, d, f, m, o = self.linear(at)
+        lane = None
+        if v is None:
+            row, lane = str(o // 4), o % 4
+        elif d == 1 and f % 4 == 0 and o < 1 << 31:
+            e, lane = self.leaf(v, m), o % 4
+            row = (e.text if f == 4 else f'({e.p} * {f // 4})') + (f' + {o // 4}' if o // 4 else '')
+        else:
+            x = self.val[at]
+            self.seen |= self.reads.get(at, set())
+            small = ~self.zeros(at) & 0xffffffff
+            row = '0' if small < 4 else f'{x.p} >> 2u'
+        t = T('float', 4, (), 'num', {'cb': base.t.info['cb'], 'place': 1})
+        e = E(f'{base.text}[{row}]', t)
+        if lane is None:
+            e = E(f'{e.text}.xyzw[{self.val[at].text if row == "0" else f"{self.val[at].p} & 3u"}]', T('float', 1, (), 'num', t.info))
+        else:
+            e = self.swizzle(e, [lane])
+            e.t.info['place'] = 1
+        self.val[i], self.reads[i] = e, set(self.seen)
+
     def count_helper(self, name):
         text = self.resources[name].text
         kind = text[:text.index(f' {name} : ')]
@@ -829,6 +944,8 @@ class Dxil(Vulkan):
             shared, device = bits & 0x100, bits & 0x840
             name = 'AllMemoryBarrier' if bool(shared) == bool(device) else 'GroupMemoryBarrier' if shared else 'DeviceMemoryBarrier'
             return self.out(f'{name}{"WithGroupSync" if op == 224 else ""}();')
+        if op in (5364, 5365):                                       # the buffer's own type orders the pixels
+            return None
         if op == 5380:
             return self.out('discard;')
         if op in (236, 238) and self.val[a[2]].special[:1] != ('rawitem',):
@@ -841,6 +958,28 @@ class Dxil(Vulkan):
             return self.give(a[1], E('gl_FragCoord.w', num('float')), simple=True)
         if op in (213, 214):                                         # what `ddx` compiles to
             return self.give(a[1], E(f'{"ddx" if op == 213 else "ddy"}({self.use(a[2]).text})', self.typed(a[0])))
+        if op in (181, 182, 185, 187, 189, 191):
+            x, y = self.use(a[2]), self.use(a[3])
+            if op in (181, 182):
+                e = E(f'{"!" if op == 181 else ""}({x.p} < {y.p} || {x.p} > {y.p})' if x.t.n == 1 else '', num('bool'))
+                if not e.text:
+                    raise Unsupported('ordered comparison of vectors')
+                return self.give(a[1], e)
+            return self.give(a[1], E(f'!({x.p} {UNORDERED[op]} {y.p})', self.typed(a[0]), False))
+        if op in (113, 114, 115):
+            x, t = self.use(a[2]), self.typed(a[0])
+            if op != 115 and x.t.low:                                # the sign of the narrow number counts
+                x = E(f'({lowered(num("int" if op == 114 else "uint", x.t.n), ("mediump",)).text}){x.p}', num('int' if op == 114 else 'uint', x.t.n), False)
+            x = x if op == 115 else self.cast(x, self.sided(x.t.base, op == 114))
+            to = t if op == 115 else num(self.sided(t.base, op == 114), t.n)
+            return self.give(a[1], self.cast(E(f'({to.text}){x.p}', to, False), t.base))
+        if op == 80 and self.typed(a[0]).dims:
+            parts = [self.use(x) for x in a[2:]]
+            self.val[a[1]], self.reads[a[1]] = E('{}', self.typed(a[0]), True, ('list', parts)), set(self.seen)
+            return None
+        if op == 107:
+            im = self.val[a[2]]
+            return self.give(a[1], self.cast(self.sample_count(im), self.typed(a[0]).base))
         if op in (149, 150, 151, 152):
             return self.pair(op, a)
         if op == 81 and self.val[a[2]].special[:1] == ('pair',):
@@ -857,6 +996,25 @@ class Dxil(Vulkan):
         if op == 171 and self.val[a[2]].special[:1] == ('flag',) and self.number(a[3]) == 0:
             return self.give(a[1], self.val[a[2]].special[1] if self.use(a[2]) else None)
         return super().instruction(op, a)
+
+    def sample_count(self, im):
+        i = im.t.info
+        kind = f'Texture2DMS{"Array" if i["array"] else ""}<{i.get("low") or i["base"]}{"" if i.get("single") else 4}>'
+        self.helpers.add(('gl_samples', kind, f'uint gl_samples({kind} t) {{ uint w, h, {"d, " if i["array"] else ""}s; t.GetDimensions(w, h, {"d, " if i["array"] else ""}s); return s; }}'))
+        return E(f'gl_samples({im.text})', num('uint'))
+
+    def extended(self, t, what, a):
+        if what in (76, 77, 78):
+            how = {76: 'EvaluateAttributeCentroid({0})', 77: 'EvaluateAttributeAtSample({0}, {1})', 78: 'EvaluateAttributeSnapped({0}, int2(round({1} * 16.0)))'}[what]
+            return E(how.format(a[0].text, *(x.p for x in a[1:])), t)
+        if what == 59:
+            return E(f'asdouble({a[0].p}.x, {a[0].p}.y)', t)
+        if what == 60:
+            self.helpers.add('gl_wide')
+            return E(f'uint2((uint)gl_long({a[0].text}), (uint)(gl_long({a[0].text}) >> 32))', t)
+        if what == 50 and t.base == 'double':
+            return E(f'fma({", ".join(x.text for x in a)})', t)
+        return super().extended(t, what, a)
 
     def pair(self, op, a):
         """An operation with two results: the low word, and the carry or the high word."""
@@ -915,11 +1073,18 @@ class Dxil(Vulkan):
 
     def finish(self, links=None):
         import rebuild
+        if self.stage == 'domain':
+            self.points = self.input_points()
         text = super().finish(links)
         text = re.sub(r'gl_FragCoord = float4\((i\.m\d+)\.xyz, 1\.0 / \1\.w\);', r'gl_FragCoord = \1;', text)
         named, _ = naming.name_program(rebuild.plain_loops(text), self.params)
         return rebuild.plain_buffers(named)
 
     @property
-    def sm6(self):
-        return any(SM6.search(x) for x in self.lines)
+    def needs(self):
+        """The features only Unity's newer compiler (DXC) has that the program uses, as `#pragma require` names them."""
+        text = '\n'.join([*self.lines, *(f'{t.text} {n}' for n, t in self.private.items())])
+        found = {need for need, words in NEEDS.items() if re.search(rf'\b(?:{words})', text)}
+        if self.stage == 'compute' and re.search(r'\.(?:Sample|SampleBias|SampleCmp|CalculateLevelOfDetail\w*)\(|\bdd[xy]\w*\(', text):
+            raise Unsupported("gradients in a compute program (shader model 6.6), which Unity's compiler cannot be asked for")
+        return found
