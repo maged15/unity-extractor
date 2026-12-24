@@ -224,6 +224,8 @@ def shader(r, sf, pid, f):
                 r.notes['shader that only OpenGL draws in full: a depth use was not recognised'].append(f"{tree['m_ParsedForm']['m_Name']}: {'; '.join(entry['depth_not_recognised'])}")
             if entry.get('precision_widened'):
                 r.notes[WIDENED].append(tree['m_ParsedForm']['m_Name'])
+            if entry.get('sampler_states_lost'):
+                r.notes['shader that other graphics APIs may draw differently: the shipped OpenGL code names no sampler states'].append(tree['m_ParsedForm']['m_Name'])
             if entry.get('fixed_texture_direction'):
                 r.notes['shader that other graphics APIs may draw upside down: the compiler fixed which way textures run'].append(f"{tree['m_ParsedForm']['m_Name']}: {', '.join(entry['fixed_texture_direction'])}")
             if entry.get('reversed_depth_only'):

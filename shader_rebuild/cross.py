@@ -145,6 +145,26 @@ def number_type(word):
     return None
 
 
+def sampled_twice(hlsl):
+    """Whether a block samples a texture twice in the same way. A compiler keeps one of two such calls unless their sampler
+    states differ, and OpenGL code names no sampler states: the recovered program takes the texture's own for both."""
+    seen = {}                                                   # the right side of a sampling statement -> the names it reads
+    for line in hlsl.split('\n'):
+        m = re.fullmatch(r'\s*(\w+)(?:\.[xyzw]+)? = (.*);', line)
+        if not m:
+            seen.clear()                                        # the end of a block, or a statement that is not followed
+            continue
+        call = re.search(r'\.(Sample|Gather)\w*\(', m[2])
+        if call and m[2] in seen:
+            return True
+        seen = {k: v for k, v in seen.items() if m[1] not in v}
+        if call:
+            read = set(re.findall(r'(?<![\w.])[A-Za-z_]\w*', m[2]))
+            if m[1] not in read:
+                seen[m[2]] = read
+    return False
+
+
 # ---- preprocessor -------------------------------------------------------------------------------
 def section(text, name):
     """The part of an OpenGL program between `#ifdef NAME` and its `#endif`, or None."""

@@ -763,6 +763,16 @@ class SampledPrecision(unittest.TestCase):
         self.assertEqual(spirv.Vulkan.fit(None, low, low.t), 'a')
 
 
+class SamplerStates(unittest.TestCase):
+    def test_two_equal_samples_in_a_block_tell_of_two_states(self):
+        sample = 'a = _MainTex.Sample(sampler_MainTex, uv);'
+        other = sample.replace('a =', 'b =')
+        self.assertTrue(cross.sampled_twice(f'{sample}\n\t{other}'))
+        for between in ('uv = uv * 2.0;', '}', 'else'):
+            self.assertFalse(cross.sampled_twice(f'{sample}\n{between}\n{other}'), between)
+        self.assertFalse(cross.sampled_twice('uv = _MainTex.Sample(sampler_MainTex, uv);\nb = _MainTex.Sample(sampler_MainTex, uv);'))
+
+
 class TextureDirection(unittest.TestCase):
     def test_a_folded_grab_position_is_named_from_either_side(self):
         direct3d = 'void vert(out float4 _o0xyzw : SV_POSITION0)\n{\n    o0 = r0_2;\n    r1 = r0_2.xwy * float3(0.5, 0.5, -0.5);\n}'

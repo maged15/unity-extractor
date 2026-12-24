@@ -340,7 +340,12 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
             lines.insert(2, f'\t// Made for a reversed depth buffer. OpenGL and OpenGL ES draw it differently: it uses {", ".join(uses)}.')
             whitelist['reversed_depth_only'] = uses
     if any(getattr(v.program, 'widened', False) for plan in plans.values() if plan is not None for vs in plan.stages.values() for v in vs):
+        lines.insert(2, '\t// Not all reduced precision comes back: some values that the shipped code takes as reduced are computed at full precision.')
         whitelist['precision_widened'] = True
+    if platform in (us.GLCORE, us.GLES3, us.GLES2) and any(map(cross.sampled_twice, files.values())):
+        lines.insert(2, '\t// Direct3D, Vulkan and Metal may draw this differently: the shipped OpenGL code names no sampler states, and it samples a\n'
+                        '\t// texture twice in the same way, as only two different states would. Both take the state of the texture here.')
+        whitelist['sampler_states_lost'] = True
     turned = sorted(set().union(*(gl_depth.fixed_direction(x, platform in (us.GLCORE, us.GLES3, us.GLES2)) for x in files.values())))
     if turned:
         other = 'Direct3D, Vulkan and Metal' if platform in (us.GLCORE, us.GLES3, us.GLES2) else 'OpenGL and OpenGL ES'
