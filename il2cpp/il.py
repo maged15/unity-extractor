@@ -153,7 +153,7 @@ class Writer:
             for e in t[1:2]:
                 if t[0] in ('if', 'switch', 'return', 'throw') and isinstance(e, E):
                     use(e, b)
-        self.phis = collections.defaultdict(list)
+        self.phis, harmless = collections.defaultdict(list), collections.Counter()
         while todo:
             e, b = todo.pop()
             here = e.block if e.block is not None else b
@@ -167,6 +167,12 @@ class Writer:
                 continue
             for v in self.parts(e):
                 use(v, here)
+            if e.op == 'cmp' and e.a[0] in ('feq', 'fne'):
+                x, y = (mc.as_float(v) for v in e.a[1:])
+                harmless[id(x)] += y.op == 'fconst' and y.a != 0         # neither 0 nor NaN is that
+        for e in self.need.values():
+            if e.op == 'math' and e.a[0] == '%1' and self.uses[id(e)] != harmless[id(e)]:
+                raise Unknown('the part behind the point, of what may be an endless number')
         self.enclose()
 
     def demands(self):
@@ -1152,9 +1158,9 @@ class Writer:
         elif op == 'math':
             for v in a[1:]:
                 self.push(v)
-                if e.w == 32 and a[0] != '%':
+                if e.w == 32 and a[0][0] != '%':
                     self.op(0x6c)
-            if a[0] == '%':
+            if a[0][0] == '%':
                 return self.op(0x5d)
             self.token(0x28, self.asm.member(self.asm.named('System.Math'), a[0], bytes([0, len(a) - 1, 0x0d]) + b'\x0d' * (len(a) - 1)))
             if e.w == 32:
@@ -1509,6 +1515,11 @@ class Writer:
                 self.token(0x28, self.asm.member(self.asm.token(owner), name, bytes([0 if static else 0x20, int(static)]) + self.asm.sig(back) + (self.asm.sig(ts[0]) if static else b'')))
                 n = self.home.get(id(e))
                 return self.stloc(n) if n is not None else self.op(0x26)
+            if owner.name == 'System.Math' and self.m.string(d.name) == 'ThrowMinMaxException' and len(args) == 2 and self.m.image_of[owner.index] is not self.m.image_of[self.x.d.declaring]:
+                for v in (args[0], *args):                                    # only Math.Clamp calls it, where min > max: with those two it ends in the same exception
+                    self.push_as(v, ts[0])
+                self.token(0x28, self.asm.member(self.asm.token(owner), 'Clamp', b'\x00\x03' + 4 * self.asm.sig(own[0])))
+                return self.op(0x26)
             if self.m.string(d.name) == 'IsEqualUsingDot' and len(args) == 2:
                 for v in args:
                     self.push_as(v, owner)

@@ -1328,7 +1328,11 @@ class Lifter:
             if kind == 'whole' and b.loop is not None and not ways and (b.index, v, 'through') not in self.banned and not self.hints.setdefault((b.index, v), {}).get('through'):
                 self.hints[(b.index, v)]['through'] = True                # it goes around the loop unchanged: from the next pass on it is known from the start
                 self.changed = True
-            t = e.a.t
+            t, half = e.a.t, vals[0]
+            if (kind == 'whole' and b.loop is not None and not ways and half.op in ('lo', 'hi') and real(half.a[0]).f and (b.index, v, 'through') in self.banned
+                    and (b.index, v, 'pair') not in self.banned and not self.hints.setdefault((b.index, v), {}).get('pair')):
+                self.hints[(b.index, v)].update(pair=True, f=True)        # half of a double goes in, and the pass did not get to what comes around: most likely the same
+                self.changed = True
             if kind == 'whole' and b.loop is not None and not ways and e.w == 64 and t is not None and self.s.reference(t) and (b.index, v, 'guess') not in self.banned and not self.hints.setdefault((b.index, v), {}).get('guess'):
                 self.hints[(b.index, v)]['guess'] = t                     # or the pass did not get to the end of the loop: most likely the same kind of thing
                 self.changed = True
@@ -2878,6 +2882,8 @@ class Lifter:
                 return self.runtime(role, target.a)
             if not rows and self.r.name(target.a) in MATH:
                 return self.mathematics(self.r.name(target.a))
+            if self.r.name(target.a) in ('modf', 'modff') and all(self.m.string(self.m.methods[q[0]].name) == 'ModF' for q in rows):
+                return self.two_parts(self.r.name(target.a) == 'modff')
             if not rows:
                 k = self.named()
                 if k:
@@ -2967,6 +2973,19 @@ class Lifter:
         e.block, e.seq = self.b, self.seq
         self.clobber()
         self.write(('x', self.conv.vecs[0], 0), e)
+
+    def two_parts(self, single):
+        """`modf` of the C library: what is behind the point comes back, what is before it goes to an address. The runtime
+        rounds with it. An endless number leaves 0 there but NaN with `x % 1`, so il.py takes the first only where that
+        makes no difference."""
+        r, to, w = self.conv.vecs[0], real(self.get(self.conv.ints[self.conv.stack == 'rsp' and self.p.l.windows])), 32 if single else 64
+        x = as_float(self.get(f'{r}.0') if single else join(self.get(f'{r}.0'), self.get(f'{r}.1')))
+        rows = E('math', ('Truncate', x), w, True), E('math', ('%1', x, E('fconst', 1.0, w, True)), w, True)
+        for e in rows:
+            e.block, e.seq = self.b, self.seq
+        self.clobber()
+        self.store(to, rows[0], w // 8)
+        self.write(('x', r, 0), rows[1])
 
     def methods_of(self, t):
         if t.kind == 'prim':
@@ -3076,6 +3095,8 @@ class Lifter:
         if owner.name == 'UnityEngine.Quaternion' and self.m.image_of[owner.index] is not self.m.image_of[self.d.declaring]:
             k, args = self.degrees(k, name, args)
         first = real(args[0]) if args else None
+        if name == '.ctor' and first.op == 'phi' and all(real(v).op == 'new' for _, v in first.a['args']):           # several ways that make an object share the call
+            self.by_ways([(first, 0)], 'a constructor shared by several objects', True)
         if name == '.ctor' and first.op == 'new' and not first.a[1:]:
             if self.s.regular(owner) == self.s.regular(first.t) or owner.index == first.t.index >= 0:
                 e = self.emit(E('newobj', (k, owner, tuple(args[1:])), 64, False, first.t))
@@ -3950,6 +3971,10 @@ class Lifter:
         on_it = lambda q: q.a[0] == 'obj' and real(q.a[1]).op == 'param' and real(q.a[1]).a == 0
         final = {q.a[3]: q for q in body if q.op == 'store' and on_it(q)}
         stmts = [q for _, q in self.onwards(b)]
+        inner = self.opened(e, k, body, stmts) if e.op != 'param' else None         # the base constructor's call here, taken apart as it is in there
+        if inner:
+            i = stmts.index(inner[0])
+            stmts[i:i + 1] = inner[1]
         place = {id(q): i for i, q in enumerate(stmts)}
         start = at = stmts.index(e) + 1 if e.op != 'param' else 0
         mine = {}
@@ -4075,7 +4100,54 @@ class Lifter:
                 return None                                             # something else happens between a value it reads and its end
             if any(q not in used and q.op not in ('load', 'begin') and self.mentions(q, e) and not (q.op == 'store' and real(q.a[1]) is e) for q in stmts[start:stop]):
                 return None
+        if inner:
+            if not all(any(q is u for u in used) for q in inner[1]):
+                return None                                             # the base constructor does something that this one does not
+            used = [u for u in used if not any(u is q for q in inner[1])] + [inner[0]]
         return [bound[i + 1] for i in range(n)], used
+
+    def opened(self, e, k, body, stmts):
+        """(call of a base constructor in this method, what that one does) if the constructor looked at has the call of that one folded in."""
+        call = next((q for q in stmts if q.op == 'begin' and len(q.a) > 1 and real(q.a[0]) is e), None)
+        ends = {q.a[0] for q in body if q.op == 'call' and q.a[3] and real(q.a[3][0]).op == 'param' and real(q.a[3][0]).a == 0}
+        if call is None or call.a[1] in ends:
+            return None
+        rows = [call]
+        for _ in range(4):
+            last = next((q for q in rows if q.op == 'begin'), None)
+            if last is None or last.a[1] in ends:
+                break
+            _, up, owner, own, args = last.a
+            does = self.contents(up)
+            if does is None or owner.args or own:
+                return None
+
+            def put(x):
+                if isinstance(x, tuple):
+                    return tuple(put(y) for y in x)
+                if not isinstance(x, E):
+                    return x
+                x = real(x)
+                if x.op == 'param':
+                    return e if x.a == 0 else args[x.a - 1]
+                if x.op in ('phi', 'load') or isinstance(x.a, tuple) and any(isinstance(y, (E, tuple)) for y in x.a):
+                    raise LookupError
+                return x
+            made = []
+            try:
+                for q in does:
+                    if q.op == 'store' and q.a[0] == 'obj' and real(q.a[1]).op == 'param' and real(q.a[1]).a == 0:
+                        made.append(E('store', put(q.a), q.w, q.f, q.t))
+                    elif q.op == 'call' and q.a[3] and real(q.a[3][0]).op == 'param' and real(q.a[3][0]).a == 0 and self.m.string(self.m.methods[q.a[0]].name) == '.ctor':
+                        if q.a[1].name != 'System.Object':
+                            made.append(E('begin', (e, q.a[0], q.a[1], q.a[2], put(q.a[3][1:])), 0))
+                    else:
+                        return None
+            except LookupError:
+                return None
+            i = rows.index(last)
+            rows[i:i + 1] = made
+        return (call, rows) if rows != [call] else None
 
     def whole_of(self, t, rows):
         """Like build, for values that are there already."""

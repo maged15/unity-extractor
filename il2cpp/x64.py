@@ -747,8 +747,21 @@ class X64(Lifter):
 
     def double(self, text):
         if vector(text):
-            return as_float(join(self.get(f'{text}.0'), self.get(f'{text}.1')))
+            a, b = self.get(f'{text}.0'), self.get(f'{text}.1')
+            whole = join(a, b)
+            if whole.op == 'cat':
+                self.halves(real(a), real(b))
+            return as_float(whole)
         return as_float(self.fetch(self.address(text), 8))
+
+    def halves(self, a, b):
+        """Two values that go around a loop and are read as one double: from the next pass on they are one."""
+        if not all(x.op == 'phi' and x.w == 32 and x.a['kind'] == 'whole' and x.a.get('at') for x in (a, b)) or a.block is not b.block or a.block.loop is None:
+            return
+        for x in (a, b):
+            if (*x.a['at'], 'pair') not in self.banned and not self.hints.setdefault(x.a['at'], {}).get('pair'):
+                self.hints[x.a['at']].update(pair=True, f=True)
+                self.changed = True
 
     def set_lanes(self, r, rows):
         for i, v in enumerate(rows):
@@ -1424,8 +1437,23 @@ class X64(Lifter):
                 else:
                     for j in (i, i + 1):
                         out[j] = self.lane(op, x[j], y[j])
+                    pair = self.chosen_double(out[i], out[i + 1]) if op == 'or' else None
+                    if pair is not None:
+                        self.stamp(pair)
+                        out[i], out[i + 1] = low(pair), high(pair)
             self.set_lanes(d, out)
         return do
+
+    @staticmethod
+    def chosen_double(lo, hi):
+        """One of two doubles, taken by a comparison without a jump: both halves were taken the same way."""
+        lo, hi = real(lo), real(hi)
+        if not lo.op == hi.op == 'select' or not same(lo.a[0], hi.a[0]):
+            return None
+        rows = [join(p, q) for p, q in zip(lo.a[1:], hi.a[1:])]
+        if not any(v.f for v in rows) or not all(v.f or v.op == 'const' for v in rows):
+            return None
+        return select(lo.a[0], *map(as_float, rows))
 
     @staticmethod
     def sign(op, v, lo, hi):
