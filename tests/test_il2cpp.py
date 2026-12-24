@@ -12,7 +12,8 @@ import metadata  # noqa: E402
 import native  # noqa: E402
 import program  # noqa: E402
 import x64  # noqa: E402
-from machine import E, Block, binary, const  # noqa: E402
+import machine as mc  # noqa: E402
+from machine import E, Block, binary, const, zx  # noqa: E402
 from program import prim  # noqa: E402
 from shapes import BYTES, Shapes, Type, Unknown  # noqa: E402
 
@@ -743,6 +744,128 @@ class Checked(unittest.TestCase):
 prim_bool = program.prim('bool')
 
 
+class SmallNumbers(unittest.TestCase):
+    """One operand times al, and a place on the stack that holds something wider than the struct that had it."""
+    def test_a_byte_times_a_byte_is_in_ax(self):
+        for op, first, expected in (('do_mul', 200, 200 * 3), ('do_imul', 0xfe, (-2 * 3) & 0xffff)):
+            x = object.__new__(x64.X64)
+            x.b, x.seq = Block(0), 0
+            x.b.defs = {'rax': const(0x550000 | first, 64), 'rcx': const(3, 64), 'rdx': const(7, 64), 'flags': None}
+            put = {}
+            x.put = put.__setitem__
+            getattr(x, op)('cl')
+            self.assertEqual({r: v.a for r, v in put.items()}, {'ax': expected})
+
+    def lifter(self):
+        x = object.__new__(lift.Lifter)
+        byte = prim('byte')
+        x.s = SimpleNamespace(measure=lambda t: (8, 4), leaves=lambda t: [(0, 1, (('f', t),), byte), (4, 4, (('hid', t),), prim('int'))])
+        x.out, x.left = [], []
+        x.emit, x.join_stores, x.typed = x.out.append, lambda: None, lambda v, t: v
+        x.leave_home = x.left.append
+        return x
+
+    def test_a_wider_number_is_another_use_of_the_place(self):
+        x = self.lifter()
+        x.home_store((16, None, 0), 16, const(5002, 32), 4)
+        self.assertEqual(x.left, [16])
+
+    def test_what_fits_the_field_is_written_to_it(self):
+        x = self.lifter()
+        x.home_store((16, None, 0), 16, zx(E('load', ('obj', None, None, ()), 8), 32), 4)
+        x.home_store((16, None, 0), 16, const(200, 32), 4)
+        self.assertEqual((x.left, len(x.out)), ([], 2))
+
+    def test_padding_that_a_copy_leaves_empty_is_no_other_use(self):
+        x = self.lifter()
+        x.home_store((16, None, 0), 16, E('cat', (zx(E('load', ('obj', None, None, ()), 8), 32), E('load', ('obj', None, None, ('hid',)), 32)), 64), 8)
+        self.assertEqual((x.left, len(x.out)), ([], 2))
+
+    def test_a_copy_may_carry_what_lay_behind_the_last_field(self):
+        x = self.lifter()
+        x.s.leaves = lambda t: [(0, 4, (('f', t),), prim('int'))]
+        x.home_store((16, None, 0), 16, E('cat', (E('load', ('obj', None, None, ()), 32), E('load', ('obj', None, None, ('p',)), 32)), 64), 8)
+        self.assertEqual((x.left, len(x.out)), ([], 1))
+
+    def test_a_place_is_used_again_only_behind_the_point_where_it_was(self):
+        """The blocks of another way may come later in the order, and there the struct still lives."""
+        x = object.__new__(lift.Lifter)
+        a, reused, other, after = (Block(n) for n in range(4))
+        a.next, reused.next, other.next = [reused, other], [after], []
+        x.step_no = 0
+        for x.b, expected in ((a, False), (other, False), (after, True)):
+            self.assertEqual(x.follows((reused, 2)), expected)
+        x.b = reused
+        self.assertFalse(x.follows((reused, 2)))
+        x.step_no = 2
+        self.assertTrue(x.follows((reused, 2)))
+
+
+class HiddenBesideOpen(unittest.TestCase):
+    def test_open_fields_go_with_the_hidden_one_beside_them(self):
+        """A value made for the hidden field alone would be written over the other fields of the struct."""
+        w = object.__new__(il.Writer)
+        w.reach = lambda f: f != 'hid'
+        w.x = SimpleNamespace(build=lambda t, rows: rows, type_of_path=lambda t, p: None)
+        rows = [((('g', 'S'), ('f', 'F')), 1), ((('g', 'S'), ('hid', 'F')), 2), ((('w', 'S'),), 3)]
+        self.assertEqual(w.gathered(None, rows), [((('g', 'S'),), [((('f', 'F'),), 1), ((('hid', 'F'),), 2)]), ((('w', 'S'),), 3)])
+
+
+class HandlersInHandlers(unittest.TestCase):
+    """A catch block stands behind what C++ calls the handler; the try block around it covers code only reached from there."""
+    def enclosed(self):
+        code = {0: ('nop', ''), 10: ('call', '0x100'), 11: ('jmp', ''), 20: ('nop', ''), 30: ('call', '0x200'), 40: ('call', '0x300'), 50: ('ret', ''), 60: ('ret', '')}
+        ways = {0: [10], 10: [50], 20: [30], 30: [40], 40: [], 50: [], 60: []}
+        inner, outer = guards.Try([20]), guards.Try([60])
+        chains = {10: (inner,), 30: (), 40: (outer,)}
+        blocks = {at: Block(at) for at in ways}
+        for at, b in blocks.items():
+            b.code, b.end = [(c, 1, *code[c]) for c in sorted(code) if at <= c < at + 10], ('ret',) if not ways[at] else ('jump', ways[at][0])
+            b.next = [blocks[k] for k in ways[at]]
+        x = object.__new__(x64.X64)
+        x.trys = []
+        x.guard = SimpleNamespace(tries=[inner, outer], parts={0: None}, chain=lambda pc: chains.get(pc), begins=lambda c, a, i: a)
+        x.r = SimpleNamespace(name=lambda a: {0x200: '__cxa_end_catch'}.get(a), what=lambda a: {0x300: 'raise'}.get(a))
+        x.only_throws = lambda b: b.at == 40
+        x.enclose(lambda: blocks, blocks, set(blocks), 0)
+        return x, blocks, inner, outer
+
+    def test_the_outer_one_is_built_around_the_rethrow(self):
+        """The raise is a way out of its own, which the outer handler has to get; ending a catch raises nothing."""
+        x, blocks, inner, outer = self.enclosed()
+        self.assertEqual(x.trys, [inner, outer])
+        self.assertIn(blocks[40], outer.body)
+
+
+class CheckedBeforeTheTryBlock(unittest.TestCase):
+    """The compiler checks a reference ahead of the try block and jumps into its handler when it is null."""
+    def writer(self, effect=()):
+        a, begin, first, hand = (Block(n) for n in range(4))
+        a.term, begin.term, begin.kind, first.term, hand.term = ('jump', begin), ('try', first, hand), ('try', None), ('return', None), ('return', None)
+        first.stmts = list(effect)
+        w = object.__new__(il.Writer)
+        w.blocks = [a, begin, first, hand]
+        w.x = SimpleNamespace(targets=lambda q: lift.Lifter.targets(None, q))
+        t = SimpleNamespace(body={first})
+        a.within = (t,)
+        return w, a, first
+
+    def test_it_is_written_at_the_start_of_the_try_block(self):
+        w, a, first = self.writer()
+        self.assertIs(w.under(a), first)
+
+    def test_without_try_blocks_it_stays(self):
+        w, a, first = self.writer()
+        a.within = ()
+        self.assertIs(w.under(a), a)
+
+    def test_it_is_refused_where_there_is_no_such_place(self):
+        w, a, first = self.writer()
+        a.term = ('if', const(1, 1), w.blocks[1], w.blocks[3])
+        with self.assertRaises(Unknown):
+            w.under(a)
+
+
 if __name__ == '__main__':
     unittest.main()
 
@@ -923,19 +1046,24 @@ class Lent(unittest.TestCase):
 
 class Vacated(unittest.TestCase):
     """A place on the stack that held a variable and now holds something else."""
-    def spilled(self, vacated):
+    def spilled(self, vacated, here=None):
         x, t = x64.X64.__new__(x64.X64), SimpleNamespace(index=1)
         x.s = SimpleNamespace(struct=lambda t: True, measure=lambda t: (16, 8), leaves=lambda t: [])
         x.homes, x.housed, x.vacated, x.vars = {-48: t}, {-48: (t, 0)}, vacated, [t]
         x.homeless, x.wanted, x.trys, x.lent = set(), set(), [], []
-        x.b, x.step_no = SimpleNamespace(index=1), 0
+        x.b, x.step_no = here or Block(1), 0
+        x.b.index = 1
         return x.spill(-48, t)
 
     def test_the_variable_itself(self):
         self.assertEqual(self.spilled({}), 0)
 
+    def test_a_use_on_another_way_does_not_count(self):
+        self.assertEqual(self.spilled({-48: [(Block(5), 0)]}), 0)
+
     def test_not_once_it_has_another_use(self):
-        self.assertEqual(self.spilled({-48: (0, 3)}), 1)
+        b = Block(5)
+        self.assertEqual(self.spilled({-48: [(b, 0)]}, b), 1)
 
 
 class Accessors(unittest.TestCase):

@@ -290,7 +290,8 @@ class X64(Lifter):
     def enclose(self, cut, blocks, heads, a):
         """Put the try blocks into the control flow: a block before each, which goes on to its code and to its handler."""
         guard = self.guard
-        calls = lambda b: [i for i, c in enumerate(b.code) if c[2] == 'call' and guard.chain(c[0]) is not None]
+        quiet = {guards.CATCH, *guards.DONE}                               # they raise nothing, whatever the tables list
+        calls = lambda b: [i for i, c in enumerate(b.code) if c[2] == 'call' and guard.chain(c[0]) is not None and not (c[3].startswith('0x') and self.r.name(int(c[3], 16)) in quiet)]
 
         def checked():
             """{block: the try blocks around the check that comes just before it}: what it reads was checked there, and in C# only the read itself is there."""
@@ -343,8 +344,8 @@ class X64(Lifter):
         first, chains, checks = checked(), {}, set()
         for b in blocks.values():
             rows = calls(b)
-            if self.only_throws(b):
-                checks.add(b)
+            if self.only_throws(b) and not (rows and guard.chain(b.code[rows[-1]][0]) and self.raises_itself(b.code[rows[-1]])):
+                checks.add(b)                                            # one of the runtime's own errors: raised by the read or call that repeats it
             elif rows:
                 chains[b] = guard.chain(b.code[rows[0]][0])
             elif b in first and any('[' in c[3] and '[rsp' not in c[3] and '[rip' not in c[3] for c in b.code):
@@ -355,31 +356,39 @@ class X64(Lifter):
                 n.code, n.end, n.next, n.part = b.code, b.end, list(b.next), b.part
                 q.next = [n if x is b else x for x in q.next]
                 blocks[b.at, q.at] = n
-        start, rows = blocks[a], []
-        for t in guard.tries:
+        start, left = blocks[a], list(guard.tries)
+        for t in left:
             t.entries_at = [blocks[e] for e in dict.fromkeys(t.entries)]
-            got = guards.region(t, {b for b, c in chains.items() if c and t in c}, start, blocks, {}, [])
-            if got:
-                rows.append((len(got[1]), t))
         depth = lambda t: 0 if t.up is None else 1 + depth(t.up)
-        for _, t in sorted(rows, key=lambda r: (-depth(r[1]), r[0])):
-            wanted = {b for b, c in chains.items() if c and t in c} | {u.begin for u in self.trys if u.up is t}
-            t.first, t.body = guards.region(t, wanted, start, blocks, chains, self.trys)
-            t.begin, t.hand = Block(t.first.at), Block(t.first.at)
-            t.begin.kind, t.hand.kind = ('try', t), ('hand', t)
-            t.begin.end = t.hand.end = ('kind',)
-            t.hand.next = [blocks[e] for e in dict.fromkeys(t.entries)]
-            for b in blocks.values():
-                if b not in t.body:
-                    b.next = [t.begin if n is t.first else n for n in b.next]
-            t.begin.next = [t.first, t.hand]
-            blocks['try', len(self.trys)], blocks['hand', len(self.trys)] = t.begin, t.hand
-            for u in self.trys:
-                if t.first is u.begin or t.begin in u.body:
-                    u.up = u.up or t
-            if start is t.first:
-                start = t.begin
-            self.trys.append(t)
+        while left:                                                        # a try block around code of a handler shows once that is wired up
+            rows = []
+            for t in left:
+                got = guards.region(t, {b for b, c in chains.items() if c and t in c}, start, blocks, {}, [])
+                if got:
+                    rows.append((len(got[1]), t))
+            if not rows:
+                break
+            for _, t in sorted(rows, key=lambda r: (-depth(r[1]), r[0])):
+                left.remove(t)
+                wanted = {b for b, c in chains.items() if c and t in c} | {u.begin for u in self.trys if u.up is t}
+                t.first, t.body = guards.region(t, wanted, start, blocks, chains, self.trys)
+                t.begin, t.hand = Block(t.first.at), Block(t.first.at)
+                t.begin.kind, t.hand.kind = ('try', t), ('hand', t)
+                t.begin.end = t.hand.end = ('kind',)
+                t.hand.next = [blocks[e] for e in dict.fromkeys(t.entries)]
+                for b in blocks.values():
+                    if b not in t.body:
+                        b.next = [t.begin if n is t.first else n for n in b.next]
+                t.begin.next = [t.first, t.hand]
+                blocks['try', len(self.trys)], blocks['hand', len(self.trys)] = t.begin, t.hand
+                for u in self.trys:
+                    if t.first is u.begin or t.begin in u.body:
+                        u.up = u.up or t
+                if start is t.first:
+                    start = t.begin
+                self.trys.append(t)
+        if any(c and t in c for t in left for c in chains.values()):
+            raise Unknown('a try block that cannot be placed')
         ways, inside = collections.Counter(n for b in blocks.values() for n in b.next), {}
         for t in self.trys:
             for b in t.body:
@@ -1058,8 +1067,13 @@ class X64(Lifter):
 
     def wide(self, ext, s):
         x = as_int(self.value(s))
-        y = as_int(self.reg({64: 'rax', 32: 'eax'}.get(x.w) or 'ah'))
-        if x.w == 32:
+        y = as_int(self.reg({64: 'rax', 32: 'eax', 16: 'ax', 8: 'al'}[x.w]))
+        if x.w < 32:                                                  # the answer is in ax, or in dx and ax
+            r = binary('mul', (sx if ext == 'sx' else zx)(y, 32), (sx if ext == 'sx' else zx)(x, 32))
+            self.put('ax', tr(r, 16))
+            if x.w == 16:
+                self.put('dx', tr(binary('shr', r, const(16, 8)), 16))
+        elif x.w == 32:
             r = binary('mul', (sx if ext == 'sx' else zx)(y, 64), (sx if ext == 'sx' else zx)(x, 64))
             self.put('eax', tr(r, 32))
             self.put('edx', tr(binary('shr', r, const(32, 8)), 32))

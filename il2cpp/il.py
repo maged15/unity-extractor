@@ -249,6 +249,8 @@ class Writer:
                         if row[0] in same:
                             same = same | {row[1]}
                     elif not same.isdisjoint(row[which]):
+                        if not all(n in t.body for t in within):
+                            return False                  # the use lies outside the try block: its error would get past the handler
                         break
                     elif row[2]:
                         return False
@@ -275,8 +277,20 @@ class Writer:
                     v = None
             if v is None or not repeated(b, v, which):
                 e = E('check', (c, error), 0)
-                e.block = b
-                b.stmts.append(e)
+                at = self.under(b)
+                e.block = at
+                at.stmts.insert(len(at.stmts) if at is b else 0, e)
+
+    def under(self, b):
+        """Where to write the check at the end of a block: within the try blocks its error is raised in, which may begin only behind it."""
+        n, passed = b, set()
+        while not all(n in t.body for t in b.within):
+            ways = self.x.targets(n)[:1 if n.term[0] == 'try' else None]
+            if len(ways) != 1 or n in passed or n is not b and any(q.op in EFFECTS for q in n.stmts) or sum(ways[0] in self.x.targets(q) for q in self.blocks) != 1:
+                raise Unknown('a check that a handler has to see cannot be put where it sees it')
+            passed.add(n)
+            n = ways[0]
+        return n
 
     def parts(self, e):
         """The values a value is made of."""
@@ -1361,10 +1375,14 @@ class Writer:
 
     def gathered(self, t, rows):
         """Parts below a field this method cannot name, as one value of that field."""
-        out, groups = [], {}
-        for path, v in rows:
+        out, groups, heads = [], {}, set()
+        for path, _ in rows:
             i = next((max(i, 1) for i, (f, _) in enumerate(path) if not self.reach(f)), len(path))
-            if i >= len(path):
+            if i < len(path):
+                heads.add(path[:i])
+        for path, v in rows:                        # its open siblings go along: that value is written over all of the field
+            i = next((i for i in range(1, len(path)) if path[:i] in heads), None)
+            if i is None:
                 out.append((path, v))
             else:
                 if path[:i] not in groups:

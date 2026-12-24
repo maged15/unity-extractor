@@ -740,6 +740,10 @@ class Lifter:
                 if pc not in shown and op in ('call', 'bl', 'jmp', 'b') and to.startswith('0x') and int(to, 16) not in own and self.passes_on(int(to, 16)) and not self.only_throws(b) and not self.none_waits(b):
                     raise Unknown('a way that passes an exception on is lost')
 
+    def raises_itself(self, c):
+        """True for a `throw` or a passing on: a way out of its own, which the handlers around it have to get."""
+        return c[2] in ('call', 'jmp') and c[3].startswith('0x') and self.passes_on(int(c[3], 16))
+
     def none_waits(self, b):
         """True for passing on what a finally block was told to, in a method that has no try block: the C++ compiler
         saw that the block in front of it cannot raise and took it out, but not the question behind the finally block."""
@@ -2161,13 +2165,28 @@ class Lifter:
     # ---- stack -----------------------------------------------------------------------------------
     def home(self, off, n):
         """(start, type, variable) of the struct variable that some bytes of the stack belong to."""
-        return next(((o, t, v) for o, (t, v) in self.housed.items() if off < o + self.s.measure(t)[0] and o < off + n and not (o in self.vacated and (self.b.index, self.step_no) >= self.vacated[o])), None)
+        return next(((o, t, v) for o, (t, v) in self.housed.items() if off < o + self.s.measure(t)[0] and o < off + n and not any(map(self.follows, self.vacated.get(o, ())))), None)
+
+    def follows(self, place):
+        """True where the code now stepped through can only be reached after a point, or is after it: not by the order of the blocks."""
+        b, step = place
+        if self.b is b:
+            return self.step_no >= step
+        seen, todo = set(), [b]
+        while todo:
+            for q in todo.pop().next:
+                if q is self.b:
+                    return True
+                if q not in seen:
+                    seen.add(q)
+                    todo.append(q)
+        return False
 
     def vacate(self, off):
         """From here on the place holds something else: compilers use a place again once its variable is done with."""
         if any(b.loop and self.b in b.loop for b in self.blocks):
             return self.leave_home(off)
-        self.vacated[off] = self.b.index, self.step_no
+        self.vacated.setdefault(off, []).append((self.b, self.step_no))
         self.changed = True
         raise Unknown('a place on the stack with two uses')
 
@@ -2236,6 +2255,9 @@ class Lifter:
             for k in (0, 4):
                 self.stack_store(off + k, self.slice(v, k, 4, 8), 4)
             return
+        leaves = self.s.leaves(t)
+        if at >= 0 and self.cut_off(leaves, at, v, n):
+            self.leave_home(o)                  # something wider than the field: the struct would cut it off, so this is another use
         for a, m, path, x in self.s.leaves(t):
             if a >= at + n or a + m <= at:
                 continue
@@ -2248,6 +2270,34 @@ class Lifter:
                 continue
             self.emit(E('store', ('local', var, t, path, self.typed(w, x)), 0, False, x))
             self.join_stores()
+
+    def cut_off(self, leaves, at, v, n):
+        """True when a write starts at a field, is wider than it and holds something where the struct has no field."""
+        v = real(v)
+        if n == 8 and v.op == 'cat':                                # two halves, as a copy makes them: each for itself
+            return self.cut_off(leaves, at, v.a[0], 4) or self.cut_off(leaves, at + 4, v.a[1], 4)
+        lost = [k for k in range(n) if not any(a <= at + k < a + m for a, m, _, _ in leaves)]
+        return any(self.occupied(v) >> k & 1 for k in lost) and any(a == at and m < n for a, m, _, _ in leaves)
+
+    def occupied(self, v):
+        """Which bytes of a value may hold something, a bit for each: the others are zero or were never set."""
+        v = real(v)
+        if v.op == 'undef':
+            return 0
+        if v.op == 'const':
+            return sum(1 << k for k in range(v.w // 8 or 1) if v.a >> 8 * k & 255)
+        if v.op == 'zx':
+            return self.occupied(v.a[0])
+        if v.op == 'cat':
+            return self.occupied(v.a[0]) | self.occupied(v.a[1]) << 4
+        if v.op == 'or':
+            return self.occupied(v.a[0]) | self.occupied(v.a[1])
+        if v.op == 'and':
+            return self.occupied(v.a[0]) & self.occupied(v.a[1])
+        all_of_it = (1 << (v.w + 7) // 8) - 1
+        if v.op == 'shl' and isc(real(v.a[1])) and not real(v.a[1]).a % 8:
+            return self.occupied(v.a[0]) << real(v.a[1]).a // 8 & all_of_it
+        return all_of_it
 
     def hides(self, t):
         """True for structs with fields this method cannot name."""
