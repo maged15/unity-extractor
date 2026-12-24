@@ -61,6 +61,9 @@ class Names:
 
 
 class Vulkan(Writer):
+    plain_samples = False               # a lookup outside a fragment program takes the first mip level
+    turned = True                       # Unity's Vulkan programs draw upside down
+
     def __init__(self, words, names, flips=True, located=False):
         super().__init__('', '')
         self.located = located              # whether varyings are named by their location alone
@@ -268,6 +271,10 @@ class Vulkan(Writer):
             if struct.pack('<f', float(s)) == struct.pack('<f', v):
                 break
         return E(s if re.search('[.e]', s) else s + '.0', num('float'), not s.startswith('-'))
+
+    def sided(self, base, signed):
+        """The signed or unsigned integer type as wide as `base`."""
+        return 'int' if signed else 'uint'
 
     def zero(self, t):
         if t.dims or t.kind == 'struct':
@@ -492,7 +499,7 @@ class Vulkan(Writer):
         self.flow(first, [])
         self.depth = 0
         lines = self.lines[head:]
-        if main and self.stage == 'geometry':
+        if main and self.stage == 'geometry' and self.turned:
             lines = self.unflipped(lines)
         if main and self.stage in ('vertex', 'domain') and self.flips:
             if lines[-1].strip() == 'return;':
@@ -848,14 +855,14 @@ class Vulkan(Writer):
         if op in BINARY:
             x, y = self.use(r[0]), self.use(r[1])
             if op in UNSIGNED or op in SIGNED:
-                want = 'uint' if op in UNSIGNED else 'int'
+                want = self.sided(x.t.base, op in SIGNED)
                 x, y = self.cast(x, want), y if op >= 194 else self.cast(y, want)
-            elif op not in (164, 165, 166, 167) and x.t.base in ('int', 'uint') and op < 180:
+            elif op not in (164, 165, 166, 167) and 'int' in x.t.base and op < 180:
                 y = y if op >= 194 else self.cast(y, x.t.base)
             elif op in (197, 198, 199):
                 y = self.cast(y, x.t.base)
             text = f'{x.p} {BINARY[op]} {y.p}'
-            base = 'bool' if 164 <= op <= 191 else x.t.base if x.t.base != 'float' or t.base == 'float' else t.base
+            base = 'bool' if 164 <= op <= 191 else x.t.base
             e = E(text, num(base, max(x.t.n, y.t.n)), False)
             e = e if base == t.base else self.cast(e, t.base)
         elif op in ONE:
@@ -880,8 +887,9 @@ class Vulkan(Writer):
             simple = e is x
         elif op in (109, 110, 111, 112):
             x = self.use(r[0])
-            x = self.cast(x, 'int' if op == 111 else 'uint') if op in (111, 112) else x
-            e = E(f'({num("uint" if op == 109 else "int" if op == 110 else "float", t.n).text}){x.p}', num('uint' if op == 109 else 'int' if op == 110 else 'float', t.n), False)
+            x = self.cast(x, self.sided(x.t.base, op == 111)) if op in (111, 112) else x
+            to = num(t.base if op in (111, 112) else self.sided(t.base, op == 110), t.n)
+            e = E(f'({to.text}){x.p}', to, False)
             e = e if e.t.base == t.base else self.cast(e, t.base)
         elif op == 169:
             c, x, y = (self.use(k) for k in r)
@@ -955,7 +963,7 @@ class Vulkan(Writer):
             raise Unsupported(f'GLSL function {what}')
         want = {5: 'int', 7: 'int', 39: 'int', 42: 'int', 45: 'int', 38: 'uint', 41: 'uint', 44: 'uint', 74: 'int', 75: 'uint'}.get(what)
         if want:
-            a = [self.cast(x, want) for x in a]
+            a = [self.cast(x, self.sided(x.t.base, want == 'int')) for x in a]
         if name == 'clamp' and [x.text for x in a[1:]] in (['0.0', '1.0'], ['(float2)0.0', '(float2)1.0'], ['(float3)0.0', '(float3)1.0'], ['(float4)0.0', '(float4)1.0']):
             return E(f'saturate({a[0].text})', t)
         e = E(f'{name}({", ".join(x.text for x in a)})', num(a[0].t.base if what not in (66, 67) else 'float', t.n))
@@ -1076,14 +1084,14 @@ class Vulkan(Writer):
             if i['dim'] == 'Buffer':
                 return self.tex_call('Load', e, '', uv)
             if i['ms']:
-                return self.tex_call('Load', e, '', uv, extra[64])
+                return self.tex_call('Load', e, '', uv, [*extra[64], *offset])
             return self.tex_call('Load', e, '', E(f'int{n + 1}({uv.text}, {extra[2][0].text if 2 in extra else "0"})', num('int', n + 1)), offset)
         if op in (91, 92, 93, 94):
             raise Unsupported('projected lookup')
         if op in (89, 90, 97):
             if op == 90 and extra.get(2) and extra[2][0].text != '0.0':
                 raise Unsupported('shadow lookup in a chosen mip level')
-            how = 'GatherCmp' if op == 97 else 'SampleCmp' if op == 89 and self.stage == 'fragment' else 'SampleCmpLevelZero'
+            how = 'GatherCmp' if op == 97 else 'SampleCmp' if op == 89 and (self.stage == 'fragment' or self.plain_samples) else 'SampleCmpLevelZero'
             return self.compared(e, tex, how, self.cut(uv, 0, n), third.text, offset, 4 if op == 97 else 1)
         s = self.sampler_for(tex)
         uv = self.cut(uv, 0, n)
@@ -1093,7 +1101,7 @@ class Vulkan(Writer):
             return self.tex_call('SampleLevel', e, s, uv, [*extra[2], *offset])
         if op == 88:
             return self.tex_call('SampleGrad', e, s, uv, [*extra[4], *offset])
-        if self.stage != 'fragment':
+        if self.stage != 'fragment' and not self.plain_samples:
             return self.tex_call('SampleLevel', e, s, uv, [E('0.0', num('float')), *offset])
         return self.tex_call('SampleBias', e, s, uv, [*extra[1], *offset]) if 1 in extra else self.tex_call('Sample', e, s, uv, offset)
 

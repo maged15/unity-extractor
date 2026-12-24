@@ -22,10 +22,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 - Sprites whose atlas keeps their alpha in a second texture (tried on invented data only).
 - For contributors: a test that builds small C# cases with Il2Cpp, recovers them and runs both beside each other.
 - Geometry and tessellation programs from Vulkan and OpenGL.
+- Shaders and compute shaders of Direct3D 12 with shader model 6 (DXIL), among them wave and quad operations and 16 and 64 bit
+  numbers. The library [dxil-spirv](https://github.com/HansKristian-Work/dxil-spirv) reads them; the downloads bring it.
 - Reduced precision (`min16float`, `min16int` and the like) is kept in shaders from Direct3D 11.
 - Shaders of games made with Unity 2019.4, compute shaders included.
 - The report and the shader file name shaders that other graphics APIs draw differently or upside down, or that lost reduced
-  precision or sampler states. The report says when a program is DXIL or Metal tessellation.
+  precision or sampler states. The report says when a program is Metal tessellation.
 
 ### Fixed
 
@@ -34,7 +36,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   `catch` block, a struct taken for its first field, a property that gives only part of a number read as the whole number, and
   `ref` and `out` variables that lost what was written before an exception. Some library methods that came back before are
   refused for it.
+- A shader with a version for another graphics API only got an empty stand-in for it, which Unity then drew with. Of the
+  post-processing package that was colour grading and vignette.
+- Linux builds use Vulkan before OpenGL where recovered shaders need its depth direction and the game does not say otherwise.
+- The report warns of physics objects that newer Unity versions place differently when a script moves them in the frame they
+  are made in.
 - Shaders from Direct3D 11 could draw wrong colours when the editor runs on Vulkan, as it can on Linux.
+- A shader that reads an array of constants with an offset (`_Array[i - 1]`) could read another constant without an error.
+- Arrays handed from one stage to the next (`float2 uv[5] : TEXCOORD0`) did not compile for Vulkan and OpenGL.
 - A game that ships only OpenGL or OpenGL ES code: shadow bias, point light shadows, fog and depth texture comparisons hold
   on the other graphics APIs too, and a shader with another depth use says so instead of drawing something wrong.
 - A geometry program carried the outputs of other keyword combinations, which could pass Direct3D's limit, and one that reads

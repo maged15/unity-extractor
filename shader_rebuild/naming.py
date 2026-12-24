@@ -130,6 +130,14 @@ class BufferMap:
             raise NamingError(f'{self.buffer.name}: {slot.param.name} overlaps {other} at c{register}.{LANES[lane]}')
         self.lanes[(register, lane)] = slot
 
+    by_register = False                 # whether some read goes through `_register_function`
+
+    def indexable(self):
+        """[(first register, registers, registers of an element, field)] of what a program can index, in order."""
+        out = [(s.base, s.stride * s.count, s.stride, s) for s in self.structs]
+        out += [(p.offset // 16, p.registers, p.cols if p.matrix else 1, p) for p in self.buffer.params.values() if p.array or p.matrix]
+        return sorted(out, key=lambda f: f[0])
+
     def array_at(self, register):
         """The array (or matrix) field covering `register`, for dynamic indexing."""
         for p in self.buffer.params.values():
@@ -311,18 +319,39 @@ def _element_index(text: str, index: str, stride: int) -> str:
     raise NamingError(f'index {index} = {rhs} is not a scaled element index')
 
 
+TURNED = '(0u - '                   # how an index is written that is taken away from a constant
+
+
 def _dynamic_read(bmap: BufferMap, index_expr: str, register: int, swizzle: str, text: str = '') -> str:
-    for s in bmap.structs:
-        if s.base <= register < s.base + s.stride:
-            element = _element_index(text, index_expr, s.stride)
-            return _struct_read(bmap, s, element, register - s.base, swizzle)
-    p = bmap.array_at(register)
-    if p is not None and p.matrix:
-        return _dynamic_column(p, index_expr, register - p.offset // 16, swizzle, text)
-    if p is None:
-        raise NamingError(f'{bmap.buffer.name}: dynamic read at c{register} is not a vector array')
-    base = p.offset // 16
+    """A read at a computed register. The constant beside the index does not prove the field: the compiler writes `B[i - 1]` as
+    `cb[i + (start of B) - 1]`, a register of the field before B. Where that is possible the read goes by register."""
+    try:
+        return _field_read(bmap, index_expr, register, swizzle, text)
+    except NamingError:
+        bmap.by_register = True
+        return f'{_at(bmap)}({index_expr}{f" + {register}" if register else ""}).{swizzle}'
+
+
+def _at(bmap: BufferMap) -> str:
+    return f'_{_ident(bmap.buffer.name)}_at'
+
+
+def _field_read(bmap: BufferMap, index_expr: str, register: int, swizzle: str, text: str) -> str:
+    fields = bmap.indexable()
+    here = next((f for f in fields if f[0] <= register < f[0] + f[1]), None)
+    turned = index_expr.startswith(TURNED)
+    if here is None or here[1] < 2 or turned and fields[0] is not here or not turned and register - here[0] >= here[2] and fields[-1] is not here:
+        raise NamingError(f'{bmap.buffer.name}: the field of a computed register is not certain')
+    base, _, stride, p = here
     delta = register - base
+    if isinstance(p, StructArray):
+        element = _element_index(text, index_expr, stride)
+        return _struct_read(bmap, p, f'{element} + {delta // stride}' if delta >= stride else element, delta % stride, swizzle)
+    if p.matrix:
+        if not p.array or any(LANES.index(c) >= p.rows for c in swizzle):
+            raise NamingError(f'a computed column of {p.name}')
+        element = _element_index(text, index_expr, p.cols)
+        return _view(f'{p.name}[{element}{f" + {delta // p.cols}" if delta >= p.cols else ""}].' + ''.join(f'_m{LANES.index(c)}{delta % p.cols}' for c in swizzle), p)
     index = index_expr if delta == 0 else f'{index_expr} + {delta}'
     letters = swizzle if p.cols > 1 else 'x' * len(swizzle)
     if any(LANES.index(c) >= p.cols for c in swizzle):
@@ -333,19 +362,71 @@ def _dynamic_read(bmap: BufferMap, index_expr: str, register: int, swizzle: str,
     return _view(text, p)
 
 
-def _dynamic_column(p, index: str, delta: int, swizzle: str, text: str) -> str:
-    """A computed register of a matrix (or an array of them): one column."""
-    if any(LANES.index(c) >= p.rows for c in swizzle):
-        raise NamingError(f'dynamic read .{swizzle} beyond the rows of {p.name}')
-    if p.array and delta < p.cols:
-        try:
-            element = _element_index(text, index, p.cols)
-            return _view(f'{p.name}[{element}].' + ''.join(f'_m{LANES.index(c)}{delta}' for c in swizzle), p)
-        except NamingError:
-            pass
-    at = f'uint({index} + {delta})' if delta else f'uint({index})'
-    whole = f'{p.name}[{at} / {p.cols}u]' if p.array else p.name
-    return _view(f'transpose({whole})[{at} % {p.cols}u].{swizzle}', p)
+def _register_function(bmap: BufferMap, unnamed: set) -> list[str]:
+    """The whole buffer by register, for reads whose field only the running program knows. Beyond the end is 0, as on Direct3D."""
+    out = [f'float4 {_at(bmap)}(uint i)', '{']
+    size = (bmap.buffer.size + 15) // 16
+    blocks = {base: (count, stride, p) for base, count, stride, p in bmap.indexable()}
+    register = 0
+    while register < size:
+        count, stride, p = blocks.get(register, (1, 1, None))
+        near = f'i - {register}u' if register else 'i'
+        if p is None:
+            out.append(f'\tif (i == {register}u) return {_static_read(bmap, register, "xyzw", unnamed)};')
+        else:
+            last = register + count - 1                              # what follows an array may share its last register
+            if any((last, n) not in bmap.lanes or bmap.lanes[last, n].param is not bmap.lanes[last, 0].param for n in range(4) if (last, 0) in bmap.lanes):
+                out.append(f'\tif (i == {last}u) return {_static_read(bmap, last, "xyzw", unnamed)};')
+            columns = []
+            for k in range(stride):
+                lanes = [bmap.lanes.get((register + k, n)) for n in range(4)]
+                texts = ['0.0' if s is None else _view(_lane_access(s), s.param) for s in lanes]
+                if isinstance(p, StructArray):
+                    texts = [t.replace(f'{p.name}[0]', f'{p.name}[e]', 1) for t in texts]
+                elif p.array:
+                    texts = [t.replace(f'{p.name}[0]', f'{p.name}[e]', 1) for t in texts]
+                columns.append(f'float4({", ".join(texts)})')
+            out += [f'\tif ({near} < {count}u)', '\t{', f'\t\tuint e = ({near}) / {stride}u;' if stride > 1 else f'\t\tuint e = {near};']
+            out += [f'\t\tif (({near}) % {stride}u == {k}u) return {c};' for k, c in enumerate(columns[:-1])]
+            out += [f'\t\treturn {columns[-1]};', '\t}']
+        register += count
+    return [*out, '\treturn 0.0;', '}']
+
+
+def _dynamic_lane(bmap: BufferMap, index: str, at: int) -> str:
+    """One value at a computed place of a register: a row of a matrix is chosen, or a component of a vector."""
+    register, lane = divmod(at, 4)
+    p = bmap.array_at(register)
+    if lane == 0 and p is not None and p.matrix:
+        element, column = divmod(register - p.offset // 16, p.cols)
+        return _view(f'{p.name}{f"[{element}]" if p.array else ""}[{index}].{LANES[column]}', p)
+    slots = [bmap.lanes.get((register, n)) for n in range(lane, 4)]
+    p = slots[0] and slots[0].param
+    if p is None or p.matrix or p.cols < 2 or slots[0].lane:
+        raise NamingError(f'{bmap.buffer.name}: computed component at c{register}.{LANES[lane]} of no matrix or vector')
+    return _view(f'{p.name}{f"[{slots[0].element}]" if p.array else ""}[{index}]', p)
+
+
+def _undeclared_arrays(maps: dict, hlsl: str) -> None:
+    """Declare the registers that a program reads at a computed place although Unity records no field there, such as
+    a `float3x3` or a `row_major` matrix."""
+    import unity_shader as us
+    for slot, register in {(int(m[1]), int(m[2])) for m in re.finditer(r'(?<![\w.])cb(\d+)\[[^\[\]]*[A-Za-z_][^\[\]]*\+ (\d+)\]', hlsl)}:
+        bmap = maps.get(slot)
+        if bmap is None or bmap.array_at(register) or any(s.base <= register < s.base + s.stride for s in bmap.structs):
+            continue
+        used = {r for r, _ in bmap.lanes}
+        first = last = register
+        while first and first - 1 not in used:
+            first -= 1
+        while last + 1 not in used and (last + 2) * 16 <= bmap.buffer.size:
+            last += 1
+        if register in used:
+            continue
+        buffer = copy.copy(bmap.buffer)
+        name = f'_unnamed_{_ident(buffer.name)}_c{first}'
+        buffer.params = {**buffer.params, name: us.Param(name=name, offset=first * 16, kind='float', rows=1, cols=4, array=last - first + 1, matrix=False)}
+        maps[slot] = BufferMap(buffer)
 
 
 def _match_bracket(text, start):
@@ -397,9 +478,14 @@ def _rewrite(body: str, maps: dict[int, BufferMap], unnamed: dict, dynamic: bool
             pos = end
             continue
         else:
-            tail = re.fullmatch(r'(.*\S)\s*\+\s*(\d+)', index_text)
-            expr, register = (tail.group(1), int(tail.group(2))) if tail else (index_text, 0)
-            text = _dynamic_read(bmap, expr, register, swizzle, context)
+            single = re.fullmatch(r'(?:\((.+) \+ (\d+)u\)|(.+)) >> 2u', index_text)
+            if single and body[end:end + 1] == '[':              # the register and the component from one number
+                text = _dynamic_lane(bmap, single[1] or single[3], int(single[2] or 0))
+                end = _match_bracket(body, end) + 1
+            else:
+                tail = re.fullmatch(r'(.*\S)\s*\+\s*(\d+)', index_text)
+                expr, register = (tail.group(1), int(tail.group(2))) if tail else (index_text, 0)
+                text = _dynamic_read(bmap, expr, register, swizzle, context)
         out.append(body[pos:m.start()])
         out.append(f'({text})' if (' ' in text and not text.startswith(('float', 'asfloat'))) else text)
         pos = end
@@ -548,6 +634,7 @@ def name_program(hlsl: str, params) -> tuple[str, dict]:
         return keep
 
     hlsl = _minimum_precision(maps, hlsl)
+    _undeclared_arrays(maps, hlsl)
     text = _DECL_CB.sub(hold, hlsl)
     unnamed: dict[int, set] = {}
     text = rewrite_reads(text, maps, unnamed)
@@ -590,7 +677,8 @@ def name_program(hlsl: str, params) -> tuple[str, dict]:
 
     decls = []
     for slot in sorted(maps):
-        decls.extend(buffer_declarations(maps[slot].buffer, slot, unnamed.get(slot, set())))
+        function = _register_function(maps[slot], unnamed.setdefault(slot, set())) if maps[slot].by_register else []
+        decls.extend(buffer_declarations(maps[slot].buffer, slot, unnamed.get(slot, set())) + function)
     text = text.replace(placeholder, '\n'.join(decls) + '\n') if maps else text
     report = {'unnamed_lanes': {f'cb{s}': sorted(f'c{r}{LANES[l]}' for r, l in v) for s, v in unnamed.items() if v}}
     return text, report

@@ -89,6 +89,16 @@ def editor(version, given=None):
     return find_editor(version, given)
 
 
+def direct3d12():
+    """Whether the library that reads shader model 6 is there."""
+    sys.path[:0] = [p for p in (str(HERE), str(HERE / 'shader_rebuild')) if p not in sys.path]
+    try:
+        import dxil
+        return bool(dxil.library_path())
+    except ImportError:
+        return False
+
+
 def compiler(editor):
     from scripts import find_compiler
     return find_compiler(editor)
@@ -478,6 +488,8 @@ class App:
             d = self.kept.get('d3dasm') or os.environ.get('D3DASM') or shutil.which('d3dasm') or (HERE / 'shader_rebuild' / 'd3dasm')
             self.found['d3dasm'] = d if Path(d).is_file() else None
             rows.append(('Shaders', 'Good', 'ready', '', None) if self.found['d3dasm'] else ('Shaders', 'Warn', '', 'd3dasm not found. Direct3D shaders keep only their properties.', ('Locate', self.locate_d3dasm)))
+            if self.found['d3dasm'] and not direct3d12():
+                rows.append(('Direct3D 12', 'Soft', '', 'dxil-spirv not found. Only few games need it, for shader model 6.', None))
             rows.append(('Sounds', 'Good', 'ready', '', None) if shutil.which('ffmpeg') else ('Sounds', 'Warn', '', 'ffmpeg not found. Some sounds are left out. Get it from ffmpeg.org.', None))
         self.list_tools(rows)
         self.tell()

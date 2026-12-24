@@ -75,7 +75,7 @@ The [detailed list](docs/recovery.md) says how each part is done.
 | **Scenes and prefabs** | Scenes, prefabs, prefabs inside prefabs, variants | Which prefab a variant was made from is judged, not read. Added and removed objects and components are kept from Unity 2022.2 on |
 | **Meshes and textures** | The shipped bytes, not compressed a second time. Objects merged by static batching get a mesh again | Where the game no longer ships the original mesh, it is cut out of the merged one |
 | **Sprite atlases** | Settings, list of packed sprites, a source texture for each, their normal maps and masks | Sprites packed turned by 90 degrees or scaled down are reported instead. Alpha kept in a second texture is only tried on invented data |
-| **Shaders** | HLSL inside ShaderLab files, from Direct3D 11, Vulkan, Metal, OpenGL or OpenGL ES | No shader model 6 (DXIL), no compute shaders or tessellation from Metal. Direct3D needs `d3dasm`. See [Not there yet](#not-there-yet) |
+| **Shaders** | HLSL inside ShaderLab files, from Direct3D 11, Direct3D 12 with shader model 6 (DXIL), Vulkan, Metal, OpenGL or OpenGL ES | No compute shaders or tessellation from Metal. Direct3D needs `d3dasm`, shader model 6 `dxil-spirv`; the downloads bring both. See [Not there yet](#not-there-yet) |
 | **Code** | The game's own code as C# source, compiled as a check; third-party code stays as DLLs unless you ask for source; Unity packages go into `Packages/manifest.json` | An assembly that fails stays a DLL, with its source beside it for reading |
 | **Animation** | Clips with the exact shipped keys, controllers with layers, masks, blend trees | |
 | **Sound** | Vorbis back into `.ogg` without encoding again; audio mixers | Needs `ffmpeg` |
@@ -96,7 +96,7 @@ ignore rule like `*~` leaves these folders out.
 | **Game folders** | Windows and Linux, also builds packed into one `data.unity3d`. macOS is written for but untested | Android, web and console builds |
 | **Unity versions** | 2022.3, which most of the work was done with. 2019.4 and 2020.3 with one game each. 2023.2 with one game, not opened in Unity yet | 6000.6: only some scenes came back. Other versions are untried |
 | **Code** | Mono. Il2Cpp for 64-bit x86, experimental | Il2Cpp for ARM |
-| **Shaders** | Direct3D 11, Direct3D 12 without shader model 6, Vulkan, Metal, OpenGL, OpenGL ES | DXIL (Direct3D 12 with shader model 6) |
+| **Shaders** | Direct3D 11, Direct3D 12, Vulkan, Metal, OpenGL, OpenGL ES | Some features of shader model 6, listed [below](#not-there-yet). DXIL was tested with shaders made for it, not yet with a game that ships it |
 | **Render pipelines** | Built-in, Universal | The High Definition pipeline is untried |
 
 ## What has been tested
@@ -129,8 +129,13 @@ ignore rule like `*~` leaves these folders out.
 - **A small released Mono game** (Unity 2019.4, Built-in Render Pipeline, Linux x64) was recovered, opened and built in Unity
   2022.3 without errors or missing scripts, and compared object by object with the shipped game. Most differences come from the
   newer Unity version; the mistakes found that way are fixed since. All 47 of its
-  shaders and 12 compute shaders come back as code and compile without an error, but were not drawn beside the originals, and
-  nobody has played the build yet
+  shaders and 12 compute shaders come back as code and compile without an error. **The same script then played the original
+  and the rebuilt game side by side**, both on Linux with Vulkan: menu, making a world, walking, chopping, mining, crafting,
+  building, eating and a fight. The world was the same, object for object, and up to the fight everything the script recorded
+  went the same way, hit by hit, with positions a few centimetres apart; pictures without moving parts in them look the same.
+  In the fight the two drift apart. One thing had to be set aside for that: Unity 2022.3 ignores a script that moves an
+  interpolated physics object in the frame it is made in, so what the game drops lands in the wrong place, and the report now
+  warns of it. On OpenGL its picture is wrong. Multiplayer, saving and longer play were not tried
 
 The three-way update was tried on a small game made for it, in two versions and with edits of every kind in between; the
 result was opened and built in Unity and compared with the real newer version. Editing in place was used to bring the
@@ -176,8 +181,9 @@ Work in progress. This list is meant to be complete; the [issues](https://github
 - **The splash screen's background** comes back as the picture the build keeps, and a rebuild shows the same. Its original
   name and import settings are lost, and a blur is part of the picture
 - **Shaders** that do not come back; the report names each:
-  - Direct3D 12 programs compiled to DXIL (`use_dxc`, shader model 6). Those compiled to DXBC, Unity's default, are read like
-    Direct3D 11
+  - from Direct3D 12 with shader model 6 (`use_dxc`, DXIL): ray tracing and ray queries, mesh shaders, arrays of textures or
+    buffers and the descriptor heap, register spaces, 16 and 64 bit values in buffers, prefix operations over chosen lanes,
+    sampler feedback, and gradients in a compute program. Programs compiled to DXBC, Unity's default, are read like Direct3D 11
   - from Direct3D 11: geometry instancing, hull programs that change their control points, programs that pick a triangle corner
     or control point by a computed number (some ordinary tessellation shaders among them), some loops with a `switch` inside,
     and `SV_DepthGreaterEqual` and `SV_DepthLessEqual`. One such kernel keeps its whole compute shader from coming back
@@ -253,6 +259,7 @@ command opens the window, which needs Python's `tkinter`; on Ubuntu and Debian t
 | [ILSpy's command line tool](https://www.nuget.org/packages/ilspycmd) (`ilspycmd`) | Recovering code as source |
 | `ffmpeg` with libvorbis | Vorbis sounds |
 | `d3dasm`, [built with the changes in this repository](docs/d3dasm.md) | Direct3D 11 shaders |
+| `dxil-spirv`, [built as a library](docs/dxil.md) | Direct3D 12 shaders with shader model 6, which few games have |
 
 Without one of them the rest still works. The window shows which are there, and the report says what is missing.
 
@@ -292,7 +299,7 @@ If it helped you, please give the repository a star.
 
 [UnityPy](https://github.com/K0lb3/UnityPy) reads Unity's files. [ILSpy](https://github.com/icsharpcode/ILSpy) writes C# from
 assemblies. [d3dasm](https://github.com/coconutbird/d3dasm) and [cfglib](https://github.com/napbat/cfglib) turn Direct3D
-programs into HLSL.
+programs into HLSL. [dxil-spirv](https://github.com/HansKristian-Work/dxil-spirv) reads those of shader model 6.
 
 ## Licence
 

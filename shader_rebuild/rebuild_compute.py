@@ -19,6 +19,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import cross  # noqa: E402
+import dxil  # noqa: E402
 import naming  # noqa: E402
 import rebuild  # noqa: E402
 import spirv  # noqa: E402
@@ -110,7 +111,8 @@ def kernels(variant: dict) -> list[dict]:
 def rebuild_compute(tree: dict, target: Path, assets: Path, stamp: str | None) -> dict:
     """`stamp`: what identifies the d3dasm build, or None without one."""
     shipped = {v['targetRenderer']: v for v in tree['variants']}
-    usable = [r for r in RENDERERS if r in shipped and (stamp or RENDERERS[r] != 'DXBC')]
+    newer = {r for r, v in shipped.items() if RENDERERS.get(r) == 'DXBC' and any(dxil.is_dxil(bytes(u['code'])) for k in kernels(v) for u in k['uniqueVariants'])}
+    usable = [r for r in RENDERERS if r in shipped and (stamp or r in newer or RENDERERS[r] != 'DXBC')]
     if not usable:
         raise rebuild.RebuildError(f'no usable compute code (renderers {sorted(shipped)}{"" if stamp else ", no d3dasm"})')
     variant, language = shipped[usable[0]], RENDERERS[usable[0]]
@@ -118,10 +120,10 @@ def rebuild_compute(tree: dict, target: Path, assets: Path, stamp: str | None) -
     name = tree['m_Name']
     folder_name = f'{target.stem}_kernels'
     folder = target.parent / folder_name
-    files, lines, report, widened = {}, [], {'name': name, 'kernels': []}, []
+    files, lines, report, widened, needs = {}, [], {'name': name, 'kernels': []}, [], set()
     keywords = sorted({k for kernel in variant['kernels'] for k in kernel['globalKeywords'] + kernel['localKeywords']})
     local = sorted({k for kernel in variant['kernels'] for k in kernel['localKeywords']})
-    lines += [f'// {name}: rebuilt from the shipped game. Every kernel is the shipped {language}',
+    lines += [f'// {name}: rebuilt from the shipped game. Every kernel is the shipped {"DXIL" if usable[0] in newer else language}',
               '// turned back into HLSL, with its reflection names restored.', '']
     for kernel in variant['kernels']:
         lines.append(f'#pragma kernel {kernel["name"]} KERNEL_{kernel["name"]}')
@@ -142,13 +144,18 @@ def rebuild_compute(tree: dict, target: Path, assets: Path, stamp: str | None) -
         for combo, index in kernel['variantIndices']:
             unique = kernel['uniqueVariants'][index]
             code = bytes(unique['code'])
-            if language == 'DXBC':
+            if language == 'DXBC' and dxil.is_dxil(code):
+                program = dxil.Dxil(code, params_for(variant, unique))
+                needs.update(program.needs)
+                widened.append(program.widened)
+                named = program.finish()
+            elif language == 'DXBC':
                 hlsl = rebuild.decompile(code, stamp)
                 named, _ = naming.name_program(hlsl, params_for(variant, unique))
             else:
                 named = translate(variant, unique, language, widened)
             header = (f'// {name}, kernel {kernel["name"]} for keywords [{combo}]\n'
-                      f'// shipped {language} sha256 {hashlib.sha256(code).hexdigest()}; names from Unity\n')
+                      f'// shipped {"DXIL" if dxil.is_dxil(code) else language} sha256 {hashlib.sha256(code).hexdigest()}; names from Unity\n')
             text = header + named.replace('// ===== shader #0 =====\n// Decompiled by d3dasm-decompiler.\n', '')
             text, count = re.subn(r'\bvoid (main|comp)\(', f'void {kernel["name"]}(', text)
             if count != 1:
@@ -164,6 +171,9 @@ def rebuild_compute(tree: dict, target: Path, assets: Path, stamp: str | None) -
         report['kernels'].append({'name': kernel['name'], 'variants': len(chosen)})
     lines.append('#endif')
 
+    if needs:
+        at = lines.index('') + 1
+        lines[at:at] = ['#pragma use_dxc', '#pragma require ' + ' '.join(sorted(needs))]
     folder.mkdir(parents=True, exist_ok=True)
     rel_folder = str(folder.relative_to(assets))
     (folder.parent / (folder.name + '.meta')).write_text(rebuild.meta_folder(rebuild.guid_for(rel_folder)))

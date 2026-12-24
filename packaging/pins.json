@@ -22,6 +22,20 @@
   "repo": "https://github.com/napbat/cfglib",
   "commit": "1a81fbeafc2e64c42134416ff6ece2b8e5926bcc"
  },
+ "dxil-spirv": {
+  "repo": "https://github.com/HansKristian-Work/dxil-spirv",
+  "commit": "5544e4080ad9d13863be6c2809b627a183d99c6e",
+  "parts": {
+   "third_party/spirv-headers": {
+    "repo": "https://github.com/KhronosGroup/SPIRV-Headers",
+    "commit": "f6f78c717057ac7f5f3ea021f3f962aaf9d4da7e"
+   },
+   "subprojects/dxbc-spirv": {
+    "repo": "https://github.com/doitsujin/dxbc-spirv",
+    "commit": "ffb2ce3d07acbeebcc0599a6de97c6972a5cea4e"
+   }
+  }
+ },
  "ilspycmd": {
   "url": "https://api.nuget.org/v3-flatcontainer/ilspycmd/10.1.0.8386/ilspycmd.10.1.0.8386.nupkg",
   "sha256": "1228152d5466d35c09069f4e7cde20ab765e7f66505df234e125036d6b1f1410",
