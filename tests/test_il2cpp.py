@@ -1,5 +1,5 @@
 """Il2Cpp checks that need no game: exception tables made up byte by byte, and which code a try block covers."""
-import struct, sys, unittest
+import collections, struct, sys, unittest
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -868,3 +868,25 @@ class Checks(unittest.TestCase):
     def test_an_index_against_a_known_length(self):
         c = E('cmp', ('ult', E('param', 0, 32), const(4, 32)), 1)
         self.assertEqual(self.checked(c, il.RANGE), [il.RANGE])
+
+
+class Handlers(unittest.TestCase):
+    """What the way into a handler makes and the handler reads has to be written."""
+    def test_a_block_that_reads_for_the_handler_stays(self):
+        class Node:
+            def __init__(self, index):
+                self.index, self.stmts, self.term = index, [], ('return', None)
+        blocks = [Node(i) for i in range(6)]
+        begin, first, done, hand, read, use = blocks
+        t = Node(6)
+        t.begin, t.hand, t.first, t.body = begin, hand, first, [first]
+        begin.term, first.term = ('try', first, hand), ('jump', done)
+        hand.term, read.term, use.term = ('jump', read), ('jump', use), ('jump', done)
+        caught, load = E('caught', (t,), 64), E('load', ('statics', None, None, ()), 64)
+        hand.stmts, read.stmts = [caught], [load]
+        w = il.Writer.__new__(il.Writer)
+        w.blocks, w.finals, w.phis, w.need, w.uses = blocks, {}, {}, {id(load): load}, collections.Counter()
+        w.x = SimpleNamespace(trys=[t], targets=lambda b: [q for q in b.term[1:] if isinstance(q, Node)])
+        w.enclose()
+        self.assertEqual(w.hidden, {hand.index})
+        self.assertEqual(w.handlers[t][0][2], read)

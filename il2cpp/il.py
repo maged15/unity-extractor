@@ -1768,6 +1768,9 @@ class Writer:
         areas = []                                                       # (try block, number of its part, blocks)
         for t in self.trys:
             areas.append((t, 0, {b for b in t.body if b.index in live}))
+        def silent(q):
+            """True for a block of the way into a handler that need not be written: it does nothing, and nothing made in it is asked for."""
+            return not any(s.op in EFFECTS or s.op != 'caught' and id(s) in self.need for s in q.stmts)
         for t in self.trys:
             rows, b = [], t.hand
             chain = [b]
@@ -1777,13 +1780,13 @@ class Writer:
             while len(ways) > 1:                                         # landing places that lead to the same handler
                 ways.sort(key=lambda q: q.index)
                 q = ways.pop(0)
-                if q.term[0] != 'jump' or any(s.op in EFFECTS for s in q.stmts) or self.moves(q, q.term[1]):
+                if q.term[0] != 'jump' or not silent(q) or self.moves(q, q.term[1]):
                     raise Unknown('a handler that depends on where the exception came from')
                 chain.append(q)
                 ways = list(dict.fromkeys([*ways, q.term[1]]))
             b = ways[0]
             while True:
-                plain = all(q in chain for q in ups[b]) and not any(s.op in EFFECTS for s in b.stmts)
+                plain = all(q in chain for q in ups[b]) and silent(b)
                 if plain and b.term[0] == 'jump' and not self.moves(b, b.term[1]) and b.term[1].term[0] in ('jump', 'if') and all(q is b for q in ups[b.term[1]]):
                     chain.append(b)
                     b = b.term[1]
