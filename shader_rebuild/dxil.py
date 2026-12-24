@@ -1098,7 +1098,7 @@ class Dxil(Vulkan):
         text = super().finish(links)
         text = re.sub(r'gl_FragCoord = float4\((i\.m\d+)\.xyz, 1\.0 / \1\.w\);', r'gl_FragCoord = \1;', text)
         named, _ = naming.name_program(rebuild.plain_loops(text), self.params)
-        return rebuild.cube_shadows(rebuild.plain_buffers(named))
+        return rebuild.cube_shadows(rebuild.plain_buffers(named, True))
 
     @property
     def needs(self):

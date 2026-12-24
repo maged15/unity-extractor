@@ -22,5 +22,5 @@ Windows.
 ## How it was tested
 
 The programs of 112 test shaders and of compute shaders were compiled to DXIL, put into builds in place of Direct3D 11 code,
-recovered, and drawn beside their originals on Vulkan and OpenGL. Compute shaders with wave, quad and lane operations ran beside
-theirs on Vulkan and gave the same numbers. What is missing: a game that ships DXIL, and a run on Direct3D 12 itself.
+recovered, and drawn beside their originals on Vulkan and OpenGL. Compute shaders and a pixel shader with wave, quad and lane operations ran beside
+theirs on Vulkan and gave the same results. What is missing: a game that ships DXIL, and a run on Direct3D 12 itself.

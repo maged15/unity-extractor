@@ -65,12 +65,28 @@ PLAIN_BUFFERS = '''#if defined(SHADER_API_D3D11)
 #define END_BUFFER
 #endif
 '''
+# Unity's newer compiler puts loose constants of all programs of a pass into one buffer on Vulkan: each gets its own instead
+STAGE_BUFFERS = '''#elif defined(UNITY_COMPILER_DXC)
+#if defined(SHADER_STAGE_FRAGMENT)
+#define BUFFER(name, slot) cbuffer name##_fragment : register(slot) {
+#elif defined(SHADER_STAGE_GEOMETRY)
+#define BUFFER(name, slot) cbuffer name##_geometry : register(slot) {
+#elif defined(SHADER_STAGE_DOMAIN)
+#define BUFFER(name, slot) cbuffer name##_domain : register(slot) {
+#elif defined(SHADER_STAGE_HULL)
+#define BUFFER(name, slot) cbuffer name##_hull : register(slot) {
+#else
+#define BUFFER(name, slot) cbuffer name##_program : register(slot) {
+#endif
+#define AT(place)
+#define END_BUFFER };
+'''
 BUFFER_BLOCK = re.compile(r'^cbuffer (?!UnityInstancing)(\w+) : register\((b\d+)\)\n\{\n((?:    (?!struct\b)[^\n]* : packoffset\([\w.]+\);\n)+)\};$', re.M)
 
 
-def plain_buffers(text: str) -> str:
+def plain_buffers(text: str, newer: bool = False) -> str:
     text, n = BUFFER_BLOCK.subn(lambda m: f'BUFFER({m[1]}, {m[2]})\n' + re.sub(r' : packoffset\(([\w.]+)\);\n', r' AT(\1);\n', m[3]) + 'END_BUFFER', text)
-    return PLAIN_BUFFERS + text if n else text
+    return (PLAIN_BUFFERS.replace('#else', STAGE_BUFFERS + '#else', 1) if newer else PLAIN_BUFFERS) + text if n else text
 
 
 class RebuildError(Exception):
