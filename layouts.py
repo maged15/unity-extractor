@@ -11,6 +11,7 @@ UnityPy misread real objects, or nothing at all, or name values as Unity does no
   - the values of a Matrix4x4 get names of the other order, which Unity does not find;
   - a string[] / List<string> field is typed "string" instead of a vector, so the reader takes the
     array for one string and loses everything after it (WeaponAudio, Rewired joystick maps, ...);
+  - the registry of [SerializeReference] objects follows the fields of the class that has them, not the last field;
   - m_Enabled is not marked aligned, though the data pads it to 4 bytes, so m_Script reads three
     bytes early and any object with a name (every ScriptableObject) can come out scrambled.
 The nodes are fixed before UnityPy builds its tree: its C reader copies the flags at construction, so
@@ -50,7 +51,20 @@ def completed(rows):
         if leaf and kind in CONTENTS:
             out += [(level + 1, t, n, 0) for t, n in CONTENTS[kind]]
         i += 1
-    return out
+    return registry_last(out)
+
+
+def registry_last(rows):
+    """[SerializeReference] objects are saved once, behind all fields; the library lists their registry behind the fields
+    of each class that has such a field, so also in the middle and twice where a class derives from one."""
+    kept, registry, inside = [], [], False
+    for row in rows:
+        if row[0] <= 1:
+            inside = row[1] == 'ManagedReferencesRegistry'
+            if inside:
+                registry = []
+        (registry if inside else kept).append(row)
+    return kept + registry
 
 
 @contextlib.contextmanager

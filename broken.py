@@ -18,7 +18,8 @@ def note(obj, error):
     key = obj.assets_file.name, obj.path_id
     if key not in bad:
         bad.add(key)
-        pending.append((key, f'{obj.type.name} {obj.path_id} in {key[0]}: {type(error).__name__} {str(error)[:120]}'))
+        why = ''.join(c if c.isprintable() else '.' for c in str(error)[:120])         # a misread value can be in it
+        pending.append((key, f'{obj.type.name} {obj.path_id} in {key[0]}: {type(error).__name__} {why}'))
 
 
 def take():

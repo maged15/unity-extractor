@@ -151,6 +151,14 @@ class Names(unittest.TestCase):
         self.assertEqual((asked, got), ([('Spiel.dll', 'Игра.Танк')], [('Данные', '速度', 0, 4)]))
 
 
+class Registry(unittest.TestCase):
+    def test_referenced_objects_are_saved_once_behind_all_fields(self):
+        field = lambda name: [(1, 'int', name, 0)]
+        registry = [(1, 'ManagedReferencesRegistry', 'references', 0), (2, 'int', 'version', 0)]
+        rows = [(0, 'Derived', 'Base', 0), *field('a'), *registry, *field('b'), *registry]
+        self.assertEqual(layouts.completed(rows), [(0, 'Derived', 'Base', 0), *field('a'), *field('b'), *registry])
+
+
 class Engine(unittest.TestCase):
     def test_a_built_in_script_is_looked_for_in_the_module_that_has_it(self):
         side = types.SimpleNamespace(modules={'UnityEngine.EmptyModule.dll': b'\0Other\0', 'UnityEngine.TileModule.dll': b'\0Invented.Tiles\0Slab\0'})
