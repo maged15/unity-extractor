@@ -15,7 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import broken, catalog, project_files as pf, unity_text as ut, unpack  # noqa: E402
 import editor_forms as ef  # noqa: E402
-import binary_writer, game_settings, joining, mixers, outline, raw_files, words  # noqa: E402
+import animation_names, binary_writer, game_settings, joining, mixers, outline, raw_files, words  # noqa: E402
 from merge_assets import inline  # noqa: E402
 from pairing import BUILTIN, IGNORED, Build, Hierarchy  # noqa: E402
 import compare_player_data as cpd  # noqa: E402
@@ -100,6 +100,7 @@ class Recover:
         self.missing, self.stats, self.notes = collections.Counter(), collections.Counter(), collections.defaultdict(list)
         self.overrides = {k.lower(): v for k, v in json.loads(Path(a.paths).read_text(encoding='utf-8-sig')).items()} if a.paths else {}
         self.names = ef.PathNames()
+        ut.NAME_OF = self.property_name
         self.skip_plugins = {x.strip().lower() for x in (a.skip_plugins or '').split(',') if x.strip()}
 
     def log(self, text):
@@ -445,8 +446,8 @@ class Recover:
         node = self.b.node(sf, pid)
         ut.numbered.clear()
         text = ut.document(obj.type.value, fid, node, tree, ref)
-        if ut.numbered:
-            self.notes['PropertyName left empty: a build keeps only a number made from it'].append(f'{t} {pid} in {sf.name}: {", ".join(dict.fromkeys(ut.numbered))}')
+        for why in dict.fromkeys(why for _, why in ut.numbered):
+            self.notes[f'PropertyName: {why}'].append(f'{t} {pid} in {sf.name}: {", ".join(dict.fromkeys(f for f, w in ut.numbered if w == why))}')
         return [(fid, ef.sprite_key(text, tree) if t == 'Sprite' else text)]
 
     def strings(self):
@@ -455,6 +456,21 @@ class Recover:
             folder = self.managed
             self.code_words = words.code_strings(sorted(folder.glob('*.dll'))) if folder.is_dir() else set()
         return self.code_words
+
+    def property_name(self, number):
+        """(a name with this PropertyName number, None or why it is not the original): looked up among everything the build
+        names; where that does not give exactly one, a made-up name that has the number, so that the rebuilt game finds the same."""
+        if not hasattr(self, 'by_number'):
+            paths = (part for path in self.names.names.values() for part in path.split('/'))
+            found = (*self.words.values(), *self.names.properties.values(), *paths)
+            self.by_number = animation_names.by_number([*self.strings(), *(s for s in found if not s.startswith(('unknown_', '_unknown_')))])
+        number &= 0xffffffff
+        name = self.by_number.get(number)
+        if isinstance(name, str):
+            return name, None
+        why = 'two names in the build give the same number, so neither was chosen; a made-up name that gives it too was written' if name else \
+            'the build keeps only a number made from the name, and no name in it gives the number; a made-up name that does was written'
+        return self.names.made_up(number, 'unknown_'), why
 
     def fields(self, sf, v):
         """{CRC32: name} of the fields a script serializes; for None, of every animator parameter in the game."""

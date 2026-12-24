@@ -36,6 +36,18 @@ def _with_parts(n):
 COMMON = {zlib.crc32(p.encode()) & 0x0fffffff: p for n in _LISTED if n.startswith('material.') for p in _with_parts(n[9:])}      # of Unity's own shaders
 
 
+def by_number(strings):
+    """{CRC32: the name}, or a sorted tuple of all the names where several give the same number: none of them can be chosen."""
+    out = {}
+    for s in strings:
+        c = zlib.crc32(s.encode('utf-8', 'surrogateescape'))
+        had = out.setdefault(c, s)
+        if had != s:
+            had = had if isinstance(had, tuple) else (had,)
+            out[c] = had if s in had else tuple(sorted((*had, s)))
+    return out
+
+
 def wanted(bindings):
     """{('shape', CRC32)} and {('material', low 28 bits)} the bindings of a clip need names for."""
     out = set()

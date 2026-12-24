@@ -164,13 +164,31 @@ class Written(unittest.TestCase):
         value = {f'bytes[{i}]': i for i in range(16)}
         self.assertEqual(unity_text.field_text(node, value, None), '  h:\n    serializedVersion: 2\n    Hash: 000102030405060708090a0b0c0d0e0f\n')
 
-    def test_a_property_name_that_is_lost_is_noted(self):
-        node = unity_text.Node('PropertyName', 'speed', 1, [unity_text.Node('int', 'id', 1, [])])
-        for number, noted in ((0, []), (-77, ['speed'])):
+    def test_a_property_name_is_written_as_the_name_that_has_its_number(self):
+        node = unity_text.Node('PropertyName', 'speed', 1, [unity_text.Node('string', 'id', 1, [])])
+        known = {-77: ('quick', None), 5: ('unknown_x', 'made up')}
+        unity_text.NAME_OF = known.__getitem__
+        try:
+            for number, text, noted in (('0', '', []), ('-77', 'quick', []), ('5', 'unknown_x', [('speed', 'made up')])):
+                unity_text.numbered.clear()
+                self.assertEqual(unity_text.field_text(node, {'id': number}, None), f'  speed: {text}\n')
+                self.assertEqual(unity_text.numbered, noted)
+            array = unity_text.Node('Array', 'Array', 1, [unity_text.Node('int', 'size', 1, []), unity_text.Node('PropertyName', 'data', 1, node.children)])
+            listed = unity_text.Node('PropertyName', 'names', 1, [array])            # as generated layouts name it
+            self.assertEqual(unity_text.field_text(listed, [{'id': '-77'}], None), '  names:\n  - quick\n')
+        finally:
+            unity_text.NAME_OF = None
             unity_text.numbered.clear()
-            unity_text.field_text(node, {'id': number}, None)
-            self.assertEqual(unity_text.numbered, noted)
-        unity_text.numbered.clear()
+
+    def test_the_table_of_exposed_references_is_a_list_keyed_by_names(self):
+        table = unity_text.Node('ExposedReferenceTable', 'm_ExposedReferences', 1, [])
+        unity_text.NAME_OF = {254213878: ('speed', None), -77: ('a b', None)}.__getitem__
+        try:
+            got = unity_text.field_text(table, {'m_References': [('254213878', 'x'), ('-77', 'y'), ('0', 'z')]}, lambda v, n: f'<{v}>')
+            self.assertEqual(got, '  m_ExposedReferences:\n    m_References:\n    - speed: <x>\n    - a b: <y>\n    - : <z>\n')
+            self.assertEqual(unity_text.field_text(table, {'m_References': []}, None), '  m_ExposedReferences:\n    m_References: []\n')
+        finally:
+            unity_text.NAME_OF = None
 
 
 if __name__ == '__main__':

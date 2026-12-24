@@ -267,6 +267,13 @@ class PathNames:
 
     def invent(self, crc, stem='unknown_'):
         """A path with exactly this CRC32, for a path no hierarchy has: the build binds the same hash as shipped."""
+        name = self.made_up(crc, stem)
+        if name:
+            self.names[crc] = name
+        return name
+
+    def made_up(self, crc, stem):
+        """A name that has this CRC32 and says that it is made up."""
         chars = b'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
         if not hasattr(self, 'tails'):
             self.tails = {}                       # effect of the last three characters on any CRC state
@@ -282,9 +289,8 @@ class PathNames:
                     start = head + bytes((a, b, c))
                     tail = self.tails.get(zlib.crc32(start + b'\0\0\0') ^ crc)
                     if tail:
-                        self.names[crc] = (start + tail).decode()
                         assert zlib.crc32(start + tail) == crc
-                        return self.names[crc]
+                        return (start + tail).decode()
         return None
 
     def find(self, wanted):

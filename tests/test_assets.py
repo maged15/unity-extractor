@@ -1,11 +1,11 @@
 """Checks for recovered assets: atlases, names that are taken, fonts and terrain light. Everything here is made up on the spot."""
-import collections, struct, sys, tempfile, unittest
+import collections, struct, sys, tempfile, unittest, zlib
 from pathlib import Path
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-import editor_forms as ef, game_settings, project_files as pf, recover, three_way  # noqa: E401,E402
+import animation_names, editor_forms as ef, game_settings, project_files as pf, recover, three_way  # noqa: E401,E402
 from PIL import Image  # noqa: E402
 
 
@@ -167,6 +167,29 @@ class Splash(unittest.TestCase):
         self.assertIn('spriteMode: 2', meta)
         self.assertIn('        x: 100\n        y: 40\n        width: 270\n        height: 440\n', meta)
         self.assertIn(f'213: {fid}', meta)
+
+
+class PropertyNames(unittest.TestCase):
+    def test_a_number_two_names_give_is_not_chosen(self):
+        other = ef.PathNames().made_up(zlib.crc32(b'speed'), 'other_')
+        got = animation_names.by_number(['speed', other, 'jump', 'speed', other])
+        self.assertEqual(got[zlib.crc32(b'jump')], 'jump')
+        self.assertEqual(got[zlib.crc32(b'speed')], tuple(sorted(('speed', other))))
+
+    def test_one_name_is_written_and_otherwise_a_made_up_one_with_the_same_number(self):
+        x = object.__new__(recover.Recover)
+        x.names, x.words, x.strings = ef.PathNames(), {}, lambda: {'speed'}
+        x.names.names[1] = 'Root/door'
+        twin = x.names.made_up(zlib.crc32(b'jump'), 'other_')
+        x.words = {1: 'jump', 2: twin}
+        signed = lambda s: zlib.crc32(s.encode()) - (1 << 32 if zlib.crc32(s.encode()) >> 31 else 0)
+        for name in ('speed', 'door'):
+            self.assertEqual(x.property_name(signed(name)), (name, None))
+        for name, why in (('jump', 'two names'), ('nowhere', 'no name')):
+            got, said = x.property_name(signed(name))
+            self.assertNotIn(got, ('jump', twin, 'nowhere'))
+            self.assertEqual(zlib.crc32(got.encode()), zlib.crc32(name.encode()))
+            self.assertIn(why, said)
 
 
 class FontsAndTerrain(unittest.TestCase):
