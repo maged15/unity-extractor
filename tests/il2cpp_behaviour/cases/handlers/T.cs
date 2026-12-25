@@ -245,4 +245,23 @@ public static class T
     }
     public static void M0023(int k) { log = ""; told = "t"; spots = new int[] { 1, 2, 3, 4 }; Final(k); }
     public static void M0024(int k) { log = ""; told = "t"; spots = new int[] { 1, 2, 3, 4 }; Final2(k, new int[3]); }
+
+    // nothing is chosen for one number, and the error of using it belongs to the try block, although the same number is handed on right after it
+    class Box { public int a = 1; }
+    [MethodImpl(MethodImplOptions.NoInlining)] static int Take(int k) { log += "t"; if (k == 9) throw new Bad(k); return k; }
+    [MethodImpl(MethodImplOptions.NoInlining)] static int Chosen(int k, int n)
+    {
+        var box = new Box();
+        try { Box c = k == n ? null : box; c.a += 2; log += Take(k); } catch (Exception e) { log += "c" + e.GetType().Name; }
+        return box.a;
+    }
+    public static int M0025(int k) { log = ""; return Chosen(k & 15, 8); }
+    [MethodImpl(MethodImplOptions.NoInlining)] static int Chosen2(int k)
+    {
+        var box = new Box(); int i = 1;
+        try { i += Take(k); } finally { log += "acc" + i; count = Math.Max(count, i); }
+        try { try { { Box c = k == 24 ? null : box; c.a += 2; } try { i += Take(k); } finally { log += "in" + i; } if ((k & 7) == 7) throw new Bad(7); } finally { log += "f"; } } catch (Exception e) { log += "o" + e.GetType().Name; }
+        return box.a + i;
+    }
+    public static int M0026(int k) { log = ""; count = 0; return Chosen2(k); }
 }

@@ -414,6 +414,11 @@ class X64(Lifter):
 
         def repeated(b, other):
             """Whether code after a check still has the read it was for: one whose result nobody uses is left out, and only its check stays."""
+            last = next((c for c in b.code[::-1] if c[2] in ('cmp', 'test')), None)
+            rows = operands(last[3]) if last else ()
+            null = len(rows) == 2 and (last[2] == 'test' and rows[0] == rows[1] or last[2] == 'cmp' and rows[1] in ('0', '0x0'))
+            if rows and last[2] == 'cmp' and not null and rows[0] in PART and re.fullmatch(r'0x[0-9a-f]+|\d+', rows[1]) and any(c[2] in ('je', 'jne') for c in b.code[-1:]):
+                return False                                               # `x == 24 ? null : y`: no read asks that again
             asked = {r for c in b.code[-3:] if c[2] in ('cmp', 'test') for r in regs(c[3])}
             copied = [tuple(PART[w][0] for w in operands(c[3])) for c in b.code if c[2] in ('mov', 'movsxd') and all(w in PART for w in operands(c[3]))]
             for x, y in copied[::-1] + copied:                             # the same number in another register
@@ -430,7 +435,7 @@ class X64(Lifter):
                     if asked & {r for m in re.findall(r'\[([^]]*)\]', c[3]) for r in regs(m)}:
                         return True
                     if c[2] == 'call':
-                        if self.conv.ints[0] in asked:                     # a method of the object: calling it asks the same
+                        if null and self.conv.ints[0] in asked:                     # a method of the object: calling it asks the same
                             return True
                         break
                     rows = operands(c[3])
