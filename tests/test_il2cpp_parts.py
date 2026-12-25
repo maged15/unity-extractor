@@ -384,8 +384,10 @@ class SharedRethrow(unittest.TestCase):
 class LoopsAroundFinally(unittest.TestCase):
     """A loop goes on with a new value: it is written before the try block is left, so before the finally block runs."""
     def edge(self, says, same_try=False):
-        t = SimpleNamespace()
+        t = Block(0)
         inside, after, last = Block(1), Block(2), Block(3)
+        for i, b in enumerate((inside, after, last)):
+            b.index = i
         phi, other = (E('phi', {'at': (2, r), 'of': (), 'kind': 'whole', 'args': []}, 64) for r in ('rbx', 'rsi'))
         last.stmts, last.term = [E('store', ('local', 0, prim('long'), (), says(phi, other)), 0)], ('endfinally',)
         w = object.__new__(il.Writer)
