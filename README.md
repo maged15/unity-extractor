@@ -111,7 +111,8 @@ ignore rule like `*~` leaves these folders out.
 | **Released game** (Il2Cpp) | 6000.3 | Recovered without its code | Scenes and assets come back, script values do not |
 | **Test game** made for this | 2022.3 | Recovered, built again, compared | Used for every change |
 
-**Nobody has played any of these builds yet**, and the large game has not been built again since the last fixes. In detail:
+**No person has played these builds yet.** Two of the small games were played by a script, next to the original and for a
+short time. The large game has not been built again since the last fixes. In detail:
 
 - **A small game made for testing** (Unity 2022.3) was recovered from nothing, opened and built in Unity, and the result
   compared with the original.
@@ -124,8 +125,10 @@ ignore rule like `*~` leaves these folders out.
   16,070 terrain trees, the one that stands exactly on the terrain's far edge. Such a tree is now written the smallest
   possible step inside, which kept them all in tests
 - **A small released Il2Cpp game** (Unity 2020.3, Universal Render Pipeline, Windows x64, Addressables) comes back as a whole
-  project in 75 seconds: scenes, prefabs, sounds, all 29 of its shaders and its own code as C# source. **It was opened and
-  built in Unity 2022.3, not in the 2020.3 it was made with, and nobody has played the result yet.**
+  project in 75 seconds: scenes, prefabs, sounds, all 29 of its shaders and its own code as C# source. It was opened and
+  built in Unity 2022.3, not in the 2020.3 it was made with. With the original releases of its three open-source libraries, a
+  Linux build of it was played by a script beside the original for 43 seconds, and looked and played the same. **Longer play,
+  other menus, saving and multiplayer were not tried.**
 - **A small released Mono game** (Unity 2019.4, Built-in Render Pipeline, Linux x64) was recovered, opened and built in Unity
   2022.3 without errors or missing scripts, and compared object by object with the shipped game. Most differences come from the
   newer Unity version; the mistakes found that way are fixed since. All 47 of its

@@ -475,7 +475,9 @@ class X64(Lifter):
             for b in checks:
                 for t in guard.chain(b.code[calls(b)[-1]][0]) or () if calls(b) else ():
                     if b not in t.body and ups.get(b) and all(q in t.body for q in ups[b]):
-                        t.body.add(b)
+                        for u in self.trys:                                # and all those around it
+                            if u is t or t.begin in u.body:
+                                u.body.add(b)
                         more = True
         there = guards.dominators(start, blocks)[0]
         if any(b in there and any(b not in t.body and b.at not in (t.back or ()) for t in c) for b, c in chains.items() if c):
@@ -554,7 +556,9 @@ class X64(Lifter):
             while areas and not found:
                 for ring in rings(areas.pop()):
                     ways = {b: [q for q in seen if q not in ring and b in q.next] for b in ring}
-                    entries = [b for b in ring if ways[b]]
+                    entries = [b for b in ring if ways[b] or b is first]
+                    if not entries:
+                        continue
                     if len(entries) < 2:
                         areas.append(ring - set(entries))
                         continue

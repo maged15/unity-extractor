@@ -1269,7 +1269,7 @@ class Lifter:
                 b.defs[a] = E('tr', (e,), 32)
             e.a = {'at': (b.index, v), 'of': (a, c), 'kind': 'pair', 'args': []}
         elif hint.get('scaled'):
-            e = E('phi', {'at': (b.index, v), 'of': (v,), 'kind': 'scaled', 'size': hint['scaled'], 'args': []}, 32, False, INT)
+            e = E('phi', {'at': (b.index, v), 'of': (v,), 'kind': 'scaled', 'size': hint['scaled'], 'rest': hint.get('rest', 0), 'args': []}, 32, False, INT)
             b.defs[v] = E('mul', (E('sx', (e,), 64), const(hint['scaled'])), 64)
             if hint.get('rest'):
                 b.defs[v] = E('add', (b.defs[v], const(hint['rest'])), 64)
@@ -1317,7 +1317,7 @@ class Lifter:
                 if kind == 'scaled':
                     size = e.a['size']
                     terms, off = self.split(x)
-                    rest = self.hints.get(e.a['at'], {}).get('rest', 0)
+                    rest = e.a['rest']                                       # what this pass reckoned with
                     if off % size and not rest and not terms and (*e.a['at'], 'rest') not in self.banned:
                         self.hints[e.a['at']]['rest'] = off % size
                         self.changed = True
@@ -1355,7 +1355,7 @@ class Lifter:
         vals = [real(x) for _, x in rows if real(x) is not e]
         if e.t is None and not e.f and ways and kind == 'whole' and e.w == 64:
             ts = [x.t for x in vals if not isc(x, 0) and x.op != 'undef']
-            if ts and all(t is not None for t in ts) and not any(x.op == 'klass' for x in vals) and all(self.s.reference(t) for t in ts):
+            if ts and all(t is not None for t in ts) and not any(x.op in ('klass', 'statics') for x in vals) and all(self.s.reference(t) for t in ts):
                 e.t = functools.reduce(self.s.common, ts)
         if vals and all(self.equal(x, vals[0]) for x in vals[1:]):
             e.op, e.a = 'same', vals[0]
@@ -1481,11 +1481,11 @@ class Lifter:
                 x = real(x.a[0]) if x.op == 'zx' and e.a['kind'] == 'whole' else x
                 if any(x is y for y in firm):
                     continue
-                if x.t is not None and not isc(x):
-                    ts.append(x.t)
-                elif x.op == 'klass':
+                if x.op in ('klass', 'statics'):                            # its type is that of the class, not of an object
                     ts = []
                     break
+                if x.t is not None and not isc(x):
+                    ts.append(x.t)
             if ts and not e.f:
                 t = ts[0]
                 for u in ts[1:]:
@@ -1706,7 +1706,7 @@ class Lifter:
     def whole_load(self, vs, path, t):
         """One load in place of those of all its parts, where nothing can have changed it in between."""
         at, start = None, min(v.seq for v in vs)
-        if self.placed:
+        if self.placed or path and self.hidden_field(path[-1][0]):
             pass
         elif self.steady(start, self.seq + 1, vs[0].block):
             at = self.b
@@ -2224,11 +2224,36 @@ class Lifter:
             return self.stack_choice(e, off, n)
         picked = lambda x: n == 8 and not off and (self.strings(x) or x.op == 'select' and self.references_only(x))
         if not all(real(x).op == 'const' or picked(real(x)) for _, x in rows):
-            return None
+            return self.each_way(e, off, n)
         got = [(q, self.fixed_load(real(x).a + off & mc.MASK[64], n) if isc(real(x)) else self.load(x, n)) for q, x in rows]
+        return self.brought(e, off, n, got)
+
+    def each_way(self, e, off, n):
+        """A field on one way and a constant on another, read by one load after both: each is read at the end of its own way."""
+        rows = [(q, real(x)) for q, x in e.a['args']]
+        if not any(isc(x) for _, x in rows) or not self.steady(-1, self.seq + 1, e.block):
+            return None                                                    # without a constant the address is a `ref`
+        if not all(isc(x) or (x.op == 'statics' or x.op == 'add' and x.t is None) and q.live == {e.block.index} for q, x in rows):
+            return None
+        got, here = [], (self.b, self.seq)
+        for q, x in rows:
+            if isc(x):
+                got.append((q, self.fixed_load(x.a + off & mc.MASK[64], n)))
+                continue
+            self.b, self.seq = q, max((v.seq for v in q.stmts), default=0)
+            try:
+                v = self.load(binary('add', x, const(off)), n)
+            finally:
+                self.b, self.seq = here
+            if v.op != 'load':
+                return None
+            got.append((q, v))
+        return self.brought(e, off, n, got)
+
+    def brought(self, e, off, n, got):
         ts = [v.t for _, v in got]
         r = E('phi', {'at': (e.block.index, ('at', *e.a['at'], off)), 'of': (), 'kind': 'whole', 'args': got}, 8 * n)
-        if all(t is not None for t in ts) and not any(v.op == 'klass' for _, v in got):
+        if all(t is not None for t in ts) and not any(v.op in ('klass', 'statics') for _, v in got):
             r.t = functools.reduce(self.s.common, ts)
         r.block = e.block
         self.phis.append(r)
@@ -2288,14 +2313,14 @@ class Lifter:
             self.other_class(x, why)
             raise Unknown(why)
         if any(o < off or o + size > off + n for o, size, *_ in cells):
-            return self.store_parts(kind, x, y, addr, off, n, value, cells)
+            return self.store_parts(kind, x, y, off, n, value, cells)
         for o, size, path, t in cells:
             v = value if size == n else self.slice(value, o - off, size, n)
             self.emit(E('store', (kind, x, y, path, self.typed(v, t)), 0, False, t))
             if len(path) > 1 or kind in ('elem', 'ref', 'local'):
                 self.join_stores()
 
-    def store_parts(self, kind, x, y, addr, off, n, value, cells):
+    def store_parts(self, kind, x, y, off, n, value, cells):
         """A write that ends inside a field, or that a struct has fields of several sizes for: whole fields as far as they
         go, and for the rest the number with some of its bytes put in."""
         touched = {i for o, size, *_ in cells for i in range(max(o, off), min(o + size, off + n))}
@@ -2321,13 +2346,13 @@ class Lifter:
                     self.emit(E('store', (kind, x, y, path, self.typed(E('fneg', (as_float(same.a[0]),), 8 * size, True), t)), 0, False, t))
                     continue
             if number is not None:
-                self.put_in(kind, x, y, binary('add', addr, const(number[0] - off)), number, a, b, value, off, n)
+                self.put_in(kind, x, y, number, a, b, value, off, n)
             elif zero and around:
                 self.clear_part(kind, x, y, min(around, key=lambda c: c[1]), a, b)
             else:
                 raise Unknown('a write to part of a field')
 
-    def put_in(self, kind, x, y, addr, cell, a, b, value, off, n):
+    def put_in(self, kind, x, y, cell, a, b, value, off, n):
         """The bytes a to b of a number, taken from a value written at off."""
         o, size, path, t = cell
         w, shift, some = 8 * size, 8 * (a - o), (1 << 8 * (b - a)) - 1
@@ -2339,7 +2364,7 @@ class Lifter:
             raise Unknown('a write to part of a field')
         same = self.changed_part(v, kind, x, y, path, shift, w, some)
         if same is None:
-            old = self.load(addr, size)
+            old = self.emit(E('load', (kind, x, y, path), w, False, t))
             kept = binary('and', as_int(old), const((1 << w) - 1 & ~(some << shift), w))
             same = kept if isc(v, 0) else binary('or', kept, const(v.a << shift, w) if v.op == 'const' else binary('shl', zx(as_int(v), w), const(shift, 8)))
         self.emit(E('store', (kind, x, y, path, self.typed(same, t)), 0, False, t))
@@ -2593,8 +2618,10 @@ class Lifter:
 
     def hides(self, t):
         """True for structs with fields this method cannot name."""
-        mine = self.m.image_of[self.d.declaring]
-        return any(self.p.type(self.m.fields[f].type).attrs & 7 != 6 and self.m.image_of[self.p.field_owner(f)] is not mine for _, _, path, _ in self.s.leaves(t) for f, _ in path)
+        return any(self.hidden_field(f) for _, _, path, _ in self.s.leaves(t) for f, _ in path)
+
+    def hidden_field(self, f):
+        return self.p.type(self.m.fields[f].type).attrs & 7 != 6 and self.m.image_of[self.p.field_owner(f)] is not self.m.image_of[self.d.declaring]
 
     def join_stores(self):
         """Fields of a struct written one after the other out of one value: the struct as a whole."""
@@ -2602,7 +2629,7 @@ class Lifter:
         for cut in range(len(path)):
             t = path[cut][1]
             leaves = self.s.leaves(t) if t.value else ()
-            if not leaves or len(leaves) == 1 and not self.hides(t):
+            if not leaves or len(leaves) == 1 and (not self.hides(t) or cut and self.hidden_field(path[cut - 1][0])):
                 continue
             (below, names), front, got = self.s.below(t), path[:cut], {}
             here = lambda q: q.a[0] == kind and (q.a[1] is x or isinstance(x, E) and isinstance(q.a[1], E) and self.equal(q.a[1], x) or q.a[1] == x) and (q.a[2] is y or not isinstance(y, E) or isinstance(q.a[2], E) and self.equal(q.a[2], y))

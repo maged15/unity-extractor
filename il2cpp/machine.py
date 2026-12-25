@@ -511,6 +511,9 @@ def compare(op, x, y):
             return c if op == 'ne' else negate(c)
         if op in ('eq', 'ne') and x.op == 'zx':
             return compare(op, x.a[0], const(0, x.a[0].w))
+        if op in ('eq', 'ne') and x.op == 'or' and w == 64 and all(real(v).t is not None and not real(v).t.value and real(v).t.kind != 'ptr' for v in x.a):
+            p, q = (compare(op, real(v), const(0, 64)) for v in x.a)       # two objects tested at once
+            return E('and' if op == 'eq' else 'or', (p, q), 1)
         if op == 'uge':
             return const(1, 1)
         if op == 'ult':

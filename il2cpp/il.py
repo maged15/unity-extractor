@@ -1023,6 +1023,8 @@ class Writer:
                     owner = Type('inst' if cls else 'def', self.p.full[self.m.methods[k].declaring], self.m.methods[k].declaring, tuple(cls))
                     self.push(o)
                     return self.token(0xfe07, self.asm.method_token(k, owner, own))
+            if not t.byref and self.moved_pointer(e):
+                return self.native(e)
             return self.push(e)
         w, f = self.x.natural(t)
         s = self.s.simple(t)
@@ -1256,11 +1258,40 @@ class Writer:
         elif op in ('sdiv', 'srem', 'udiv', 'urem') and e.w < 32:
             raise Unknown('a division of small numbers')
         else:
-            if x.t is not None and x.w == 64 and not self.s.simple(x.t):
+            if self.moved_pointer(e):
+                self.native(e)
+                return self.op(0x6e)                                       # the number, as all code around it takes it
+            if any(v.t is not None and v.w == 64 and not self.s.simple(v.t) for v in (x, y)):
                 raise Unknown('arithmetic with an address')
             self.push(x)
             self.push(y)
         self.op(BIN[op])
+
+    def raw(self, v):
+        return v.t is not None and v.w == 64 and v.t.kind == 'ptr' and not v.t.byref
+
+    def moved_pointer(self, e):
+        """True for an unsafe pointer that some bytes are added to or taken from."""
+        return e.op in ('add', 'sub') and e.w == 64 and e.t is None and any(self.raw(v) or self.moved_pointer(v) for v in map(real, e.a[:2]))
+
+    def native(self, v):
+        """Push a value as what pointer arithmetic takes."""
+        v = real(v)
+        if self.raw(v):
+            return self.push(v)
+        if self.moved_pointer(v) and id(v) not in self.home:
+            x, y = map(real, v.a[:2])
+            if v.op == 'add' and isc(y) and mc.SIGN(y.a, 64) < 0:
+                self.native(x)
+                self.native(const(-y.a, 64))
+                return self.op(0x59)
+            self.native(x)
+            self.native(y)
+            return self.op(BIN[v.op])
+        if v.t is not None and v.w == 64 and not self.s.simple(v.t):
+            raise Unknown('arithmetic with an address')
+        self.push(v)
+        self.op(0xd3)
 
     def sides(self, c):
         """Push both sides of a comparison."""

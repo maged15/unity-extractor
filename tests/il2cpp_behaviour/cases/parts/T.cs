@@ -58,4 +58,20 @@ public static class T
     public static void M0018(int k) { var p = new Purse(); p.all[1] = p.money; p.money = decimal.One; p.all[2] = decimal.MinusOne; got = Sum(Sum(p.all[1], p.all[2]), p.money).ToString(System.Globalization.CultureInfo.InvariantCulture); }
     public static void M0019(int k) { var a = new Purse(); var b = new Purse { id = Guid.Empty, day = default }; if (k > 0) { b.id = a.id; b.day = a.day; } got = b.id + " " + b.day.Ticks; }
     public static void M0020(int k) { decimal? d = k > 1 ? purse.all[0] : (decimal?)null; got = d.HasValue ? "has" : "none"; }
+
+    // one load after a choice between places: fields of several objects, or a field and a constant
+    public class Names { public string a = "first", b = "second", c = null; public static string shared = "shared"; public int[] numbers = { 3, 1, 2 }; }
+    static Names names = new Names();
+    static string text = "text", none = null;
+    static int calls;
+    static string Next() { calls++; return "n" + calls; }
+    public static void M0021(int k) { got = (k > 3 ? names.a : "literal") + (k < 1 ? text : "other"); }
+    public static void M0022(int k) { string s; switch (k) { case 0: s = names.a; break; case 1: s = names.b; break; case 2: s = names.c; break; case 3: s = Names.shared; break; default: s = string.Empty; break; } got = s ?? "null"; }
+    public static void M0023(int k) { var n = k > 2 ? names : null; got = n != null ? n.b : "nobody"; }
+    public static void M0024(int k) { string s = k > 2 ? text : "before"; text = Next(); got = s + text; text = "text"; calls = 0; }
+    public static void M0025(int k) { object a = k > 1 ? names : null, b = k > 4 ? text : null; if (a == null && b == null) got = "neither"; else if (a != null || b != null) got = "one"; }
+    public static void M0026(int k) { var n = k > 2 ? names : null; string s = k > 1 ? n.a : "safe"; got = s; }
+    // a struct inside a struct, neither with fields that can be named
+    static DateTimeOffset stamp = new DateTimeOffset(2001, 2, 3, 4, 5, 6, TimeSpan.FromHours(2)), last;
+    public static void M0027(int k) { DateTimeOffset d; if (k > 2) d = stamp; else d = default(DateTimeOffset); last = d; got = last.Ticks + " " + d.Offset.Ticks; }
 }

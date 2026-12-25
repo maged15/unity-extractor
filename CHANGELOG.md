@@ -64,6 +64,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 - Il2Cpp in Windows builds: delegates that share their constructor's code, and `finally` blocks that pass an exception on the
   way newer Unity versions do it, no longer cost the whole method. Loops that are entered at more than one place are read
   whatever their form.
+- Il2Cpp: writes to a part of a field, to fields that share their bytes and to the unused bytes between fields, structs that
+  are copied in other pieces than their fields (`decimal`, `Guid`, `BigInteger`), and `async` methods whose awaiter is a
+  single hidden field come back. So does code that uses internals of another assembly that allows it.
 - Il2Cpp: virtual calls of generic methods, tables of numbers and strings, `async` state machines that are started from
   shared code, and helpers of C++ libraries come back in many more methods.
 - Il2Cpp: a clean-up loop without an end made the tool hang, `0.0` and `-0.0` counted as the same when copies of code were
