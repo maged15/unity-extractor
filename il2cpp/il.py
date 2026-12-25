@@ -5,7 +5,7 @@ import finals
 import guards
 import machine as mc
 from assembly import PROPERTIES, packed
-from machine import E, as_int, binary, compare, const, isc, negate, real, tr, zx
+from machine import E, as_int, binary, compare, const, isc, known_bits, negate, real, tr, zx
 from program import Type, prim
 from native import Border
 from shapes import BYTES, CAST, NULL, RANGE, SIGNED, TooLong, Unknown
@@ -1661,6 +1661,8 @@ class Writer:
         """How far an index can go, from the comparison that guards it."""
         if i.op == 'and' and isc(real(i.a[1])) and real(i.a[1]).a < 1024:
             return real(i.a[1]).a + 1
+        if known_bits(i) <= 8:                                          # the answer of a comparison, say
+            return 1 << known_bits(i)
         for _ in range(12):
             preds = [q for q in b.preds if q.index in self.live and b in self.x.targets(q)]
             if len(preds) != 1:

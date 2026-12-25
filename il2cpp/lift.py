@@ -5,7 +5,7 @@ the types of what they start from, calls to methods through the program's tables
 the instruction they stand for (new, box, throw, ...). Loops need types before their bodies were seen: what one pass
 learns about them is handed to the next, until nothing changes. Whatever has no certain meaning raises Unknown.
 """
-import bisect, collections, copy, functools, re, struct, sys, time
+import bisect, collections, copy, functools, itertools, re, struct, sys, time
 
 import cxx
 import guards
@@ -3087,41 +3087,72 @@ class Lifter:
         return k, cls, ()
 
     def generic_virtual(self, target):
-        """A virtual call of a generic method: the runtime is asked for the one that belongs to the object."""
+        """A virtual call of a generic method: the runtime is asked for the one that belongs to the object. From Unity 2021.2 on
+        a method has a second address for that, and its place in the table of the object is looked up in it."""
         found = real(target.a[0])
-        if found.op != 'helper' or target.a[1] != 0 or any(target.a[2:]):
+        if found.op != 'helper' or target.a[1] not in ((0, self.p.w) if self.m.version >= 29 else (0,)) or any(target.a[2:]):
             return False
-        x, y = (real(v) for v in found.a[1][:2])
-        for mark, o in ((y, x), (x, y)):                                       # through the method table, through an interface
-            if mark.op == 'usage' and mark.a[0] == 'method' and mark.a[1][1] is not None:
-                k, cls, own = self.p.spec(mark.a[1][1])
-                d = self.m.methods[k]
-                through = bool(self.m.types[d.declaring].flags & 0x20)
-                if not own or not d.flags & 0x40 or through != (mark is x) or not through and not (o.op == 'kfield' and real(o.a[0]).op == 'objklass'):
+        for o, mark in itertools.permutations([real(v) for v in found.a[1][:2]]):
+            if mark.op != 'usage' or mark.a[0] != 'method' or mark.a[1][1] is None:
+                continue
+            k, cls, own = self.p.spec(mark.a[1][1])
+            d = self.m.methods[k]
+            if not own or not d.flags & 0x40:
+                return False
+            through = self.m.types[d.declaring].flags & 0x20
+            if through and mark is real(found.a[1][0]):                        # one function that is given the method and the object
+                if target.a[1]:
                     return False
-                found.op = 'helped'
-                self.invoke(k, cls, own, True)
-                return True
+            elif o.op != 'kfield' or o is not real(found.a[1][0]):
+                return False
+            elif through:                                                      # through an interface, whose name the slow way to find it has
+                slow = next((h for h in self.asked(o) if h.op == 'helper' and len(h.a[1]) >= 2 and real(h.a[1][1]).op == 'klass'), None)
+                if slow is None or real(slow.a[1][1]).t.index != d.declaring:
+                    return False
+                slow.op = 'helped'
+            elif real(o.a[0]).op != 'objklass' or not self.its_place(o, mark):
+                return False
+            found.op = 'helped'
+            self.invoke(k, cls, own, True)
+            return True
         return False
+
+    def its_place(self, o, mark):
+        """Whether an entry of an object's method table is the one a method names: as a number, or read from the method."""
+        rest = [q for q in o.a[2:] if q]
+        if not rest:
+            return o.a[1] >= self.at['virtual']
+        if len(rest) != 1 or len(rest[0]) != 1 or o.a[1] != self.at['virtual'] + self.p.w:
+            return False
+        x, times = real(rest[0][0][0]), rest[0][0][1]
+        while x.op in ('zx', 'sx', 'tr', 'lo') or x.op == 'shl' and isc(real(x.a[1])):
+            times <<= real(x.a[1]).a if x.op == 'shl' else 0
+            x = real(x.a[0])
+        return times == 2 * self.p.w and x.op == 'kfield' and self.equal(real(x.a[0]), mark)
+
+    def asked(self, e):
+        """The values an address in the runtime's own data was found with."""
+        seen, todo = set(), [e]
+        while todo:
+            e = real(todo.pop())
+            if id(e) not in seen:
+                seen.add(id(e))
+                yield e
+                if e.op == 'phi':
+                    todo += [x for _, x in e.a['args']]
+                elif e.op == 'kfield':
+                    todo.append(e.a[0])
+                elif e.op in ('add', 'select', 'zx'):
+                    todo += [x for x in e.a if isinstance(x, E)]
 
     def interface(self, target):
         """A call through an interface: the slow way to find the method names object, interface and slot."""
-        seen, todo, found = set(), [target], None
-        while todo and found is None:
-            e = real(todo.pop())
-            if id(e) in seen:
-                continue
-            seen.add(id(e))
-            if e.op == 'helper':
-                args = [real(x) for x in e.a[1]]
-                if len(args) >= 3 and args[1].op == 'klass' and args[2].op in ('const', 'zx'):
-                    found = e
-            elif e.op == 'phi':
-                todo += [x for _, x in e.a['args']]
-            elif e.op == 'kfield':
-                todo.append(e.a[0])
-            elif e.op in ('add', 'select', 'zx'):
-                todo += [x for x in e.a if isinstance(x, E)]
+        found = None
+        for e in self.asked(target):
+            args = [real(x) for x in e.a[1]] if e.op == 'helper' else ()
+            if len(args) >= 3 and args[1].op == 'klass' and args[2].op in ('const', 'zx'):
+                found = e
+                break
         if found is None:
             return False
         obj, it, slot = real(found.a[1][0]), real(found.a[1][1]).t, real(found.a[1][2]).a

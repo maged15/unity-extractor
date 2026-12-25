@@ -420,7 +420,7 @@ class X64(Lifter):
         if any(c and t in c for t in left for c in chains.values()):
             raise Unknown('a try block that cannot be placed')
         there = guards.dominators(start, blocks)[0]
-        if any(b in there and any(b not in t.body for t in c) for b, c in chains.items() if c):
+        if any(b in there and any(b not in t.body and b.at not in (t.back or ()) for t in c) for b, c in chains.items() if c):
             raise Unknown('a try block without all of its code')
         ways, inside = collections.Counter(n for b in blocks.values() for n in b.next), {}
         for t in self.trys:
@@ -584,14 +584,15 @@ class X64(Lifter):
         base = scale = None
         limit = None
         lo = max(i - 24, 0)
-        entry = None
+        entry = index = None                                              # index: the register with the number of the entry, while that is certain
         for j in range(i - 1, lo - 1, -1):
             _, _, op, args = code[j]
             a = operands(args)
             if entry is None and op in ('mov', 'movsxd') and len(a) == 2 and '*' in a[1] and '[' in a[1]:
                 m = re.search(r'\[(\w+) \+ (\w+)\*(4|8)(?: ([+-]) (0x[0-9a-f]+))?\]', a[1])
                 if m:
-                    entry = m[1], int(m[3]), int(m[5], 16) if m[5] else 0
+                    entry, index = (m[1], int(m[3]), int(m[5], 16) if m[5] else 0), PART[m[2]][0]
+                    continue
             elif entry and base is None and op == 'lea' and a[0] == entry[0] and '[rip' in a[1]:
                 m = re.search(r'\[rip ([+-]) (0x[0-9a-f]+)\]', a[1])
                 base = code[j][0] + code[j][1] + (1 if m[1] == '+' else -1) * int(m[2], 16)
@@ -599,6 +600,12 @@ class X64(Lifter):
                 q = operands(code[j - 1][3])
                 if code[j - 1][2] == 'cmp' and re.fullmatch(r'(0x)?[0-9a-f]+', q[1]):
                     limit = int(q[1], 0) + (op == 'ja')
+            if index and a and a[0] in PART and PART[a[0]][0] == index and op not in READS:
+                if limit is None and op == 'and' and re.fullmatch(r'(0x)?[0-9a-f]+', a[1]) and PART[a[0]][1] >= 32:
+                    limit = int(a[1], 0) + 1                               # no more bits than these: there is no check
+                index = PART[a[1]][0] if op == 'mov' and a[1] in PART and PART[a[1]][1] >= 32 else None
+            elif op == 'call' or op in JUMPS or op == 'jmp':
+                index = None
         if entry is not None and base is None:                             # set long before, for several tables; the jump itself is checked later
             places = set()
             for at, size, op, args in code:
@@ -746,7 +753,9 @@ class X64(Lifter):
         terms, off = self.split(addr) if addr.op not in ('sp',) else ([], 0)
         off &= mc.MASK[64]
         if len(terms) == 1 and terms[0][0].t is None and terms[0][0].op not in ('klass', 'statics', 'sp', 'usage', 'method', 'objklass', 'kfield', 'helper', 'local', 'unbox') and terms[0][1] in (1, 2, 4, 8) and off > 0xfff and self.p.l.inside(off) and not self.p.l.writable(off):
-            return E('table', (terms[0][0], off, terms[0][1]), 8 * n)
+            e = E('table', (terms[0][0], off, terms[0][1]), 8 * n)
+            e.block = self.b                                              # what is known about the number is known here
+            return e
         return self.load(addr, n)
 
     def assign(self, text, v):
