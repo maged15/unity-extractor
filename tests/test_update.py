@@ -148,6 +148,7 @@ class Steps(Folder):
         self.assertEqual(e.exception.code, update.NOT_READY)
         self.assertFalse(changes.is_ready(self.work, self.base, self.theirs, self.ours))
 
+    @unittest.skipUnless((ROOT / 'packaging/smoke.py').is_file(), 'the downloads do not hold the packaging folder')
     def test_a_new_build_replaces_what_was_kept_of_another(self):
         spec = importlib.util.spec_from_file_location('smoke', ROOT / 'packaging/smoke.py')
         smoke = importlib.util.module_from_spec(spec)
