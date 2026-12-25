@@ -650,6 +650,39 @@ class InOrder(unittest.TestCase):
         self.assertEqual((x.reached, c.term[0], c.term[1].index), ({0, 1, 3}, 'jump', 1))
 
 
+class OtherLibraries(unittest.TestCase):
+    """What the compiler built into another library is private there: that library opens it, if it is written anew as well."""
+    def writer(self, doors, pleading, flags=1, name='secret'):
+        import il
+        w = object.__new__(il.Writer)
+        images = [SimpleNamespace(i=0), SimpleNamespace(i=1)]
+        w.m = SimpleNamespace(methods=[SimpleNamespace(declaring=1, flags=flags, name=name, slot=0xffff)], fields=[SimpleNamespace(type=0, name=name)], string=lambda n: n, image_of={0: images[0], 1: images[1]})
+        w.p = SimpleNamespace(field_owner=lambda f: 1, type=lambda t: SimpleNamespace(attrs=flags), outer={}, full={1: 'Lib.Box'})
+        w.x = SimpleNamespace(d=SimpleNamespace(declaring=0))
+        w.rec = SimpleNamespace(doors=frozenset(doors), pleading=pleading)
+        w.asm = SimpleNamespace(asked=set(), opened=set())
+        w.visible = lambda i: True
+        w.friend = w.descends = lambda i: False
+        return w
+
+    def test_a_library_that_is_written_anew(self):
+        w = self.writer({1}, True)
+        self.assertTrue(w.reach(0))
+        w.callable(0)
+        self.assertEqual((w.asm.asked, w.asm.opened), ({('Field', 0), ('MethodDef', 0)}, set()))
+
+    def test_only_when_nothing_else_was_left_and_the_library_can(self):
+        for doors, pleading in (({1}, False), (set(), True)):
+            w = self.writer(doors, pleading)
+            self.assertFalse(w.reach(0))
+            with self.assertRaises(Unknown):
+                w.callable(0)
+            self.assertFalse(w.asm.asked)
+
+    def test_a_field_without_a_name_in_the_source_stays_shut(self):
+        self.assertFalse(self.writer({1}, True, name='<Total>k__BackingField').reach(0))
+
+
 class OwnPlaces(unittest.TestCase):
     """A place on the stack that one variable leaves to another."""
     def machine(self, ways, handlers=()):

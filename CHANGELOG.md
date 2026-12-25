@@ -11,6 +11,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   (`[ThreadStatic]`); structs that the compiler copied in overlapping pieces; copies of a method that the compiler built in
   another way than the method itself, taken for it only when both decode to exactly the same code; constructors that set a
   field twice.
+- Il2Cpp: private members of one library that the compiler built into another one. The recovered library makes those few
+  `internal` and names the other as a friend (`InternalsVisibleTo`), so both compile.
+- Il2Cpp, Windows builds: places on the stack that several variables share, one after the other: `this`, a caught exception,
+  what a `finally` block holds back. Values with a flag (`DateTime?`) that are copied in pieces of odd sizes.
+- Il2Cpp: `checked` arithmetic, `await` on a plain `Task`, static properties with a hidden setter.
 - Il2Cpp: generic code of Linux builds with exactly eight assemblies was not found.
 - Recovered source is compiled against the full class library of an installed Unity editor, where there is one.
 
