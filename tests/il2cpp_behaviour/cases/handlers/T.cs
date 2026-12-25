@@ -195,4 +195,12 @@ public static class T
     public static void M0015(int k) { log = ""; left = k & 3; Spin(k); }
     public static void M0016(int k) { log = ""; left = k & 3; Locked(k); Say(System.Threading.Monitor.IsEntered(gate) ? "held" : "free"); }
     public static void M0017(int k) { log = ""; left = k & 3; Caught(k); }
+
+    // a read whose result nobody uses: only its range check is left in the machine code, and it still belongs to the try block
+    [MethodImpl(MethodImplOptions.NoInlining)] static void Unread(int k, int[] a) { int i = k & 3; for (int j = 0; j < 2; j++) { Say("j" + i); try { i += a[(k + 23) % 6]; } finally { i = left; Say("f"); } } }
+    [MethodImpl(MethodImplOptions.NoInlining)] static int Guarded(int k, int[] a) { int i = 0; try { lock (gate) { i += a[(k + 8) % 6]; } } finally { Say(System.Threading.Monitor.IsEntered(gate) ? "held" : "free"); } return 5; }
+    [MethodImpl(MethodImplOptions.NoInlining)] static int Swallowed(int k, int[] a) { int i = 0; try { i = a[k % 7]; } catch (IndexOutOfRangeException) { Say("caught"); } return k; }
+    public static void M0018(int k) { log = ""; left = 1; Unread(k, new int[4]); }
+    public static void M0019(int k) { log = ""; try { Say("" + Guarded(k, new int[4])); } finally { if (System.Threading.Monitor.IsEntered(gate)) System.Threading.Monitor.Exit(gate); } }
+    public static void M0020(int k) { log = ""; Say("" + Swallowed(k, new int[4])); }
 }

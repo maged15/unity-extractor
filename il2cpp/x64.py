@@ -33,6 +33,11 @@ def operands(text):
     return text.split(', ') if text else []
 
 
+def regs(text):
+    """The registers named in an operand, by their full names, without those that only find places on the stack or in the file."""
+    return {PART[w][0] for w in re.findall(r'[a-z][a-z0-9]*', text) if w in PART} - {'rsp'}
+
+
 def rings(area):
     """The parts of a graph in which every block leads to every other one."""
     number, low, stack, on, out = {}, {}, [], set(), []
@@ -405,10 +410,28 @@ class X64(Lifter):
         heads.update(x for x in getattr(guard, 'starts', ()) if x in there)
         blocks = cut()
         first, chains, checks = checked(), {}, set()
+
+        def repeated(b, other):
+            """Whether code after a check still has the read it was for: one whose result nobody uses is left out, and only its check stays."""
+            asked = {r for c in b.code[-3:] if c[2] in ('cmp', 'test') for r in regs(c[3])}
+            for _ in range(8):
+                if other.end[0] != 'jump' or not all(c[2] in IDLE or c[2] == 'jmp' for c in other.code):
+                    break
+                other = other.next[0]
+            for c in other.code:
+                if asked & {r for m in re.findall(r'\[([^]]*)\]', c[3]) for r in regs(m)}:
+                    return True
+                if c[2] == 'call':
+                    break
+            return False
+        lone = {n for b in blocks.values() if b.end[0] == 'if' for n, other in ((b.next[0], b.next[1]), (b.next[1], b.next[0]))
+                if self.only_throws(n) and calls(n) and not repeated(b, other)}
         for b in blocks.values():
             rows = calls(b)
             if self.only_throws(b) and not (rows and guard.chain(b.code[rows[-1]][0]) and self.raises_itself(b.code[rows[-1]])):
                 checks.add(b)                                            # one of the runtime's own errors: raised by the read or call that repeats it
+                if b in lone and guard.chain(b.code[calls(b)[-1]][0]):
+                    chains[b] = guard.chain(b.code[calls(b)[-1]][0])     # or here, where nothing repeats it
             elif rows:
                 chains[b] = guard.chain(b.code[rows[0]][0])
             elif b in first and any('[' in c[3] and '[rsp' not in c[3] and '[rip' not in c[3] for c in b.code):
@@ -590,7 +613,7 @@ class X64(Lifter):
 
     def arrange(self, first):
         """Blocks in an order where only loops lead back; loops and what they write."""
-        if self.apart:
+        if self.one_door:
             self.one_way_in(first)
         order, seen, stack = [], set(), [(first, iter(first.next))]
         seen.add(first)

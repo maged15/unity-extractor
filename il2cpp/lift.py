@@ -562,7 +562,7 @@ class Lifter:
 
     slots = None
     pieces = False                   # structs in fields without a name are read number by number
-    apart = False                    # copy the start of loops that are entered at more than one place
+    one_door = True                     # copy the start of loops that are entered at more than one place
     insist = False                    # take ways apart even where learning more might have been enough
 
     def filled(self, start, kinds, k):
@@ -1739,7 +1739,7 @@ class Lifter:
     def whole_load(self, vs, path, t):
         """One load in place of those of all its parts, where nothing can have changed it in between."""
         at, start = None, min(v.seq for v in vs)
-        if self.placed or path and len(self.s.leaves(t)) == 1 and self.tucked_away(path[-1]):
+        if self.placed or path and self.tucked_away(path[-1]):
             pass
         elif self.steady(start, self.seq + 1, vs[0].block):
             at = self.b
@@ -1868,7 +1868,12 @@ class Lifter:
         if len(bases) != 1:
             if any(x.op == 'cat' for x, _ in terms):                        # a pointer that goes around a loop in two halves of a vector register
                 self.goes_round([(v, 1) for x, _ in terms if x.op == 'cat' for v in x.a if real(v).op == 'phi' and str(real(v).a['at'][1]).startswith(('xmm', 'v'))])
-            raise Unknown('an address without a known start')
+            why = Unknown('an address without a known start')
+            try:                                                            # calls that share their last instructions: each way on its own, if nothing else helps
+                self.by_ways(terms, str(why), True)
+            except Ways as ways:
+                why.ways = ways
+            raise why
         base = bases[0][0]
         rest = [(x, k) for x, k in terms if x is not base]
         if base.op == 'sp':
@@ -2833,7 +2838,10 @@ class Lifter:
             return self.get(where[1])
         if kind == 'x':
             return join(self.get(f'{where[1]}.0'), self.get(f'{where[1]}.1'))
-        return self.stack_load(self.get(self.conv.stack).a + where[1] - self.pushed, 8)
+        top = real(self.get(self.conv.stack))
+        if top.op != 'sp':
+            raise Unknown('an argument on a stack of unknown height')
+        return self.stack_load(top.a + where[1] - self.pushed, 8)
 
     def argument(self, t, places):
         """The value a call passes for a parameter of type t."""
@@ -4398,7 +4406,7 @@ class Lifter:
         while b.index not in seen:
             seen.add(b.index)
             out += [(b, q) for q in b.stmts]
-            if b.term[0] != 'jump' or sum(q.done and b.term[1].index in q.live for q in b.term[1].preds) != 1:
+            if b.term is None or b.term[0] != 'jump' or sum(q.done and b.term[1].index in q.live for q in b.term[1].preds) != 1:
                 break
             b = b.term[1]
         return out

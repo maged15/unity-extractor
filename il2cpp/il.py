@@ -2334,7 +2334,7 @@ class Recovery:
                 x.lift(k, i, plain, opening)
             except NoWay:
                 x = self.last = self.machine(self.p, self.s, self.r)
-                x.insist, x.pieces, x.apart = again, pieces, True
+                x.insist, x.pieces, x.one_door = again, pieces, False
                 x.lift(k, i, plain, opening)
             # plain: a place on the stack is only sometimes a struct; opening: helpers without a name are read in place
             asm.banned = {t.name for t in x.solid}
