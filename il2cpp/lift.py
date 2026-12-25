@@ -198,12 +198,19 @@ class Runtime:
         """The exception a function of the runtime makes, by the name it mentions."""
         if self.what(a) == 'null':
             return NULL
-        calls, page = [], {}
         try:
             code = self.code(a)[:60]
         except (KeyError, Unknown):
             return None
-        for at, size, op, args in code:
+        if name := self.names_error(code):
+            return name
+        calls = [int(c[3].lstrip('#'), 16) for c in code if c[2] in ('call', 'bl', 'jmp', 'b') and c[3].lstrip('#').startswith('0x')]
+        return next((e for q in calls if depth < 4 and q != a and (e := self.error(q, depth + 1))), None)
+
+    def names_error(self, code):
+        """The exception whose name this code itself mentions: only the runtime's own functions do."""
+        page = {}
+        for at, size, op, args in code[:60]:
             to = None
             if op == 'lea' and (m := re.search(r'\[rip ([+-]) (0x[0-9a-f]+)\]', args)):
                 to = at + size + int(m[1] + m[2], 16)
@@ -212,8 +219,6 @@ class Runtime:
                 page[r] = int(v.lstrip('#'), 16)
             elif op == 'add' and (m := re.fullmatch(r'x\d+, (x\d+), #(0x[0-9a-f]+|\d+)', args)) and m[1] in page:
                 to = page[m[1]] + int(m[2], 0)
-            elif op in ('call', 'bl', 'jmp', 'b') and args.lstrip('#').startswith('0x'):
-                calls.append(int(args.lstrip('#'), 16))
             if to is not None:
                 try:
                     text = bytes(self.p.l.bytes(to, 64)).split(b'\0')[0]
@@ -221,7 +226,36 @@ class Runtime:
                     continue
                 if re.fullmatch(rb'[A-Z][A-Za-z]+Exception', text):
                     return 'System.' + text.decode()
-        return next((e for q in calls if depth < 4 and q != a and (e := self.error(q, depth + 1))), None)
+        return None
+
+    @functools.lru_cache(None)
+    def fails(self, a, depth=0):
+        """The exception of a function that does nothing but raise it. A part of a method that the compiler moved out, such as a
+        finally block that throws, ends in an error as well, but does the method's own work before."""
+        e = self.error(a)
+        if e is None or self.what(a) == 'null':
+            return e
+        code = self.code(a)
+        if self.names_error(code):
+            return e
+        inside, piece, plain = {c[0] for c in code}, False, True
+        for at, size, op, args in code:
+            to = args.split(', ')[-1].lstrip('#')
+            to = int(to, 16) if to.startswith('0x') else None
+            if op in ('call', 'bl', 'jmp', 'b') and to is not None and to not in inside:
+                role = self.what(to)
+                if self.p.at_code.get(to) or role not in (None, 'null', 'raise'):
+                    return None
+                if role is None and self.error(to) is None:
+                    plain &= self.ends_here(to)                       # it does something else first
+                elif role is None and depth < 4 and self.fails(to, depth + 1) is None:
+                    return None
+                piece |= role == 'null' or role is None and to in self.endings      # only methods call these
+            elif op[0] == 'j' and op != 'jmp' or op[:2] in ('b.', 'cb', 'tb'):
+                plain = False
+            elif (m := re.match(r'(?:\w+ ptr )?\[(\w+)', args)) and m[1] not in ('rsp', 'rbp') and op not in ('cmp', 'test', 'push') or op[:2] == 'st' and '[sp' not in args and '[x29' not in args:
+                plain = False
+        return e if plain or not piece else None
 
     @functools.cached_property
     def endings(self):
@@ -1123,7 +1157,7 @@ class Lifter:
             b = b.next[0]
         call = next((c for c in reversed(b.code) if c[2] in ('call', 'bl', 'jmp', 'b')), None)
         a = call[3].lstrip('#') if call else ''
-        return self.r.error(int(a, 16)) if a.startswith('0x') else None
+        return self.r.fails(int(a, 16)) if a.startswith('0x') else None
 
     def raised_by(self, b):
         """The try blocks around the call with which a block raises its error."""
@@ -3342,8 +3376,8 @@ class Lifter:
                 k = self.named()
                 if k:
                     return self.invoke(*k, False)
-                if self.r.ends_here(target.a) and self.r.error(target.a) in self.p.find:       # nothing was checked: the code just ends in this error
-                    self.b.term = ('fail', self.r.error(target.a))
+                if self.r.ends_here(target.a) and self.r.fails(target.a) in self.p.find:       # nothing was checked: the code just ends in this error
+                    self.b.term = ('fail', self.r.fails(target.a))
                     return None
                 k = self.invoker(target.a)
                 return self.invoke(*k[:3], True, before=k[3]) if k else self.helper(target.a)
@@ -4016,8 +4050,8 @@ class Lifter:
             if isc(real(arg[1]), 0):                                # a `throw` names the method it is in; passing one on names none
                 self.rethrows.add(q)
             return None
-        elif self.r.ends_here(a) and self.r.error(a) in self.p.find:
-            self.b.term = ('fail', self.r.error(a))
+        elif self.r.ends_here(a) and self.r.fails(a) in self.p.find:
+            self.b.term = ('fail', self.r.fails(a))
             return None
         else:
             return self.helper(a)

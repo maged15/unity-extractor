@@ -838,6 +838,8 @@ class X64(Lifter):
                 elif role != 'init':
                     error = self.r.error(to)
                     if error is not None:
+                        if self.r.fails(to) is None:                  # a part of the method that does more than raise it
+                            return False
                         if error not in OWN and not (error == 'System.ArgumentException' and self.says(b, NULL_TARGET)):      # no instruction of IL raises it by itself: the way has to stay
                             return False
                         made = True

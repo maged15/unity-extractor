@@ -228,4 +228,21 @@ public static class T
     }
     [MethodImpl(MethodImplOptions.NoInlining)] static void Throw(int k, int n) { if (k % 5 == n) throw new InvalidOperationException("x" + n); }
     public static void M0022(int k) { log = ""; Rack.shelf = new Shelf(); Rack.many = new int[] { 4, 3, 2, 1 }; Say(Swept(k)); }
+
+    // clean-up code that does its work and then throws: the compiler moves it into a function that always ends in an error
+    static string told = "t"; static int[] spots = new int[4];
+    [MethodImpl(MethodImplOptions.NoInlining)] static string Cut(string s) { return s.Length > 12 ? s.Substring(s.Length - 6) : s; }
+    [MethodImpl(MethodImplOptions.NoInlining)] static void Final(int k)
+    {
+        int i = k & 3; long l = spots[1] + spots[1];
+        try { try { spots[i]++; } finally { told = Cut(told + (int)l); throw new ArgumentException("fin"); } } catch (Exception e) { Say("o" + e.GetType().Name); }
+        Say(told);
+    }
+    [MethodImpl(MethodImplOptions.NoInlining)] static void Final2(int k, int[] a)
+    {
+        try { try { a[k & 3]++; } finally { told = Cut(told + a[0]); spots[2] += k; throw new InvalidOperationException("fin" + k); } } catch (InvalidOperationException e) { Say(e.Message); }
+        Say(told + spots[2]);
+    }
+    public static void M0023(int k) { log = ""; told = "t"; spots = new int[] { 1, 2, 3, 4 }; Final(k); }
+    public static void M0024(int k) { log = ""; told = "t"; spots = new int[] { 1, 2, 3, 4 }; Final2(k, new int[3]); }
 }

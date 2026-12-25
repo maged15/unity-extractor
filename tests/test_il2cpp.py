@@ -951,12 +951,12 @@ class Addresses(unittest.TestCase):
 
 class Raising(unittest.TestCase):
     """A way that ends in an error is left out only when an instruction of IL raises that error itself."""
-    NAMES = {0x100: None, 0x200: 'System.NullReferenceException', 0x300: 'System.OverflowException', 0x400: None}
+    NAMES = {0x100: None, 0x200: 'System.NullReferenceException', 0x300: 'System.OverflowException', 0x400: None, 0x500: 'System.NullReferenceException'}
     ROLES = {0x400: 'raise'}
 
     def checks(self, *calls):
         x = x64.X64.__new__(x64.X64)
-        x.r = SimpleNamespace(what=self.ROLES.get, thrower=lambda a: False, ends_here=lambda a: True, error=self.NAMES.get)
+        x.r = SimpleNamespace(what=self.ROLES.get, thrower=lambda a: False, ends_here=lambda a: True, error=self.NAMES.get, fails=lambda a: None if a == 0x500 else self.NAMES.get(a))
         x.candidates = lambda a: []
         x.guard = True
         x.handed = lambda b, pc: False
@@ -976,12 +976,35 @@ class Raising(unittest.TestCase):
         self.assertFalse(self.checks(0x300))
         self.assertFalse(self.checks(0x300, 0x400))
 
+    def test_a_part_of_the_method_that_ends_in_the_error_stays(self):
+        self.assertFalse(self.checks(0x500))
+
+    def test_only_what_does_nothing_but_raise_is_taken_for_its_error(self):
+        call = lambda at, to: (at, 5, 'call', hex(to))
+        write, test, jump = (0x40, 3, 'mov', 'dword ptr [rcx], eax'), (0x40, 3, 'test', 'eax, eax'), (0x43, 2, 'je', '0x90')
+        code = {0x100: [call(0x105, 0x900)],                                       # a null reference, and nothing else
+                0x200: [call(0x205, 0x700), call(0x20a, 0x900)],                    # a finally block: a method of the game, then the error
+                0x300: [write, call(0x305, 0x900)], 0x400: [test, jump, call(0x405, 0x900)],
+                0x500: [call(0x505, 0x800), call(0x50a, 0x900)],                    # a helper nobody knows comes first
+                0x600: [write, test, jump, call(0x605, 0x800), call(0x60a, 0xa00)],  # the runtime's own: it names the error
+                0xb00: [call(0xb05, 0x200)], 0xc00: [call(0xc05, 0x600)], 0xd00: [call(0xd05, 0xe00), call(0xd0a, 0x900)]}
+        r = object.__new__(lift.Runtime)
+        r.p = SimpleNamespace(at_code={0x700: [(1, None)]})
+        r.what = {0x900: 'null', 0xa00: 'raise', 0xe00: 'init'}.get
+        r.code = lambda a: code.get(a, [])
+        r.ends_here = lambda a: False
+        r.endings = {0x600}
+        r.names_error = lambda c: 'System.InvalidCastException' if c is code[0x600] else None
+        r.error = lambda a, depth=0: {0x800: None, 0x700: None, 0xe00: None, 0x600: 'System.InvalidCastException', 0xc00: 'System.InvalidCastException'}.get(a, 'System.NullReferenceException')
+        self.assertEqual({a: r.fails(a) for a in code}, {**dict.fromkeys(code), 0x100: 'System.NullReferenceException', 0x600: 'System.InvalidCastException', 0xc00: 'System.InvalidCastException'})
+
     def test_the_check_of_a_new_delegate(self):
         x = x64.X64.__new__(x64.X64)
         library = Library()
         library.put(0x1000, x64.NULL_TARGET + b'\0')
         x.p = SimpleNamespace(l=library)
         x.r = SimpleNamespace(what=self.ROLES.get, thrower=lambda a: False, ends_here=lambda a: True, error=lambda a: 'System.ArgumentException' if a == 0x300 else None)
+        x.r.fails = x.r.error
         x.candidates = lambda a: []
         code = [(0x10, 7, 'lea', 'rsi, [rip + 0xfe9]'), (0x17, 5, 'call', '0x300'), (0x1c, 5, 'call', '0x400')]
         self.assertTrue(x.checks(SimpleNamespace(end=('stop',), code=code, next=[])))
