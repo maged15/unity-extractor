@@ -761,7 +761,7 @@ class X64(Lifter):
                 rows = operands(code[j][3])
                 if rows and rows[0] in PART:
                     same = {a: b for a, b in same.items() if PART[rows[0]][0] not in (a, b)}
-                if code[j][2] == 'mov' and len(rows) == 2 and rows[0] in WHOLE and rows[1] in WHOLE:
+                if code[j][2] == 'mov' and len(rows) == 2 and all(PART.get(a, (0, 0))[1] == 64 for a in rows):
                     same[rows[0]] = same.get(rows[1], rows[1])
             for j in range(i, min(i + 14, len(code))):
                 rows = operands(code[j][3])
@@ -907,9 +907,7 @@ class X64(Lifter):
                         return None
                     if not write and (reads or changes(q.code[at], r) and not sets):
                         return None
-                    if write and there and reads or sets:
-                        if write:
-                            return None
+                    if sets:
                         break
                 else:
                     if write and (not preds[q] or q is self.blocks[0]):
@@ -1044,7 +1042,12 @@ class X64(Lifter):
 
     def never_back(self, a):
         """True for a function of the runtime that only raises something."""
-        return self.r.what(a) in ('raise', 'null') or a not in self.p.at_code and self.r.ends_here(a)
+        if self.r.what(a) in ('raise', 'null') or a not in self.p.at_code and self.r.ends_here(a):
+            return True
+        try:
+            return any('0x19930520' in c[3] for c in self.r.code(a)[:16])           # what Microsoft's C++ library marks its exceptions with
+        except (KeyError, Unknown):
+            return False
 
     @staticmethod
     def at_once(stores, reads):
