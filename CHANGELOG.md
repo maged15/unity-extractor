@@ -15,6 +15,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   `internal` and names the other as a friend (`InternalsVisibleTo`), so both compile.
 - Il2Cpp, Windows builds: places on the stack that several variables share, one after the other: `this`, a caught exception,
   what a `finally` block holds back. Values with a flag (`DateTime?`) that are copied in pieces of odd sizes.
+- Il2Cpp: calls on a value whose type is a type parameter (`T item; item.Step()`); interface calls whose search for the method
+  the compiler built into the caller; `catch` blocks that share their end in Linux builds.
 - Il2Cpp: `checked` arithmetic, `await` on a plain `Task`, static properties with a hidden setter.
 - Il2Cpp: generic code of Linux builds with exactly eight assemblies was not found.
 - Recovered source is compiled against the full class library of an installed Unity editor, where there is one.
@@ -31,6 +33,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   another place, so an `IndexOutOfRangeException` could get lost. 0.2.0 has this fault.
 - Il2Cpp, **wrong result**: an error behind a comparison like `x == 24 ? null : y` could leave the `try` block it belongs to,
   so its `catch` did not get it, when the same number was handed to a method right after. 0.2.0 has this fault.
+- Il2Cpp, **wrong result**: generic methods used with classes and with structs could lose the copy that `T old = item;` makes of
+  a struct, so a later change showed in both. The code for classes cannot show such a copy; now the code for a struct decides,
+  and where that cannot be read the method is refused. 0.2.0 has this fault.
+- Il2Cpp, **wrong result**: in a loop around `try` and `finally`, a variable that the `finally` block works out anew for the next
+  round could be worked out twice.
 - Il2Cpp: internal errors that cost a method, and methods with thousands of blocks took longer than they had to.
 - Il2Cpp: a pointer or number and an object could stand in for each other in recovered code, which crashed Unity's Mono at run
   time. Known null values are written right now; the rest is refused with an error that says so.
