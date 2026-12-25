@@ -448,6 +448,8 @@ class Runtime:
             return None
         if not inner and len(seen) < 8 and any(w in ('mfence', 'dmb') or w.startswith('lock') for w in words):
             return 'init'                                          # a memory barrier: what volatile fields compile to
+        if 'metadata' in inner and any(code[x][2] in ('mov', 'strb') and (code[x][3].startswith('byte ptr [rip') or code[x][2] == 'strb') for x in seen if x in code):
+            return None                                            # it notes that it has run once: a method without a name, which begins with looking up what it refers to
         if inner and inner <= {'init', 'null'} and 'init' in inner or inner == {'null'} and len(seen) < 8:
             return 'init'                                          # sees to a class, or checks for null, and returns
         inner -= {'init', 'null', 'raise'}
@@ -561,6 +563,7 @@ class Lifter:
         return self.work(plain)
 
     slots = None
+    doubled = False                     # that was done
     pieces = False                   # structs in fields without a name are read number by number
     one_door = True                     # copy the start of loops that are entered at more than one place
     insist = False                    # take ways apart even where learning more might have been enough

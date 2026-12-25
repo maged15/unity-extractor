@@ -2311,30 +2311,29 @@ class Recovery:
         raise first
 
     def written(self, asm, k, i, plain, opening, again):
-        try:
-            return self.read(asm, k, i, plain, opening, again, False)
-        except Unknown as e:
-            if 'the hidden field' not in str(e):
+        first = None
+        for door, pieces in ((True, False), (True, True), (False, False)):
+            if first is not None and not (self.first.doubled if not door else 'the hidden field' in str(first)):
+                continue
+            try:
+                return self.read(asm, k, i, plain, opening, again, door, pieces)
+            except TooLong:
                 raise
-            first = e
-        last = self.last
-        try:
-            return self.read(asm, k, i, plain, opening, again, True)
-        except TooLong:
-            raise
-        except Unknown:
-            self.last = last
-            raise first
+            except Unknown as e:
+                if first is None:
+                    first, self.first = e, self.last
+        self.last = self.first
+        raise first
 
-    def read(self, asm, k, i, plain, opening, again, pieces):
+    def read(self, asm, k, i, plain, opening, again, door, pieces):
         for seek in (True, False):                                      # a finally block that cannot be written is a handler as before
             x = self.last = self.machine(self.p, self.s, self.r)
-            x.insist, x.pieces = again, pieces
+            x.insist, x.pieces, x.one_door = again, pieces, door
             try:
                 x.lift(k, i, plain, opening)
             except NoWay:
                 x = self.last = self.machine(self.p, self.s, self.r)
-                x.insist, x.pieces, x.one_door = again, pieces, False
+                x.insist, x.pieces, x.one_door = again, pieces, not door
                 x.lift(k, i, plain, opening)
             # plain: a place on the stack is only sometimes a struct; opening: helpers without a name are read in place
             asm.banned = {t.name for t in x.solid}

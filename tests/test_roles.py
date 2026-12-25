@@ -194,6 +194,32 @@ class Shapes(unittest.TestCase):
         self.assertIsNone(self.role(*rows[:7], raw(0x49, 0x83, 0xf8, 0x1f), *rows[8:]))
 
 
+@unittest.skipIf(DIS is None, 'no Capstone library')
+class Unnamed(unittest.TestCase):
+    """A method put into another file as a copy is in no table. It begins with looking up what it refers to, like any method."""
+    def role(self, *rows):
+        code = assemble(CODE, rows)
+
+        def raw(a, n):
+            if not CODE <= a < CODE + len(code):
+                raise KeyError(a)
+            return code[a - CODE:a - CODE + n]
+        r = object.__new__(lift.Runtime)
+        r.p = SimpleNamespace(l=SimpleNamespace(arch='x64', windows=False, bytes=raw, pieces={}, symbols={}, imports={}, inside=lambda a: False),
+                              at_code={}, end_of=lambda a: a + len(code))
+        r.dis, r.cache, r.role, r.at = DIS, {}, {HELPER: 'metadata'}, {}
+        return r.wrapper(CODE)
+
+    def test_a_method_is_no_helper(self):
+        asked, noted = (lambda at: b'\x80\x3d\0\x10\0\0\0'), (lambda at: b'\xc6\x05\0\x10\0\0\x01')      # cmp byte ptr [rip + ...], 0; mov byte ptr [rip + ...], 1
+        writes = lambda at: b'\x89\x73\x10'                                                              # mov dword ptr [rbx + 0x10], esi
+        self.assertIsNone(self.role(asked, lea(RDI, CLASS), call(HELPER), noted, writes, ret))
+        self.assertIsNone(self.role(asked, lea(RDI, CLASS), call(HELPER), noted, ret))
+
+    def test_a_function_around_the_helper_is_one(self):
+        self.assertEqual(self.role(call(HELPER), ret), 'metadata')
+
+
 class Arm(unittest.TestCase):
     """There the address is put together from a page and the rest, as before."""
     def test_looking_up(self):

@@ -414,15 +414,31 @@ class X64(Lifter):
         def repeated(b, other):
             """Whether code after a check still has the read it was for: one whose result nobody uses is left out, and only its check stays."""
             asked = {r for c in b.code[-3:] if c[2] in ('cmp', 'test') for r in regs(c[3])}
-            for _ in range(8):
-                if other.end[0] != 'jump' or not all(c[2] in IDLE or c[2] == 'jmp' for c in other.code):
-                    break
-                other = other.next[0]
-            for c in other.code:
-                if asked & {r for m in re.findall(r'\[([^]]*)\]', c[3]) for r in regs(m)}:
-                    return True
-                if c[2] == 'call':
-                    break
+            copied = [tuple(PART[w][0] for w in operands(c[3])) for c in b.code if c[2] in ('mov', 'movsxd') and all(w in PART for w in operands(c[3]))]
+            for x, y in copied[::-1] + copied:                             # the same number in another register
+                if x in asked or y in asked:
+                    asked |= {x, y}
+            seen, todo = {b}, [(other, asked)]
+            while todo and len(seen) < 40:
+                n, asked = todo.pop(0)
+                if n in seen:
+                    continue
+                seen.add(n)
+                asked = set(asked)
+                for c in n.code:
+                    if asked & {r for m in re.findall(r'\[([^]]*)\]', c[3]) for r in regs(m)}:
+                        return True
+                    if c[2] == 'call':
+                        if self.conv.ints[0] in asked:                     # a method of the object: calling it asks the same
+                            return True
+                        break
+                    rows = operands(c[3])
+                    if c[2] in ('mov', 'movsxd') and len(rows) == 2 and all(w in PART for w in rows) and PART[rows[1]][0] in asked:
+                        asked.add(PART[rows[0]][0])
+                    elif rows and rows[0] in PART and c[2] not in READS:
+                        asked.discard(PART[rows[0]][0])
+                else:
+                    todo += [(q, asked) for q in n.next]
             return False
         lone = {n for b in blocks.values() if b.end[0] == 'if' for n, other in ((b.next[0], b.next[1]), (b.next[1], b.next[0]))
                 if self.only_throws(n) and calls(n) and not repeated(b, other)}
@@ -602,6 +618,7 @@ class X64(Lifter):
                     areas.append(ring - set(entries))
             if not found:
                 return
+            self.doubled = True
             new = {b: Block(b.at) for b in found[0]}
             for b, n in new.items():
                 n.code, n.end, n.next = b.code, b.end, [new.get(x, x) for x in b.next]

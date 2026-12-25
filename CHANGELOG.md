@@ -69,7 +69,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   single hidden field come back. So does code that uses internals of another assembly that allows it.
 - Il2Cpp: an array element that is read and never used leaves only its range check behind, and the error of that check went
   past the `finally` or `catch` around it. A `finally` in a loop that is nothing but a `try` block ran once instead of on every
-  round.
+  round. A small method that the compiler copied into another file could be taken for a function of the runtime, and its call
+  left out.
 - Il2Cpp: one read after a choice between two places (`a ? X.first : Y.second`), arithmetic with pointers in unsafe code,
   numbers that are put together from two halves, divisions of `long` and `ulong` by a constant, and arguments that the called
   method ignores come back.
