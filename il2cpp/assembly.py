@@ -67,6 +67,7 @@ class Assembly:
         self.string_heap, self.blob_heap, self.user_heap = bytearray(1), bytearray(1), bytearray(1)
         self.memo, self.code, self.data = {}, bytearray(), bytearray()
         self.notes, self.opened = collections.Counter(), set()          # opened: members other classes reach because their code was folded in
+        self.asked, self.friends = set(), ()                            # asked: members of other assemblies this one needs opened; friends: assemblies to let in
         self.known = attributes or getattr(bodies, 'attributes', None) or program.attributes
         self.build()
 
@@ -559,6 +560,10 @@ class Assembly:
                 if handlers:
                     self.code += bytes(-len(self.code) % 4) + struct.pack('<I', 0x41 | (24 * len(handlers) + 4) << 8) + b''.join(struct.pack('<6I', *h) for h in handlers)
         self.rows['MethodDef'] = [(a, *r[1:]) for a, r in zip(starts, self.rows['MethodDef'])]
+        for name in self.friends:
+            ctor = self.member(self.named('System.Runtime.CompilerServices.InternalsVisibleToAttribute'), '.ctor', b'\x20\x01\x01\x0e')
+            text = name.encode()
+            self.row('CustomAttribute', ('Assembly', 1), ctor, self.b(b'\x01\0' + packed(len(text)) + text + b'\0\0'))
         family = collections.defaultdict(list)
         for k in [k for k in self.my_methods if not isinstance(k, tuple)] if any(table == 'MethodDef' and self.m.methods[k].flags & 0x40 for table, k in self.opened) else ():
             if self.m.methods[k].flags & 0x40:

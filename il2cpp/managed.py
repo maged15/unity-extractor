@@ -52,7 +52,9 @@ class Bodies:
 JOB = WRONG = None
 
 
-def write(i):
+def write(work):
+    """work: an image, or (image, members to open, the assemblies they are opened for)."""
+    i, items, friends = work if isinstance(work, tuple) else (work, (), ())
     if WRONG:
         raise RuntimeError(f'a worker could not read the game\'s code: {WRONG}')
     p, recovery, out = JOB
@@ -63,33 +65,38 @@ def write(i):
     plain = recovery.machine is None or ENGINE.match(name[:-4]) is not None
     bodies = None if plain else Bodies(recovery)
     try:
-        (out / name).write_bytes(assembly.Assembly(p, image, bodies, recovery.attributes).finish())
+        a = assembly.Assembly(p, image, bodies, recovery.attributes)
+        a.opened, a.friends = set(items), friends
+        (out / name).write_bytes(a.finish())
     except Exception:  # noqa: BLE001
-        return name[:-4], None, traceback.format_exc()[-500:]
-    return name[:-4], None if plain else {'recovered': recovery.good, 'not recovered': len(recovery.bad), 'why': dict(recovery.reasons.most_common()), 'not in the build': recovery.not_built(), 'errors': dict(bodies.failed), 'inert': sorted(recovery.inert(image))}, None
+        return name[:-4], None, traceback.format_exc()[-500:], ()
+    return name[:-4], None if plain else {'recovered': recovery.good, 'not recovered': len(recovery.bad), 'why': dict(recovery.reasons.most_common()), 'not in the build': recovery.not_built(), 'errors': dict(bodies.failed), 'inert': sorted(recovery.inert(image))}, None, a.asked
 
 
-def opened(metadata, library, out):
+def opened(metadata, library, out, closed=None):
     global JOB
     sys.setrecursionlimit(max(sys.getrecursionlimit(), 6000))
     p = program.Program(metadata, library)
     JOB = p, il.Recovery(p), out
+    if closed is not None:
+        JOB[1].doors = frozenset(m.i for m in p.m.images if not (n := p.m.string(m.name).removesuffix('.dll')) in closed and not ENGINE.match(n) and not n.startswith(('Unity.', 'UnityEngine.', 'UnityEditor.')))
     return JOB
 
 
-def start(metadata, library, out):
+def start(metadata, library, out, closed=None):
     """In a worker that shares nothing with the first process: it reads the game's code itself."""
     global WRONG
     try:
-        opened(metadata, library, out)[1].prepare()
+        opened(metadata, library, out, closed)[1].prepare()
     except Exception:  # noqa: BLE001 -- a pool would start it again and again: its first assembly says why
         WRONG = traceback.format_exc()
 
 
-def rebuild(metadata, library, out, jobs=4, log=print, only=None):
-    """Writes the DLLs into `out`; {assembly: what became of its methods}, problems."""
+def rebuild(metadata, library, out, jobs=4, log=print, only=None, closed=None):
+    """Writes the DLLs into `out`; {assembly: what became of its methods}, problems.
+    closed: the names of assemblies that something else takes the place of later; a library that is not may open what the compiler built into others."""
     out.mkdir(parents=True, exist_ok=True)
-    p, recovery, _ = opened(metadata, library, out)
+    p, recovery, _ = opened(metadata, library, out, closed)
     log(f'Il2Cpp: metadata version {p.m.version}, {len(p.m.types)} types and {len(p.m.methods)} methods in {len(p.m.images)} assemblies, {p.l.arch} code')
     if recovery.machine is None:
         log(f'Il2Cpp: methods of {p.l.arch} builds are not recovered yet, only their declarations')
@@ -105,13 +112,24 @@ def rebuild(metadata, library, out, jobs=4, log=print, only=None):
             fit, need = memory.fitting(jobs, 2)                       # more than now, as the machine code is not taken apart yet
             if fit < jobs:
                 log(f'Il2Cpp: {fit} of {jobs} processes at once: each needs about {need / (1 << 30):.1f} GB of memory')
-            pool = multiprocessing.get_context('spawn').Pool(min(fit, len(todo)), start, (metadata, library, out), maxtasksperchild=30)
+            pool = multiprocessing.get_context('spawn').Pool(min(fit, len(todo)), start, (metadata, library, out, closed), maxtasksperchild=30)
     try:
-        for name, got, problem in pool.imap_unordered(write, todo) if pool else map(write, todo):
+        run = lambda work: pool.imap_unordered(write, work) if pool else map(write, work)
+        wanted = collections.defaultdict(lambda: (set(), set()))
+        for name, got, problem, asked in run(todo):
             if problem:
                 problems.append(f'{name}: {problem}')
             elif got:
                 result[name] = got
+            for table, k in asked:
+                i = p.m.image_of[k if table == 'TypeDef' else p.field_owner(k) if table == 'Field' else p.m.methods[k].declaring].i
+                wanted[i][0].add((table, k))
+                wanted[i][1].add(name)
+        for name, _, problem, _ in run([(i, sorted(items), sorted(names)) for i, (items, names) in sorted(wanted.items(), key=lambda q: -size[q[0]])]):
+            if problem:
+                problems.append(f'{name}: {problem}')
+        if wanted:
+            log(f'Il2Cpp: {sum(len(items) for items, _ in wanted.values())} members of {len(wanted)} libraries are internal instead of private, as the build has them inside other code')
     finally:
         if pool:
             pool.terminate()

@@ -639,6 +639,16 @@ class InOrder(unittest.TestCase):
         il.in_order(x)
         self.assertEqual([id(q) for q in x.blocks[0].stmts], [id(q) for q in (two, one, far, call, one)])
 
+    def test_ends(self):
+        import il
+        block = lambda i, term, stmts=(): SimpleNamespace(index=i, term=term, stmts=list(stmts), check=None)
+        a, b, c = block(1, ('return', None)), block(2, ('return', None)), block(3, ('return', None), [E('call', (0, None, (), (), False), 0)])
+        first = block(0, ('switch', E('param', 0, 32), [a, b, c], b))
+        x = SimpleNamespace(blocks=[first, a, b, c], reached={0, 1, 2, 3}, trys=[])
+        il.one_end(x)
+        self.assertEqual([q.index for q in first.term[2]] + [first.term[3].index], [1, 1, 3, 1])
+        self.assertEqual((x.reached, c.term[0], c.term[1].index), ({0, 1, 3}, 'jump', 1))
+
 
 class WholeNumbers(unittest.TestCase):
     """A flag and the numbers behind it, copied from the second byte on."""

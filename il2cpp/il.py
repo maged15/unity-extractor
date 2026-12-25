@@ -725,7 +725,14 @@ class Writer:
         if same:
             self.asm.opened.add(('Field', f))
             return True
+        if self.may_ask(i) and not self.m.string(self.m.fields[f].name).startswith('<'):
+            self.asm.asked.add(('Field', f))
+            return True
         return False
+
+    def may_ask(self, i):
+        """True when the library that has type `i` is written anew as well, so that it can let this one in; asked for only when nothing else was left."""
+        return self.rec.pleading and self.m.image_of[i].i in self.rec.doors
 
     def visible(self, i):
         """True when this method may name a type of another assembly."""
@@ -735,7 +742,9 @@ class Writer:
         while i is not None:
             flags = self.m.types[i].flags & 7
             if not (flags in (1, 2) or flags in (0, 5, 7) and self.friend(i) or flags in (4, 7) and self.p.outer.get(i) is not None and self.descends(self.p.outer[i])):
-                return False
+                if not self.may_ask(i):
+                    return False
+                self.asm.asked.add(('TypeDef', i))
             i = self.p.outer.get(i)
         return True
 
@@ -763,6 +772,9 @@ class Writer:
             return
         if same:
             self.asm.opened.add(('MethodDef', k))
+            return
+        if self.may_ask(i) and not flags_virtual(d):
+            self.asm.asked.add(('MethodDef', k))
             return
         raise Unknown(f'a call to {self.p.full[i]}.{self.m.string(d.name)}, which is not public')
 
@@ -805,7 +817,7 @@ class Writer:
 
     def hole(self, path, write=False):
         """(fields up to it, struct, offset, type) of a field inside a struct of plain numbers that there is no other way to than by its place in memory."""
-        i = next((i for i, (f, owner) in enumerate(path) if not self.reach(f)), None)
+        i = next((i for i, (f, owner) in enumerate(path) if not self.reach(f) and (write or not self.gives(f, owner))), None)
         if i is None:
             return None
         f, owner = path[i]
@@ -815,14 +827,15 @@ class Writer:
             return None
         if write and i == len(path) - 1 and (self.setter(f, owner) is not None or self.property(f, owner, True)):
             return None
-        if not write:
-            try:
-                self.getter(f, owner)
-                return None
-            except Unknown:
-                if self.property(f, owner):
-                    return None
         return path[:i], owner, at[0], self.s.simple(at[3])
+
+    def gives(self, f, owner):
+        """True when a hidden field of a struct can be read through a public method or property."""
+        try:
+            self.getter(f, owner)
+            return True
+        except Unknown:
+            return bool(self.property(f, owner))
 
     def number_at(self, at, t, write=False):
         """With the address of a struct variable pushed: read a number inside it (or have it ready for one to be written)."""
@@ -2385,6 +2398,26 @@ def mc_mask(e):
     return isc(real(e.a[1]), 0xffffffff) and isc(real(e.a[2]), 0)
 
 
+def flags_virtual(d):
+    return bool(d.flags & 0x40)
+
+
+def one_end(x):
+    """Only for comparing: a method that returns nothing has one end, where it has one that does nothing before."""
+    blocks = [b for b in x.blocks if b.index in x.reached]
+    ends = [b for b in blocks if b.term == ('return', None) and not b.stmts and not b.check]
+    if not ends or x.trys:
+        return
+    for b in blocks:
+        if b.term == ('return', None) and b not in ends:
+            b.term = ('jump', ends[0])
+    to = lambda b: ends[0] if b in ends else b
+    for b in blocks:
+        t = b.term
+        b.term = ('jump', to(t[1])) if t[0] == 'jump' else ('if', t[1], to(t[2]), to(t[3])) if t[0] == 'if' else ('switch', t[1], [to(q) for q in t[2]], to(t[3])) if t[0] == 'switch' else t
+    x.reached = x.reached - {b.index for b in ends[1:]}
+
+
 def in_order(x):
     """Fields read one right after the other from one place are read in the order they lie in: only to compare two copies of a method."""
     def place(s):
@@ -2420,6 +2453,7 @@ class Recovery:
         if Machine:
             from attributes import Values
             self.r.does_the_same = self.does_the_same
+            self.scales, self.own = {}, {}                      # what other copies of a method are compared with
             program.values = lambda image: Values(self).of(image, 0x20000001)
         self.good, self.bad, self.reasons = 0, {}, collections.Counter()
         self.border, self.unclear = Border(self), {}
@@ -2430,12 +2464,19 @@ class Recovery:
         if k not in self.p.code_of or self.p.code_of[k] == a:
             return False
         kept = self.last, self.first, self.stead, self.comparing
-        asm = Assembly(self.p, self.m.image_of[d.declaring], None)
+        i = self.m.image_of[d.declaring]
+        if i not in self.scales:
+            self.scales[i] = Assembly(self.p, i, None)                          # one for all, so the same number always names the same thing
+        asm = self.scales[i]
         try:
             self.stead, self.comparing = None, True
-            own = self.version(asm, k, 0)
+            if k not in self.own:
+                self.own[k] = None
+                self.own[k] = self.version(asm, k, 0)
+            if self.own[k] is None:
+                return False
             self.stead = a
-            return self.version(asm, k, 0) == own
+            return self.version(asm, k, 0) == self.own[k]
         except (Unknown, RecursionError):
             return False
         finally:
@@ -2509,7 +2550,25 @@ class Recovery:
                 reason = 'an expression of extraordinary size'
         return self.give_up(asm, k, reason)
 
+    doors = frozenset()                     # the libraries (images) that are written anew and can let others in
+    pleading = False
+
     def body(self, asm, k):
+        try:
+            return self.one_body(asm, k)
+        except Unknown as e:
+            if not self.doors or self.pleading or 'hidden field' not in str(e) and 'which is not public' not in str(e):
+                raise
+            kept, self.pleading = set(asm.asked), True
+            try:
+                return self.one_body(asm, k)
+            except (Unknown, RecursionError):
+                asm.asked = kept
+                raise e from None
+            finally:
+                self.pleading = False
+
+    def one_body(self, asm, k):
         if k in self.p.code_of:
             try:
                 return self.version(asm, k, 0)
@@ -2579,6 +2638,7 @@ class Recovery:
                 x.lift(k, i, plain, opening)
             if self.comparing:
                 in_order(x)
+                one_end(x)
             # plain: a place on the stack is only sometimes a struct; opening: helpers without a name are read in place
             asm.banned = {t.name for t in x.solid}
             w = Writer(asm, x, self)

@@ -125,7 +125,9 @@ class Recover:
         try:
             if where is None:
                 raise ValueError('its GameAssembly library or global-metadata.dat is missing')
-            self.methods, problems = managed.rebuild(*where, folder, self.a.jobs, self.log)
+            table = json.loads((Path(__file__).parent / 'package_scripts.json').read_text(encoding='utf-8'))
+            closed = None if getattr(self.a, 'originals', None) else {a for t in table.values() for a in t['assemblies']}        # an original release opens nothing
+            self.methods, problems = managed.rebuild(*where, folder, self.a.jobs, self.log, closed=closed)
             self.inert = {c for r in self.methods.values() for c in r.pop('inert')}
         except Exception as e:  # noqa: BLE001 -- the assets do not depend on the code
             why = str(e) if isinstance(e, ValueError) else f'{type(e).__name__} {e}'

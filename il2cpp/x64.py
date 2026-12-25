@@ -8,6 +8,7 @@ from lift import Lifter, same
 from program import prim
 from shapes import CAST, NULL, RANGE, Unknown
 
+SIZES = {'byte': 1, 'word': 2, 'dword': 4, 'qword': 8, 'xmmword': 16}
 WHOLE, PART = {}, {}
 for n, (d, w, b) in {'rax': ('eax', 'ax', 'al'), 'rbx': ('ebx', 'bx', 'bl'), 'rcx': ('ecx', 'cx', 'cl'), 'rdx': ('edx', 'dx', 'dl'), 'rsi': ('esi', 'si', 'sil'), 'rdi': ('edi', 'di', 'dil'), 'rbp': ('ebp', 'bp', 'bpl'), 'rsp': ('esp', 'sp', 'spl'),
                      **{f'r{i}': (f'r{i}d', f'r{i}w', f'r{i}b') for i in range(8, 16)}}.items():
@@ -693,6 +694,8 @@ class X64(Lifter):
         if len(self.blocks) > 5000:
             raise Unknown('a method of extraordinary size')
         self.whole_numbers()
+        self.whole_again()
+        self.this_aside()
         self.read_at_once()
 
     def whole_numbers(self):
@@ -744,6 +747,229 @@ class X64(Lifter):
                 elif rows and rows[0] in PART:
                     wrote[PART[rows[0]][0]] = now
             b.code = code
+
+    def whole_again(self):
+        """16 bytes copied as a flag and the 15 bytes behind it, in pieces of 8, 4, 2 and 1: that cuts every number in them. The same
+        registers can take 1, 2, 4 and 8 bytes, which is the same 15 bytes, each number as a whole. For copies that begin and end like that."""
+        place = re.compile(r'(\w+) ptr \[(.*?)(?: ([+-]) (0x[0-9a-f]+|\d+))?\]')
+        parts = (('qword', 0, 7), ('dword', 8, 3), ('word', 12, 1), ('byte', 14, 0))        # size, where it is, where it goes
+
+        def group(code, i, write):
+            """[(position, register, operand anew)] of such a copy's four halves that starts with instruction i."""
+            out, base = [], None
+            for j in range(i, min(i + 14, len(code))):
+                rows = operands(code[j][3])
+                if len(rows) == 2 and len(out) < 4 and code[j][2] in ('mov', 'movsd', 'movzx'):
+                    m, r = place.fullmatch(rows[not write]), rows[write]
+                    if m and r in PART or m and vector(r):
+                        n = int(f'{m[3] or "+"}{int(m[4] or "0", 0)}')
+                        size, at, to = parts[len(out)]
+                        if base is None and n % 4 == 1 and m[1] == size:
+                            base = m[2], n
+                        if base and (m[1], m[2], n) == (size, base[0], base[1] + at):
+                            n = base[1] + to
+                            out.append((j, reg(r), f'{size} ptr [{m[2]} {"-" if n < 0 else "+"} {abs(n):#x}]'))
+                            if len(out) == 4:
+                                return out
+                            if not write and reg(r) in re.findall(r'\w+', base[0]):
+                                return None
+                            continue
+                if not out or code[j][2] == 'call' or rows and rows[0] in PART and PART[rows[0]][0] in re.findall(r'\w+', base[0]) and code[j][2] not in ('cmp', 'test'):
+                    return None
+            return None
+
+        def reg(r):
+            return PART[r][0] if r in PART else r
+
+        def touch(c, r):
+            """(whether an instruction reads register r, whether it sets it anew). r may be a place on the stack: (offset, size)."""
+            rows, op = operands(c[3]), c[2]
+            if isinstance(r, tuple):
+                over = []
+                for i, a in enumerate(rows):
+                    m = place.search(a)
+                    n = int(m[4] or '0', 0) if m and m[2] == 'rsp' and m[3] != '-' else None
+                    if n is not None and n < r[0] + r[1] and r[0] < n + SIZES.get(m[1], 64):
+                        over.append(i)
+                return any(over) or over and (op[:3] != 'mov' or len(rows) != 2), 0 in over
+            named = [r in {reg(w) for w in re.findall(r'\w+', a)} for a in rows]
+            if op == 'call':
+                return False, r not in ('rbx', 'rbp', 'rsi', 'rdi', 'r12', 'r13', 'r14', 'r15') and not (r[:3] == 'xmm' and r[3:].isdigit() and 6 <= int(r[3:]) < 16)
+            if op in ('cdq', 'cqo', 'cdqe', 'cwde', 'mul', 'div', 'idiv', 'leave', 'imul') and r in ('rax', 'rdx') and len(rows) < 2:
+                return True, True
+            if not named or not any(named):
+                return False, False
+            fresh = named[0] and reg(rows[0]) == r and (op in ('mov', 'lea', 'movzx', 'movsx', 'movsxd', 'movaps', 'movups', 'movdqa', 'movdqu', 'pop') or op in ('movsd', 'movss', 'movd', 'movq') and '[' in rows[-1]
+                                                       or op in ('xor', 'xorps', 'pxor') and len(set(rows)) == 1)
+            return not fresh and op != 'pop' or any(named[1:]) and not (fresh and op in ('xor', 'xorps', 'pxor')), fresh
+        blocks = {*self.blocks, *(b for t in self.trys for b in t.body)}
+        found = {}                                                              # (block, position): (group, which piece, whether it writes)
+        groups = []
+        for b in blocks:
+            for i, c in enumerate(b.code):
+                if c[2] in ('mov', 'movsd') and 'qword ptr [' in c[3] and (b, i) not in found:
+                    rows = operands(c[3])
+                    write = '[' in rows[0]
+                    g = group(b.code, i, write)
+                    if g:
+                        groups.append((b, g, write))
+                        for k, (j, *_) in enumerate(g):
+                            found[b, j] = len(groups) - 1, k, write
+        if not groups:
+            return
+        preds = collections.defaultdict(list)
+        for b in blocks:
+            for n in b.next:
+                preds[n].append(b)
+
+        def copied(c, k):
+            """(to, from) where an instruction only moves a piece to another register or to a place on the stack, or back."""
+            rows = operands(c[3])
+            if c[2] not in ('mov', 'movzx', 'movsd', 'movaps') or len(rows) != 2:
+                return None
+            out = []
+            for a in rows:
+                m = place.fullmatch(a)
+                if m:
+                    if m[1] != parts[k][0] or m[2] != 'rsp' or m[3] == '-':
+                        return None
+                    out.append((int(m[4] or '0', 0), SIZES[m[1]]))
+                elif a in PART or vector(a):
+                    out.append(reg(a))
+                else:
+                    return None
+            return out
+
+        def partners(b, j, r, k, write):
+            """The groups at the other end of a piece, or None when something else reads or sets the register."""
+            out, seen, todo = set(), set(), [(b, j - 1 if write else j + 1, r)]
+            while todo:
+                q, i, r = todo.pop()
+                if (q, i, r) in seen:
+                    continue
+                seen.add((q, i, r))
+                steps = range(i, -1, -1) if write else range(i, len(q.code))
+                for at in steps:
+                    reads, sets = touch(q.code[at], r)
+                    there = found.get((q, at))
+                    if there and there[1] == k and there[2] != write and groups[there[0]][1][k][1] == r:
+                        out.add(there[0])
+                        if write:
+                            break
+                        continue
+                    moved = None if there else copied(q.code[at], k)
+                    if moved and moved[not write] == r and moved[0] != moved[1]:
+                        todo.append((q, at - 1, moved[1]) if write else (q, at + 1, moved[0]))
+                        if write:
+                            break
+                        continue
+                    if sets if write else reads:
+                        return None
+                    if write and there and reads or sets:
+                        if write:
+                            return None
+                        break
+                else:
+                    if write and (not preds[q] or q is self.blocks[0]):
+                        return None
+                    todo += [(n, len(n.code) - 1, r) for n in preds[q]] if write else [(n, 0, r) for n in q.next]
+            return out or None
+        ends = [[partners(b, j, r, k, write) for k, (j, r, _) in enumerate(g)] for b, g, write in groups]
+        good = {i for i, e in enumerate(ends) if all(e) and all(x == e[0] for x in e)}
+        while True:
+            left = {i for i in good if ends[i][0] <= good}
+            if left == good:
+                break
+            good = left
+        for i in good:
+            b, g, write = groups[i]
+            for j, _, text in g:
+                c = b.code[j]
+                rows = operands(c[3])
+                b.code[j] = (*c[:3], f'{text}, {rows[1]}' if write else f'{rows[0]}, {text}')
+
+    def this_aside(self):
+        """A place on the stack that keeps `this` for a while and then holds another variable. C# cannot take the address of `this`,
+        so what takes the address of the place means the other one. What only the saved `this` can reach reads it from a place of its own."""
+        if not hasattr(self, 'types') or not self.p.l.windows or self.static or not self.blocks:
+            return
+        where = self.conv.arguments([*self.types, prim('System.IntPtr')] if self.about else self.types, self.back)[0][0][0][2]
+        if where[0] != 'r':
+            return
+        mine, saved = {where[1]}, []
+        for i, c in enumerate(self.blocks[0].code):
+            rows = operands(c[3])
+            m = re.fullmatch(r'qword ptr \[rsp \+ (0x[0-9a-f]+|\d+)\]', rows[0]) if c[2] == 'mov' and len(rows) == 2 else None
+            if m and rows[1] in mine:
+                saved.append((i, int(m[1], 0)))
+            if c[2] == 'call':
+                break
+            if c[2] == 'push' or c[2] == 'sub' and rows[0] == 'rsp':                    # the same words mean other places from here on
+                saved = []
+            if rows and rows[0] in PART and c[2] not in ('cmp', 'test', 'push'):
+                r = PART[rows[0]][0]
+                mine = mine | {r} if c[2] == 'mov' and len(rows) == 2 and rows[1] in mine else mine - {r}
+        for at, off in reversed(saved):
+            self.own_place(at, off)
+
+    def own_place(self, at, off):
+        place = re.compile(r'(\w+) ptr \[rsp \+ (0x[0-9a-f]+|\d+)\]')
+        handlers = collections.defaultdict(list)
+        for t in self.trys:
+            for b in t.body:
+                handlers[b].append(t.hand)
+
+        def touches(c):
+            """'read' for the whole number into a register, 'other' where it is written or its address taken."""
+            if not re.search(r'\[rsp(?! -)', c[3]):
+                return None
+            rows = operands(c[3])
+            for j, a in enumerate(rows):
+                m = place.search(a)
+                if j and c[2] == 'mov' and m is None:
+                    continue
+                if m is None and '[rsp' in a:
+                    n = re.fullmatch(r'\[rsp(?: \+ (0x[0-9a-f]+|\d+))?\]', a) if c[2] == 'lea' else None
+                    if n is None or off - 128 < int(n[1] or '0', 0) < off + 8:            # a larger variable around it counts as well
+                        return 'other'
+                if m is None:
+                    continue
+                n = int(m[2], 0)
+                if n < off + 8 and off < n + SIZES.get(m[1], 64):
+                    return 'read' if n == off and m[1] == 'qword' and j == 1 and c[2] == 'mov' and rows[0] in PART else 'other'
+            return None
+
+        def reached(starts, through):
+            """The reads that a value left at one of these spots gets to; an address may be used for writing at any time after it was taken."""
+            found, seen, todo = set(), set(), list(starts)
+            while todo:
+                b, i = todo.pop()
+                if (b, i) in seen:
+                    continue
+                seen.add((b, i))
+                todo += [(h, 0) for h in handlers[b]]
+                for j in range(i, len(b.code)):
+                    kind = touches(b.code[j])
+                    if kind == 'read':
+                        found.add((b, j))
+                    elif kind == 'other' and not through:
+                        break
+                else:
+                    todo += [(n, 0) for n in b.next]
+            return found
+        own = reached([(self.blocks[0], at + 1)], False)
+        others = [(b, i + 1) for b in {*self.blocks, *(q for t in self.trys for q in t.body)} for i, c in enumerate(b.code) if (b, i) != (self.blocks[0], at) and touches(c) == 'other']
+        if not own or not others or own & reached(others, True):
+            return
+        self.aside -= 8
+        spot = f'qword ptr [rsp - {-self.aside:#x}]'
+        for b, i in own:
+            c = b.code[i]
+            b.code[i] = (*c[:3], f'{operands(c[3])[0]}, {spot}')
+        c = self.blocks[0].code[at]
+        self.blocks[0].code.insert(at + 1, (*c[:3], f'{spot}, {operands(c[3])[1]}'))
+
+    aside = -0x4000
 
     def read_at_once(self):
         """Where several ways meet, one piece of code reads the struct that any of them left somewhere else on the stack, or hands

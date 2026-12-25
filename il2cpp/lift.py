@@ -164,7 +164,7 @@ class Runtime:
         self.asking.append(a)
         try:
             rows = [b for b in rows if len(self.p.at_code[b]) == 1 and len(self.code(b)) <= 400]
-            same = [b for b in rows[:24] if self.does_the_same(a, self.p.at_code[b][0][0])]
+            same = [b for b in rows if self.does_the_same(a, self.p.at_code[b][0][0])] if len(rows) <= 400 else []
         finally:
             self.asking.pop()
         return same[0] if len(same) == 1 else None
@@ -2285,6 +2285,14 @@ class Lifter:
 
     def unused(self, kind, x, y, off, n):
         """True for bytes between fields: a struct that is copied as a whole takes them along."""
+        if kind == 'statics':                                                       # only inside a field that is a struct: what lies between fields is another matter
+            for o, _, path, _ in self.s.statics(x.t):
+                if len(path) > 1:
+                    u = self.s.put(self.p.type(self.m.fields[path[0][0]].type), x.t.args)
+                    at = o - next(q for q, _, inner, _ in self.s.leaves(u) if [f for f, _ in inner] == [f for f, _ in path[1:]])
+                    if at <= off and off + n <= at + self.s.measure(u)[0]:
+                        return self.s.padding(u, off - at, n)
+            return False
         t = (y or x.t) if kind == 'obj' else x.t.of if kind == 'elem' else y if kind in ('ref', 'local') else None
         return isinstance(t, Type) and self.s.padding(t, off, n, kind != 'obj')
 
