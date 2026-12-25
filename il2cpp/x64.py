@@ -4,7 +4,7 @@ import collections, re, types
 import guards
 import machine as mc
 from machine import E, Block, as_float, as_int, binary, compare, const, fconst, high, insert, isc, join, known_bits, low, negate, real, select, sx, tr, zx
-from lift import Lifter, same
+from lift import MATH, Lifter, same
 from program import prim
 from shapes import CAST, NULL, RANGE, Unknown
 
@@ -196,6 +196,7 @@ class X64(Lifter):
             self.throws = {}
             return blocks
         blocks = cut()
+        self.blocks = list(blocks.values())
         self.arrange(self.enclose(cut, blocks, heads, a) if guard else blocks[a])
         self.unroll()
 
@@ -357,9 +358,12 @@ class X64(Lifter):
         guard = self.guard
         def silent(a):
             """What raises nothing, whatever the tables list."""
-            if guard.parts:
-                return self.r.name(a) in {guards.CATCH, *guards.DONE}
-            return guards.quiet(self.r.name(a)) or self.r.role.get(self.r.thunk(a)) == 'copy'
+            name = self.r.name(a)
+            if guard.parts and name in {guards.CATCH, *guards.DONE}:
+                return True
+            if guards.quiet(name) or name in MATH or hasattr(self.r, 'empty') and self.r.empty(a):
+                return True
+            return hasattr(self.r, 'what') and self.r.what(a) in ('copy', 'fill', 'barrier', 'barrier3', 'metadata', 'isinst', 'assignable')
         calls = lambda b: [i for i, c in enumerate(b.code) if c[2] == 'call' and guard.chain(c[0]) is not None and not (c[3].startswith('0x') and silent(int(c[3], 16)))]
 
         def checked():
@@ -476,9 +480,31 @@ class X64(Lifter):
                 n.code, n.end, n.next, n.part = b.code, b.end, list(b.next), b.part
                 q.next = [n if x is b else x for x in q.next]
                 blocks[b.at, q.at] = n
-        start, left = blocks[a], list(guard.tries)
+        start, left, alias = blocks[a], list(guard.tries), {}
         for t in left:
             t.entries_at = [blocks[e] for e in dict.fromkeys(t.entries)]
+
+        def place(ti):
+            nonlocal start
+            ahead = self.ahead_of(ti, blocks, ti in (first.get(ti.first) or ()))
+            if ahead is not None and start is ti.first:
+                start = ahead
+            ti.begin, ti.hand = Block(ti.first.at), Block(ti.first.at)
+            ti.begin.kind, ti.hand.kind = ('try', ti), ('hand', ti)
+            ti.begin.end = ti.hand.end = ('kind',)
+            ti.hand.next = [blocks[e] for e in dict.fromkeys(ti.entries)]
+            for b in blocks.values():
+                if b not in ti.body:
+                    b.next = [ti.begin if n is ti.first else n for n in b.next]
+            ti.begin.next = [ti.first, ti.hand]
+            blocks['try', len(self.trys)], blocks['hand', len(self.trys)] = ti.begin, ti.hand
+            for u in self.trys:
+                if ti.first is u.begin or ti.begin in u.body:
+                    u.up = u.up or ti
+            if start is ti.first:
+                start = ti.begin
+            self.trys.append(ti)
+
         depth = lambda t: 0 if t.up is None else 1 + depth(t.up)
         while left:                                                        # a try block around code of a handler shows once that is wired up
             rows = []
@@ -493,25 +519,31 @@ class X64(Lifter):
             for _, t in sorted(whole or rows, key=lambda r: (-depth(r[1]), r[0])):
                 left.remove(t)
                 wanted = {b for b, c in chains.items() if c and t in c} | {u.begin for u in self.trys if u.up is t}
-                t.first, t.body = guards.region(t, wanted, start, blocks, chains, self.trys)
-                ahead = self.ahead_of(t, blocks, t in (first.get(t.first) or ()))
-                if ahead is not None and start is t.first:
-                    start = ahead
-                t.begin, t.hand = Block(t.first.at), Block(t.first.at)
-                t.begin.kind, t.hand.kind = ('try', t), ('hand', t)
-                t.begin.end = t.hand.end = ('kind',)
-                t.hand.next = [blocks[e] for e in dict.fromkeys(t.entries)]
-                for b in blocks.values():
-                    if b not in t.body:
-                        b.next = [t.begin if n is t.first else n for n in b.next]
-                t.begin.next = [t.first, t.hand]
-                blocks['try', len(self.trys)], blocks['hand', len(self.trys)] = t.begin, t.hand
-                for u in self.trys:
-                    if t.first is u.begin or t.begin in u.body:
-                        u.up = u.up or t
-                if start is t.first:
-                    start = t.begin
-                self.trys.append(t)
+                if guard.parts:
+                    parts = [(wanted, *guards.region(t, wanted, start, blocks, chains, self.trys))]
+                else:
+                    parts = guards.split_region(t, wanted, start, blocks, chains, self.trys)
+                if len(parts) == 1:
+                    t.first, t.body = parts[0][1], parts[0][2]
+                    place(t)
+                    continue
+                pieces = []
+                for w_i, d_i, body_i in parts:
+                    pcs = [b.code[idx][0] for b in body_i for idx in calls(b)]
+                    entries_i = guard.entries_of(pcs, t.entries)
+                    ti = guards.Try(entries_i, t.low, t.high, t.back, t.spot)
+                    ti.up = t.up
+                    ti.entries_at = [blocks[e] for e in dict.fromkeys(entries_i)]
+                    ti.first, ti.body = d_i, body_i
+                    for b in w_i:
+                        if b in chains and t in chains[b]:
+                            chains[b] = tuple(ti if q is t else q for q in chains[b])
+                    for u in self.trys:
+                        if u.up is t and u.begin in body_i:
+                            u.up = ti
+                    place(ti)
+                    pieces.append(ti)
+                alias[t] = pieces
         if any(c and t in c for t in left for c in chains.values()):
             raise Unknown('a try block that cannot be placed')
         ups, more = {}, True
@@ -521,12 +553,13 @@ class X64(Lifter):
         while more:                                                        # an error that nothing raises again is written as it is: where the tables have it
             more = False
             for b in checks:
-                for t in guard.chain(b.code[calls(b)[-1]][0]) or () if calls(b) else ():
-                    if b not in t.body and ups.get(b) and all(q in t.body for q in ups[b]):
-                        for u in self.trys:                                # and all those around it
-                            if u is t or t.begin in u.body:
-                                u.body.add(b)
-                        more = True
+                for orig_t in guard.chain(b.code[calls(b)[-1]][0]) or () if calls(b) else ():
+                    for t in alias.get(orig_t, (orig_t,)):
+                        if b not in t.body and ups.get(b) and all(q in t.body for q in ups[b]):
+                            for u in self.trys:                                # and all those around it
+                                if u is t or t.begin in u.body:
+                                    u.body.add(b)
+                            more = True
         there = guards.dominators(start, blocks)[0]
         if any(b in there and any(b not in t.body and b.at not in (t.back or ()) for t in c) for b, c in chains.items() if c):
             raise Unknown('a try block without all of its code')

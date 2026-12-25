@@ -10,7 +10,7 @@ for p in (ROOT, ROOT / 'il2cpp', HERE):
         sys.path.insert(0, str(p))
 
 import assembly, guards, il, lift, package_table, package_versions, x64  # noqa: E401,E402
-from machine import Block, E, const, fconst, tr  # noqa: E402
+from machine import Block, E, const, fconst, join, tr, zx  # noqa: E402
 from program import Type, prim  # noqa: E402
 from shapes import BYTES, Shapes, Unknown  # noqa: E402
 from test_il2cpp import lines  # noqa: E402
@@ -800,6 +800,194 @@ class PackageTables(unittest.TestCase):
             sources, dlls = package_table.package(root)
             self.assertEqual(sources, {'Pkg.Runtime': {'Pkg.Core.Alpha': g_alpha, 'Pkg.Core.Helper': g_alpha, 'Refd': g_ref}})
             self.assertEqual(dlls, {'Native.dll': g_dll})
+
+
+class IndexAndHomeStoreTests(unittest.TestCase):
+    def test_one_index_refuses_wrapped_dimension_length(self):
+        arr = E('param', 0, 64, False, Type('array', '', of=prim('int'), rank=2))
+        ln = zx(E('len', (arr, 1), 32), 64)
+        e = E('indices', (const(0, 32), tr(ln, 32)), 32)
+        w = object.__new__(il.Writer)
+        w.parts = lambda x: list(x.a) if isinstance(x.a, tuple) else []
+        with self.assertRaisesRegex(Unknown, 'several dimensions'):
+            w.one_index(e)
+
+    def test_indices_splits_on_phi_carrying_dimension_length(self):
+        arr_t = Type('array', '', of=prim('int'), rank=2)
+        arr = E('param', 0, 64, False, arr_t)
+        ln = zx(E('len', (arr, 1), 32), 64)
+        phi = E('phi', {'kind': 'whole', 'args': [(None, ln), (None, E('mul', (ln, const(2, 64)), 64))]}, 64)
+        x = object.__new__(lift.Lifter)
+        x.equal = lambda a, b: a is b
+        x.split = lambda e: ([(e, 1)], 0)
+        called = []
+        def fake_by_ways(items, reason, force=False):
+            called.append((items, reason, force))
+            raise Unknown(reason)
+        x.by_ways = fake_by_ways
+        with self.assertRaisesRegex(Unknown, 'several dimensions'):
+            x.indices(arr, [(phi, 4)], 1, 4)
+        self.assertEqual(len(called), 1)
+        self.assertIs(called[0][0][0][0], phi)
+
+    def test_home_store_vacates_on_half_undef_cat(self):
+        st = Type('def', 'Pair', 0, value=True)
+        shapes = object.__new__(Shapes)
+        shapes.leaves = lambda t: [(0, 8, ((0, st),), prim('long'))]
+        shapes.measure = lambda t: (8, 8)
+        shapes.reference = lambda t: False
+        x = object.__new__(lift.Lifter)
+        x.s = shapes
+        x.natural = lambda t: (64, False)
+        x.cut_off = lambda leaves, at, v, n: False
+        x.typed = lambda e, t: e
+        x.join_stores = lambda: None
+        vacated = []
+        x.vacate = lambda o: vacated.append(o)
+        emitted = []
+        x.emit = lambda e: emitted.append(e)
+        half = join(zx(E('param', 0, 8, False, prim('byte')), 32), E('undef', 'x', 32))
+        x.home_store((0x10, st, 0), 0x10, half, 8)
+        self.assertEqual(vacated, [0x10])
+        self.assertEqual(len(emitted), 1)
+
+
+class VarStructTests(unittest.TestCase):
+    def _lifter(self, st_size=16, leaves=((0, 8), (8, 4))):
+        rep = Type('def', 'Rep', 1, value=True)
+        tv = Type('var', 'T', 0, of=rep, value=True)
+        shapes = object.__new__(Shapes)
+        shapes.struct = lambda t: t in (tv, rep)
+        shapes.measure = lambda t: (st_size, 8) if t in (tv, rep) else (8, 8)
+        shapes.leaves = lambda t: [(o, n, (), prim('long' if n == 8 else 'int')) for o, n in leaves] if t is rep else [(0, st_size, (), t)]
+        x = object.__new__(lift.Lifter)
+        x.s = shapes
+        x.b = Block(0)
+        x.b.stmts = []
+        x.seq = 0
+        x.equal = lambda a, b: a is b or a == b
+        x.at_place = lambda q, kind, a, b: q.a[0] == kind and q.a[1] is a and q.a[2] is b
+        x.emit = lambda e: (setattr(x, 'seq', x.seq + 1), setattr(e, 'seq', x.seq), setattr(e, 'block', x.b), x.b.stmts.append(e), e)[-1]
+        return x, tv, rep
+
+    def test_join_var_joins_full_copy_and_clear_with_padding(self):
+        x, tv, _ = self._lifter()
+        dst = E('param', 0, 64, False, Type('def', 'Box', 2))
+        src = E('param', 1, 64, False, Type('def', 'Box', 2))
+        p0 = x.emit(E('pload', ('obj', src, None, ((10, tv),), 0, 8, 16), 64, False, tv))
+        p1 = x.emit(E('pload', ('obj', src, None, ((10, tv),), 8, 4, 16), 32, False, tv))
+        x.emit(E('pstore', ('obj', dst, None, ((11, tv),), 0, 8, p0), 0, False, tv))
+        x.emit(E('pstore', ('obj', dst, None, ((11, tv),), 8, 4, p1), 0, False, tv))
+        x.join_var('obj', dst, None, ((11, tv),), tv, 16)
+        stores = [q for q in x.b.stmts if q.op == 'store']
+        self.assertEqual(len(stores), 1)
+        self.assertEqual(real_val := stores[0].a[4], stores[0].a[4])
+        self.assertEqual(real_val.op, 'load')
+        self.assertIs(real_val.a[1], src)
+
+        x.b.stmts.clear()
+        x.emit(E('pstore', ('obj', dst, None, ((11, tv),), 0, 8, const(0, 64)), 0, False, tv))
+        x.emit(E('pstore', ('obj', dst, None, ((11, tv),), 8, 4, const(0, 32)), 0, False, tv))
+        x.join_var('obj', dst, None, ((11, tv),), tv, 16)
+        self.assertEqual([q.op for q in x.b.stmts], ['store'])
+        self.assertEqual(x.b.stmts[0].a[4].op, 'const')
+        self.assertEqual(x.b.stmts[0].a[4].a, 0)
+
+    def test_join_var_refuses_partial_copy_and_interleaved_call(self):
+        x, tv, _ = self._lifter()
+        dst = E('param', 0, 64, False, Type('def', 'Box', 2))
+        src = E('param', 1, 64, False, Type('def', 'Box', 2))
+        p0 = x.emit(E('pload', ('obj', src, None, ((10, tv),), 0, 8, 16), 64, False, tv))
+        x.emit(E('pstore', ('obj', dst, None, ((11, tv),), 0, 8, p0), 0, False, tv))
+        x.join_var('obj', dst, None, ((11, tv),), tv, 16)
+        self.assertEqual([q.op for q in x.b.stmts if q.op == 'store'], [])
+
+        x.b.stmts.clear()
+        p0 = x.emit(E('pload', ('obj', src, None, ((10, tv),), 0, 8, 16), 64, False, tv))
+        p1 = x.emit(E('pload', ('obj', src, None, ((10, tv),), 8, 4, 16), 32, False, tv))
+        x.emit(E('pstore', ('obj', dst, None, ((11, tv),), 0, 8, p0), 0, False, tv))
+        x.emit(E('call', (0, None, (), (), False), 0, False, prim('void')))
+        x.emit(E('pstore', ('obj', dst, None, ((11, tv),), 8, 4, p1), 0, False, tv))
+        x.join_var('obj', dst, None, ((11, tv),), tv, 16)
+        self.assertEqual([q.op for q in x.b.stmts if q.op == 'store'], [])
+
+    def test_fold_var_locals_drops_initial_zero_and_forwards_param(self):
+        tv = Type('var', 'T', 0, value=True)
+        x = object.__new__(lift.Lifter)
+        x.vars = [tv, tv]
+        x.result = None
+        x.types = [tv]
+        b0 = Block(0)
+        b0.index = 0
+        b0.kind = None
+        b0.loop = None
+        p = E('param', 0, 0, False, tv)
+        z = E('store', ('local', 1, tv, (), const(0, 64)), 0, False, tv)
+        st = E('store', ('local', 0, tv, (), p), 0, False, tv)
+        ld = E('load', ('local', 0, tv, ()), 0, False, tv)
+        use = E('store', ('local', 1, tv, (), ld), 0, False, tv)
+        b0.stmts = [z, st, ld, use]
+        b0.term = ('return', None)
+        x.blocks = [b0]
+        x.reached = {0}
+        x.targets = lambda b: []
+        x.fold_var_locals()
+        self.assertNotIn(z, b0.stmts)
+        self.assertNotIn(ld, b0.stmts)
+        self.assertEqual(ld.op, 'same')
+        self.assertIs(ld.a, p)
+
+
+class SplitRegionTests(unittest.TestCase):
+    def _block(self, idx, *nexts):
+        b = Block(idx)
+        b.next = list(nexts)
+        return b
+
+    def test_splits_two_regions_separated_by_non_try_code(self):
+        b6 = self._block(6)
+        b5 = self._block(5, b6)
+        b4 = self._block(4, b5)
+        b3 = self._block(3, b4)
+        b2 = self._block(2, b3)
+        b1 = self._block(1, b2)
+        b0 = self._block(0, b1)
+        t = guards.Try([b6], 0, 10, None, None)
+        chains = {b1: (t,), b3: (), b5: (t,)}
+        parts = guards.split_region(t, {b1, b5}, b0, {'0': b0, '1': b1, '2': b2, '3': b3, '4': b4, '5': b5, '6': b6}, chains, [])
+        self.assertEqual(len(parts), 2)
+        self.assertEqual([d for _, d, _ in parts], [b1, b5])
+        self.assertFalse(parts[0][2] & parts[1][2])
+
+    def test_splits_branches_with_tail_block_after_bad_dominator(self):
+        end = self._block(9)
+        b_left = self._block(4, end)
+        tail_left = self._block(3, b_left)
+        b_right = self._block(6, end)
+        tail_right = self._block(5, b_right)
+        bad = self._block(1, tail_left, tail_right)
+        b0 = self._block(0, bad)
+        t = guards.Try([end], 0, 10, None, None)
+        blocks = {'0': b0, '1': bad, '3': tail_left, '4': b_left, '5': tail_right, '6': b_right, '9': end}
+        chains = {bad: (), b_left: (t,), b_right: (t,)}
+        parts = guards.split_region(t, {b_left, b_right}, b0, blocks, chains, [])
+        self.assertEqual(len(parts), 2)
+        self.assertEqual({d for _, d, _ in parts}, {b_left, b_right})
+        self.assertFalse(parts[0][2] & parts[1][2])
+
+    def test_refuses_single_mixed_region(self):
+        b2 = self._block(2)
+        b1 = self._block(1, b2)
+        bad = self._block(3, b1)
+        h = self._block(4)
+        b0 = self._block(0, bad, h)
+        inner = guards.Try([h], 0, 10, None, None)
+        inner.begin, inner.hand, inner.body = b0, h, {b0, bad, b1}
+        t = guards.Try([b2], 0, 10, None, None)
+        blocks = {'0': b0, '1': b1, '2': b2, '3': bad, '4': h}
+        chains = {b1: (t,), bad: ()}
+        with self.assertRaisesRegex(Unknown, 'a try block mixed with other code'):
+            guards.split_region(t, {b1}, b0, blocks, chains, [inner])
 
 
 if __name__ == '__main__':

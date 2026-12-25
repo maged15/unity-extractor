@@ -44,6 +44,21 @@ public struct Big : System.IComparable<Big>
     public int CompareTo(Big other) { int r = a.CompareTo(other.a); if (r != 0) return r; r = b.CompareTo(other.b); return r != 0 ? r : c.CompareTo(other.c); }
 }
 
+public class Holder<TItem>
+{
+    public TItem a, b;
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public void CopyAndClear(TItem x) { a = x; b = a; a = default(TItem); }
+}
+
+public struct WithRef
+{
+    public byte tag;
+    public string text;
+    public int num;
+    public string Show() { return tag + ":" + (text ?? "null") + ":" + num; }
+}
+
 public static class T
 {
     public static int i, j;
@@ -141,4 +156,12 @@ public static class T
     public static void M0010(int k) { int n = k; i = Before(new Up { at = k, end = 9 }, ref n); j = Before(new RefStep { at = k }, ref n); s = "" + Before(new Wide { a = k, b = 3 }, ref n); }
     public static void M0011(int k) { int n = k; i = After(new Up { at = k, end = 9 }, ref n, new List<Up>()); j = After(new RefStep { at = k }, ref n, new List<RefStep>()); s = "" + After(new Wide { a = k, b = 3 }, ref n, new List<Wide>()); }
     public static void M0012(int k) { int n = k; var a = new RefStep { at = k }; var b = new RefStep { at = k + 9 }; i = Twice(ref a, ref b, ref n) + a.at; var c = new Wide { a = k, b = 2 }; var d = new Wide { a = k + 4, b = 5 }; j = Twice(ref c, ref d, ref n); }
+    public static void M0013(int k)
+    {
+        var hs = new Holder<WithRef>();
+        hs.CopyAndClear(new WithRef { tag = (byte)(k & 255), text = "t" + k, num = k * 3 });
+        var hc = new Holder<RefStep>();
+        hc.CopyAndClear(new RefStep { at = k });
+        s = hs.a.Show() + "|" + hs.b.Show() + "|" + (hc.a == null) + "|" + hc.b.Count;
+    }
 }

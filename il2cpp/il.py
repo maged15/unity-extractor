@@ -938,7 +938,7 @@ class Writer:
         todo, seen = list(e.a), set()
         while todo:
             x = real(todo.pop())
-            if id(x) in seen or x.op in ('sx', 'zx') and real(x.a[0]).w == 32:
+            if id(x) in seen:
                 continue
             seen.add(id(x))
             if x.op == 'len' and len(x.a) == 2:

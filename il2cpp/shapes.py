@@ -168,7 +168,7 @@ class Shapes:
     @functools.lru_cache(None)
     def leaves(self, t):
         """[(offset, size, path, type)] of the simple values inside a type; path is a tuple of (field, owner)."""
-        if not self.struct(t):
+        if not self.struct(t) or t.kind == 'var':
             return [(0, self.measure(t)[0], (), t)]
         out = []
         for o, f, x in self.fields(t):
@@ -292,7 +292,8 @@ class Convention:
         self.s = shapes
 
     def pieces(self, t):
-        return [(o, n, self.s.simple(x) in ('float', 'double')) for o, n, _, x in self.s.leaves(t)]
+        u = t.of if t.kind == 'var' and t.of is not None else t
+        return [(o, n, self.s.simple(x) in ('float', 'double')) for o, n, _, x in self.s.leaves(u)]
 
 
 class SysV(Convention):

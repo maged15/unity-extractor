@@ -39,4 +39,5 @@ public static class T
     public static void M0017(int k) { var g = Make(4, 4); int t = g[k % 4, 0]; g[k % 4, 0] = g[0, k % 4]; g[0, k % 4] = t; i = 0; foreach (int x in g) i = i * 3 + x; }
     public static void M0018(int k) { i = grid[k % 4 + (k & 1), k % 5 - (k & 1)] + grid.GetUpperBound(1); }
     public static void M0019(int k) { var g = new int[2][,] { Make(2, 2), Make(3, 1) }; i = -1; i = g[k % 2][k % 3, k % 2]; }
+    public static void M0020(int k) { var g = Make(3, 3); int row = k % 5 == 0 ? 1 : (k & 1) + 1; g[row, 1] += k; i = 0; foreach (int x in g) i = i * 3 + x; }
 }

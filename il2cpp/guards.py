@@ -118,6 +118,9 @@ class Guard:
     """The try blocks of one function."""
     code, decided, refused, parts = (), {}, (), {}
 
+    def entries_of(self, pcs, allowed):
+        return list(allowed)
+
     def chain(self, pc):
         """The try blocks around a call, innermost first; None for a call that cannot raise anything."""
         t, out = self.inner(pc), []
@@ -333,6 +336,14 @@ class Itanium(Guard):
             return None
         return self.landing.get(self.rows[k][1]) or False
 
+    def entries_of(self, pcs, allowed):
+        found = []
+        for pc in pcs:
+            k = bisect.bisect_right(self.at, pc) - 1
+            if k >= 0 and pc < self.rows[k][0] and self.rows[k][1] in allowed and self.rows[k][1] not in found:
+                found.append(self.rows[k][1])
+        return found or list(allowed)
+
     def begins(self, code, first, i):
         return i
 
@@ -460,12 +471,8 @@ def turns(t, d, body, preds, up, chains, done):
     return more
 
 
-def region(t, wanted, first, blocks, chains, done):
-    """The blocks from the first one a try block needs to all the others, with whole try blocks inside it."""
-    up, preds, meet, at = dominators(first, blocks)
-    wanted = {b for b in wanted if b in up}
-    if not wanted:
-        return None
+def _raw_region(t, wanted, up, preds, meet, chains, done):
+    """The smallest dominated region covering `wanted`, whole inner try blocks, and safe loop back-edges."""
     for _ in range(50):
         d = None
         for b in wanted:
@@ -486,10 +493,80 @@ def region(t, wanted, first, blocks, chains, done):
         if not more and d in body:
             more = turns(t, d, body, preds, up, chains, done)
             if not more:
-                break
+                return d, body
         wanted |= more | {d}
-    else:
-        raise Unknown('try blocks that cross each other')
+    raise Unknown('try blocks that cross each other')
+
+
+def region(t, wanted, first, blocks, chains, done):
+    """The blocks from the first one a try block needs to all the others, with whole try blocks inside it."""
+    up, preds, meet, at = dominators(first, blocks)
+    wanted = {b for b in wanted if b in up}
+    if not wanted:
+        return None
+    d, body = _raw_region(t, wanted, up, preds, meet, chains, done)
     if any(chains.get(b) == () for b in body):
         raise Unknown('a try block mixed with other code')
     return d, body
+
+
+def split_region(t, wanted, first, blocks, chains, done, limit=8):
+    """Split a try block into disjoint sub-regions when non-try code separates blocks sharing one handler."""
+    up, preds, meet, at = dominators(first, blocks)
+    wanted = {b for b in wanted if b in up}
+    if not wanted:
+        return []
+
+    def part(group, left):
+        d, body = _raw_region(t, set(group), up, preds, meet, chains, done)
+        bad = {b for b in body if chains.get(b) == ()}
+        if not bad:
+            return [(set(group), d, body)]
+        if left <= 1:
+            raise Unknown('a try block mixed with other code')
+        after, todo = set(bad), list(bad)
+        while todo:
+            cur = todo.pop()
+            for n in cur.next:
+                if n in body and n not in after:
+                    after.add(n)
+                    todo.append(n)
+        w_after = group & after
+        w_before = group - w_after
+        if not w_before or not w_after:
+            def top(b):
+                if b is d:
+                    return None
+                cur = up[b]
+                while cur is not b and cur is not d:
+                    if cur in group:
+                        return cur
+                    b, cur = cur, up[cur]
+                return None
+            entries = [b for b in group if top(b) is None]
+            if len(entries) >= 2 and len(entries) <= left:
+                groups = {e: {e} for e in entries}
+                for b in group:
+                    cur = b
+                    while cur not in groups:
+                        cur = up[cur]
+                    groups[cur].add(b)
+                out = []
+                for g in groups.values():
+                    out += part(g, left - len(out))
+                for i in range(len(out)):
+                    for j in range(i + 1, len(out)):
+                        if out[i][2] & out[j][2]:
+                            raise Unknown('a try block mixed with other code')
+                return out
+            raise Unknown('a try block mixed with other code')
+        a = part(w_before, left - 1)
+        b = part(w_after, left - len(a))
+        out = a + b
+        for i in range(len(out)):
+            for j in range(i + 1, len(out)):
+                if out[i][2] & out[j][2]:
+                    raise Unknown('a try block mixed with other code')
+        return out
+
+    return part(wanted, limit)

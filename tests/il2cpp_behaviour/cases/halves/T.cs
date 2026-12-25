@@ -1,5 +1,6 @@
 // Eight bytes that are two things: structs of two halves, copied through locals, and numbers put together from parts.
 using System;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 public struct II { public int a, b; public II(int a, int b) { this.a = a; this.b = b; } }
@@ -9,6 +10,10 @@ public struct One { public string s; }
 public struct Real { public double d; }
 [StructLayout(LayoutKind.Explicit)] public struct Both { [FieldOffset(0)] public int low; [FieldOffset(4)] public int high; [FieldOffset(0)] public long whole; [FieldOffset(0)] public double real; }
 [StructLayout(LayoutKind.Explicit)] public struct Two { [FieldOffset(0)] public float low; [FieldOffset(4)] public float high; [FieldOffset(0)] public long whole; [FieldOffset(0)] public double real; }
+
+public interface IBox { void Inc(int d); int Val(); }
+public struct Wide8 : IBox { public long f; public string s; [MethodImpl(MethodImplOptions.NoInlining)] public void Inc(int d) { f += d; } [MethodImpl(MethodImplOptions.NoInlining)] public int Val() { return (int)f + (s == null ? 0 : s.Length); } }
+public struct Small1 : IBox { public byte f; public string s; [MethodImpl(MethodImplOptions.NoInlining)] public void Inc(int d) { f = (byte)(f + d); } [MethodImpl(MethodImplOptions.NoInlining)] public int Val() { return f + (s == null ? 0 : s.Length); } }
 
 public static class T
 {
@@ -49,4 +54,12 @@ public static class T
     public static void M0021(int k) { long b = BitConverter.DoubleToInt64Bits(k == 0 ? -0.0 : 1.0 / k); pair = new II((int)b, (int)(b >> 32)); }
     public static void M0022(int k) { Both x = default(Both); for (int i = 0; i < 2; i++) { if (i == 0) x.low = k; else x.high = x.low + 1; } wide = x.whole; }
     public static void M0023(int k) { FF x = new FF { a = F(k), b = F(k + 2) }; single = x.a; floats.b = x.b; floats.a = single; }
+    public static void M0024(int k)
+    {
+        Wide8 w = new Wide8 { f = k + 1000L, s = "w" };
+        Small1 sm = new Small1 { f = (byte)(k + 7), s = "s" };
+        IBox b = sm;
+        b.Inc(k);
+        wide = b.Val() * 100L + sm.Val() * 10L + w.Val();
+    }
 }
