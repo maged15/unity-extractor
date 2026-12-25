@@ -46,6 +46,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   that come from Unity packages are named.
 - The report and the shader file name shaders that other graphics APIs draw differently or upside down, or that lost reduced
   precision or sampler states. The report says when a program is Metal tessellation.
+- Several processes on Windows and macOS too. With a small Il2Cpp game five of them took 74 seconds and one 192 (measured on
+  Linux with the same kind of processes). Each opens the game itself, so each needs memory of its own; `--jobs`, or "Parts at
+  once" in the window, sets how many.
 
 ### Fixed
 
@@ -135,6 +138,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 - Vorbis sounds whose header today's libvorbis no longer makes were turned into WAV. The header is now taken from the
   FMOD library that UnityPy brings, where it has it.
 - A name in the game's code that is not valid text ended the run while the report was written.
+- Il2Cpp: some methods were written in another, equal form when the number of processes was another. The same game now gives
+  the same files every time, and the report lists its lines in a fixed order.
 - Scripts that derive from a class with `[SerializeReference]` fields could not be read.
 - The contents of the game's own asset bundles under `StreamingAssets` were left out without a word. A bundle that is cut
   short, damaged, or holds files with the names of the game's own is named in the report and does not stand in for them.

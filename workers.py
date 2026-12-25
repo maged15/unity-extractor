@@ -1,8 +1,8 @@
 """Worker processes for the recovery.
 
 Where the system can fork, a worker is a copy of this process and shares everything that was read so far. Windows cannot, and
-macOS only unreliably: a worker starts from nothing there. It opens the game itself and is handed the plan as a file, in which the game's files and
-objects are only named. The workers stay, and read the plan again whenever it has changed.
+macOS only unreliably: a worker starts from nothing there. It opens the game itself and is handed the plan as a file, in which
+the game's files and objects are only named. The workers stay, and read the plan again whenever it has changed.
 """
 import atexit, contextlib, multiprocessing, os, pickle, shutil, sys, tempfile, traceback
 from pathlib import Path

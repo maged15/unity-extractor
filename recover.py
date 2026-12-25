@@ -808,9 +808,9 @@ class Recover:
     def report(self):
         options = {k: v for k, v in vars(self.a).items() if k not in ('game', 'project', 'jobs', 'limit', 'editor') and v not in (None, False)}
         self.notes['object not readable'] += [line for _, line in broken.take()]
-        self.notes = {k: list(dict.fromkeys(v)) for k, v in self.notes.items() if v}
+        self.notes = {k: sorted(dict.fromkeys(v), key=str) for k, v in self.notes.items() if v}        # not in the order in which the workers came to them
         r = {'made by': 'unity-extractor', 'version': VERSION, 'tool': tool_version(), 'game': self.name, 'unity': self.version, 'options': options, 'seconds': round(time.time() - self.t0), 'written': dict(sorted(self.stats.items())),
-             'references without a target': dict(self.missing.most_common()), 'problems': {k: v for k, v in sorted(self.notes.items())},
+             'references without a target': dict(sorted(self.missing.items(), key=lambda x: (-x[1], str(x[0])))), 'problems': {k: v for k, v in sorted(self.notes.items())},
              'assemblies': {a: [f, self.code.why.get(a, '')] for a, f in sorted(self.code.fate.items()) if f != 'engine'} if self.code else {}}
         if self.methods:                        # packages and the engine come from Unity, so only the rest matters
             r['methods recovered from machine code'] = {a: m for a, m in sorted(self.methods.items()) if not self.code or self.code.fate.get(a) in ('source', 'library')}

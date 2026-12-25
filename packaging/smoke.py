@@ -131,7 +131,7 @@ def main():
     check('recovery reports no problems', report.is_file() and not json.loads(report.read_text(encoding='utf-8'))['problems'], report.is_file() and report.read_text(encoding='utf-8'))
     check('recovers a small game', r.returncode == 0 and scene.is_file() and 'm_Name: Probe object' in scene.read_text(encoding='utf-8') and 'x: 1.5' in scene.read_text(encoding='utf-8'), r.stdout[-3000:] + r.stderr[-3000:])
 
-    os.environ['UNITY_EXTRACTOR_WORKERS'] = 'spawn'             # several processes, which a game of this size does not get by itself
+    os.environ['UNITY_EXTRACTOR_WORKERS'] = 'spawn'             # as on Windows: several processes, which a game of this size does not get by itself
     r = start(release, 'recover', work / 'game', work / 'project2', '--jobs', '2')
     del os.environ['UNITY_EXTRACTOR_WORKERS']
     read = lambda folder: {p.relative_to(folder): p.read_bytes() for p in folder.rglob('*') if p.is_file() and p != folder / 'recovery-report.json'}
