@@ -59,6 +59,11 @@ def signed(n):
     return -(n >> 1) - 1 if n & 1 else n >> 1
 
 
+def reachable(flags):
+    """A type's flags once the whole assembly may use it: a type outside every other is that already."""
+    return flags if flags & 7 < 2 else flags & ~7 | (7 if flags & 7 == 4 else 5)
+
+
 class Assembly:
     def __init__(self, program, image, bodies=None, attributes=None):
         self.p, self.m, self.image, self.bodies = program, program.m, image, bodies
@@ -572,7 +577,7 @@ class Assembly:
             self.opened |= {('MethodDef', q) for q in family[self.m.methods[k].name, self.m.methods[k].slot] if self.m.methods[q].flags & 7 == self.m.methods[k].flags & 7}
         for i in [i for table, i in self.opened if table == 'TypeDef']:
             r = self.rows['TypeDef'][self.mine[i] - 1]
-            self.rows['TypeDef'][self.mine[i] - 1] = (r[0] & ~7 | (7 if r[0] & 7 == 4 else 5), *r[1:])
+            self.rows['TypeDef'][self.mine[i] - 1] = (reachable(r[0]), *r[1:])
         for table, k in [x for x in self.opened if x[0] != 'TypeDef']:  # private becomes internal, protected becomes protected internal: Unity saves the same fields as before
             at, column = (self.my_fields[k], 0) if table == 'Field' else (self.my_methods[k], 2)
             r = list(self.rows[table][at - 1])

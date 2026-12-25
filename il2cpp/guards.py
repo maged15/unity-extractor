@@ -372,7 +372,8 @@ def dominators(first, blocks, follow=lambda b: b.next):
     for b in order:
         for n in follow(b):
             preds[n].append(b)
-    up = {first: first}
+    rows = immediate([[at[q] for q in preds[b]] for b in order], [[at[n] for n in follow(b)] for b in order])
+    up = {b: order[u] for b, u in zip(order, rows)}
 
     def meet(x, y):
         while x is not y:
@@ -381,17 +382,54 @@ def dominators(first, blocks, follow=lambda b: b.next):
             while at[y] > at[x]:
                 y = up[y]
         return x
-    again = True
-    while again:
-        again = False
-        for b in order[1:]:
-            u = None
-            for q in preds[b]:
-                if q in up:
-                    u = q if u is None else meet(u, q)
-            if up.get(b) is not u:
-                up[b], again = u, True
     return up, preds, meet, at
+
+
+def immediate(preds, follow):
+    """The same by numbers, for a graph that starts at 0 and is all reached from there (Lengauer and Tarjan): methods with
+    thousands of blocks that all lead to one place took too long the simple way."""
+    n = len(preds)
+    number, vertex, parent = [-1] * n, [0], [0] * n
+    number[0], stack = 0, [(0, iter(follow[0]))]
+    while stack:
+        v, it = stack[-1]
+        w = next(it, None)
+        if w is None:
+            stack.pop()
+        elif number[w] < 0:
+            number[w] = len(vertex)
+            vertex.append(w)
+            parent[number[w]] = number[v]
+            stack.append((w, iter(follow[w])))
+    semi, label, above, up, bucket = list(range(n)), list(range(n)), [-1] * n, [0] * n, [[] for _ in range(n)]
+
+    def least(v):
+        path = []
+        while above[v] >= 0 and above[above[v]] >= 0:
+            path.append(v)
+            v = above[v]
+        for x in reversed(path):
+            a = above[x]
+            if semi[label[a]] < semi[label[x]]:
+                label[x] = label[a]
+            above[x] = above[a]
+        return label[path[0] if path else v]
+    for w in range(n - 1, 0, -1):
+        for q in preds[vertex[w]]:
+            semi[w] = min(semi[w], semi[least(number[q])])
+        bucket[semi[w]].append(w)
+        above[w] = p = parent[w]
+        for v in bucket[p]:
+            u = least(v)
+            up[v] = u if semi[u] < semi[v] else p
+        bucket[p] = []
+    for w in range(1, n):
+        if up[w] != semi[w]:
+            up[w] = up[up[w]]
+    out = [0] * n
+    for w in range(1, n):
+        out[vertex[w]] = vertex[up[w]]
+    return out
 
 
 def turns(t, d, body, preds, up, chains, done):

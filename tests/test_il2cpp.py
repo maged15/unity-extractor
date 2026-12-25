@@ -679,8 +679,38 @@ class OtherLibraries(unittest.TestCase):
                 w.callable(0)
             self.assertFalse(w.asm.asked)
 
+    def test_types_that_are_opened(self):
+        import assembly
+        self.assertEqual([assembly.reachable(0x100 | f) for f in (0, 1, 2, 3, 4, 5, 7)], [0x100, 0x101, 0x105, 0x105, 0x107, 0x105, 0x105])    # only one inside another has more than two states
+
     def test_a_field_without_a_name_in_the_source_stays_shut(self):
         self.assertFalse(self.writer({1}, True, name='<Total>k__BackingField').reach(0))
+
+
+class Dominators(unittest.TestCase):
+    """The last block that every way to a block goes through, against the definition itself."""
+    def test_graphs(self):
+        import random
+        for seed in range(300):
+            r = random.Random(seed)
+            rows = [Block(i) for i in range(r.randint(1, 14))]
+            for b in rows:
+                b.next = [r.choice(rows) for _ in range(r.choice((0, 1, 1, 2, 3)))]
+
+            def reached(without=None):
+                seen, todo = set(), [rows[0]]
+                while todo:
+                    b = todo.pop()
+                    if b not in seen and b is not without:
+                        seen.add(b)
+                        todo += b.next
+                return seen
+            everything = reached()
+            over = {b: {d for d in everything if d is not b and b not in reached(d)} for b in everything}
+            up = guards.dominators(rows[0], rows)[0]
+            self.assertEqual(set(up), everything)
+            for b in everything - {rows[0]}:
+                self.assertEqual(up[b], max(over[b], key=lambda d: len(over[d])), seed)
 
 
 class OwnPlaces(unittest.TestCase):
@@ -717,6 +747,14 @@ class OwnPlaces(unittest.TestCase):
         self.assertIn('[rsp + 0x30]', got[1])                                                       # the other variable stays
         self.assertNotIn('[rsp + 0x3', got[2] + got[3])
         self.assertNotIn('[rbp + 0x30]', got[4])
+
+    def test_an_exception_whose_address_is_used_later_stays(self):
+        x, b = self.machine({1: ('sub rsp, 0x40; lea rcx, [rsp + 0x30]; call 0x5', [5]), 5: ('call 0x5', [3]), 9: ('', [4]),
+                             4: ('push rbp; mov rbp, rdx; mov rcx, qword ptr [rax]; mov qword ptr [rbp + 0x30], rcx; pop rbp; ret', [3]),
+                             3: ('mov rcx, qword ptr [rsp + 0x30]; test rcx, rcx; lea rcx, [rsp + 0x30]; call 0x6', [])}, [(9, [5])])
+        x.this_aside()
+        self.assertIn('[rbp + 0x30]', b[4].code[3][3])
+        self.assertIn('[rsp + 0x30]', b[3].code[0][3])
 
     def test_what_is_no_exception_stays(self):
         got = self.waits(behind='mov rdx, rcx')

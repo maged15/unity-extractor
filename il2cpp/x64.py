@@ -955,9 +955,9 @@ class X64(Lifter):
                     frames = self.frames()
                     break
         for at, stores in self.passed_on(frames):
-            self.own_place(stores, at, frames, False)
+            self.own_place(stores, at, frames, False, all(frames[b][0][0] is None for b, _ in stores))       # a finally block's place is empty at first
         for at, stores in self.passed_on(frames, True):
-            self.own_place(stores, at, frames, False)
+            self.own_place(stores, at, frames, False, True)
 
     changed = False
 
@@ -1068,7 +1068,7 @@ class X64(Lifter):
                 todo += [(n, 0) for n in b.next]
         return True
 
-    def own_place(self, stores, off, frames, still):
+    def own_place(self, stores, off, frames, still, caught=False):
         """Gives what these instructions store a place of its own, for all that reads it. still: whatever took the place's address may use it at any time.
         Behind an exception that waits lie the addresses of the variables its finally block uses: they are stored right after it, and move along."""
         self.changed, size, stores = False, 8, set(stores)
@@ -1134,6 +1134,8 @@ class X64(Lifter):
         own, ends = reached([(b, i + 1) for b, i in stores], False)
         others = [(b, i + 1) for b in frames for i in range(len(b.code)) if (b, i) not in stores and touches(b, i) == 'other']
         if not own or not others or own & reached(others, still)[0]:
+            return
+        if caught and any(b.code[i][2] == 'lea' for b, i in ends):                  # `throw;` gets the exception by its address
             return
         if not still and not self.at_once(stores, own):                             # an exception that waits: looked at once, and raised if there is one
             for b, i in own:

@@ -1151,8 +1151,7 @@ class Lifter:
         while b.up is not None and b.up is not b:
             q = b.up
             out += [s for s in q.sure]
-            ways = [x for x in b.preds if x.index in self.known_reached(b, x)]
-            if ways == [q] and q.done and q.term[0] == 'if' and q.term[2] is not q.term[3]:
+            if q.done and q.term[0] == 'if' and q.term[2] is not q.term[3] and [x for x in b.preds if x.index in self.known_reached(b, x)] == [q]:
                 c, todo = real(q.term[1]), []
                 todo = [c if q.term[2] is b else negate(c)]
                 while todo:
@@ -2854,7 +2853,10 @@ class Lifter:
 
     def join_stores(self):
         """Fields of a struct written one after the other out of one value: the struct as a whole."""
-        kind, x, y, path, _ = next(q for q in reversed(self.b.stmts) if q.op == 'store').a
+        last = next((q for q in reversed(self.b.stmts) if q.op == 'store'), None)
+        if last is None:                                                    # what was written had no bytes that count
+            return
+        kind, x, y, path, _ = last.a
         for cut in range(len(path)):
             t = path[cut][1]
             leaves = self.s.leaves(t) if t.value else ()
