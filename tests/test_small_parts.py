@@ -2,7 +2,7 @@
 
 Everything here is made up on the spot, needs no UnityPy, no network, and writes only inside
 temporary folders."""
-import math, sys, tempfile, unittest, zlib
+import math, shutil, sys, tempfile, unittest, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
