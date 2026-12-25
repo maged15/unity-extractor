@@ -92,6 +92,9 @@ class Shapes:
             return self.struct(t.of)
         return not t.byref and t.kind in ('def', 'inst') and t.value and self.simple(t) is None and not self.pointer(t)
 
+    def empty(self, t):
+        return self.struct(t) and t.kind != 'var' and not self.fields(t)
+
     def parent(self, t):
         """The base type of a class, with its arguments."""
         if t.kind == 'array':
@@ -173,7 +176,7 @@ class Shapes:
         out = []
         for o, f, x in self.fields(t):
             out += [(o + a, n, ((f, t), *path), y) for a, n, path, y in self.leaves(x)]
-        return out
+        return out or [(0, 1, (), t)]
 
     @functools.lru_cache(None)
     def below(self, t):

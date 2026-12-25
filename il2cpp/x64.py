@@ -4,7 +4,7 @@ import collections, re, types
 import guards
 import machine as mc
 from machine import E, Block, as_float, as_int, binary, compare, const, fconst, high, insert, isc, join, known_bits, low, negate, real, select, sx, tr, zx
-from lift import MATH, Lifter, same
+from lift import Lifter, same
 from program import prim
 from shapes import CAST, NULL, RANGE, Unknown
 
@@ -358,12 +358,9 @@ class X64(Lifter):
         guard = self.guard
         def silent(a):
             """What raises nothing, whatever the tables list."""
-            name = self.r.name(a)
-            if guard.parts and name in {guards.CATCH, *guards.DONE}:
-                return True
-            if guards.quiet(name) or name in MATH or hasattr(self.r, 'empty') and self.r.empty(a):
-                return True
-            return hasattr(self.r, 'what') and self.r.what(a) in ('copy', 'fill', 'barrier', 'barrier3', 'metadata', 'isinst', 'assignable')
+            if guard.parts:
+                return self.r.name(a) in {guards.CATCH, *guards.DONE}
+            return guards.quiet(self.r.name(a)) or self.r.role.get(self.r.thunk(a)) == 'copy'
         calls = lambda b: [i for i, c in enumerate(b.code) if c[2] == 'call' and guard.chain(c[0]) is not None and not (c[3].startswith('0x') and silent(int(c[3], 16)))]
 
         def checked():
@@ -2041,7 +2038,7 @@ class X64(Lifter):
         e = select(c, x, y)
         if e.op == 'select' and e.t is None:
             ts = [v.t for v in (x, y) if v.t is not None and not isc(v)]
-            if ts and e.w == 64 and all(self.s.reference(t) for t in ts):
+            if ts and e.w == 64 and all(self.s.reference(t) for t in ts) and not any(v.t is None and v.op in ('add', 'sub') for v in (x, y)):
                 e.t = c.t if real(c).op == 'is' and isc(y, 0) and self.equal(x, c.a[0]) and not c.t.value else ts[0] if len(ts) == 1 else self.s.common(*ts)
                 if isc(y, 0) and x.t is not None:
                     e.t = self.flagged(c, x) or e.t

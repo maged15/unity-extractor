@@ -74,4 +74,18 @@ public static class T
     // a struct inside a struct, neither with fields that can be named
     static DateTimeOffset stamp = new DateTimeOffset(2001, 2, 3, 4, 5, 6, TimeSpan.FromHours(2)), last;
     public static void M0027(int k) { DateTimeOffset d; if (k > 2) d = stamp; else d = default(DateTimeOffset); last = d; got = last.Ticks + " " + d.Offset.Ticks; }
+    // an empty struct (size 1 in native code) passed, stored and returned
+    public struct Unit { }
+    public class UnitBox { public Unit u; public int n; }
+    static Unit MakeUnit(int k) => default(Unit);
+    static int ReadUnit(Unit u, int k) => k + 1;
+    public static void M0028(int k) { var b = new UnitBox { u = MakeUnit(k), n = k }; b.u = default(Unit); got = ReadUnit(b.u, b.n).ToString(); }
+    // choosing between an instance field and a static field address
+    public class PairBox { public static string shared = "S"; public string own = "O"; public string Swap(bool flip) { string a = flip ? shared : own; string b = flip ? own : shared; return a + ":" + b; } }
+    public static void M0029(int k) { got = new PairBox { own = "O" + k }.Swap(k > 2); }
+    // a 4-byte struct chosen from two branches and passed on
+    public struct Four { private byte b0, b1, b2, b3; public Four(byte a, byte b, byte c, byte d) { b0 = a; b1 = b; b2 = c; b3 = d; } public int Sum => b0 + b1 * 256 + b2 + b3; }
+    static Four fA = new Four(1, 2, 3, 4), fB = new Four(5, 6, 7, 8);
+    static int ReadFour(Four f) => f.Sum;
+    public static void M0030(int k) { Four f = k > 2 ? fA : fB; got = ReadFour(f).ToString(); }
 }

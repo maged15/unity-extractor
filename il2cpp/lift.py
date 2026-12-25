@@ -1752,6 +1752,8 @@ class Lifter:
 
     def natural(self, t):
         """(width, float) of a value of a simple, object or pointer type."""
+        if self.s.empty(t):
+            return (8, False)
         s = self.s.simple(t)
         return (NATURAL[s], s in ('float', 'double')) if s else (64, False)
 
@@ -1783,6 +1785,10 @@ class Lifter:
         """The value as one of type t, as far as its class (float or not) goes."""
         w, f = self.natural(t)
         e = real(e)
+        if self.s.empty(t):
+            while e.op in ('zx', 'sx', 'tr'):
+                e = real(e.a[0])
+            return e if e.t == t else E('make', (t, ()), 0, False, t)
         if self.var_struct(t):
             return e if e.t == t and e.op not in ('pload', 'pparam', 'vslice') else (self.assemble_var(e, t, self.s.measure(t)[0]) or e)
         return as_float(tr(e, w) if not e.f else e) if f else tr(as_int(e), w) if not self.s.reference(t) else e
@@ -1801,14 +1807,26 @@ class Lifter:
                 return next((x for w, x in v.a['args'] if w is q), None) if v.a['kind'] in ('whole', 'low', 'narrow', 'pair') else None
             if v.op in ('const', 'fconst', 'param'):
                 return v
-            if v.op in ('zx', 'sx', 'tr') and depth < 4:
+            if depth >= 6:
+                return None
+            if v.op in ('zx', 'sx', 'tr'):
                 x = inside(v.a[0], b, q, depth + 1)
                 return x and {'zx': zx, 'sx': sx, 'tr': tr}[v.op](x, v.w)
+            if v.op == 'shr' and isc(real(v.a[1])):
+                x = inside(v.a[0], b, q, depth + 1)
+                return x and binary('shr', x, real(v.a[1]))
+            if v.op in ('lo', 'hi', 'bits', 'float'):
+                x = inside(v.a[0], b, q, depth + 1)
+                return x and {'lo': low, 'hi': high, 'bits': as_int, 'float': as_float}[v.op](x)
             return None
 
         def meets(v, depth=0):
             v = real(v)
-            return v.block if v.op == 'phi' else meets(v.a[0], depth + 1) if v.op in ('zx', 'sx', 'tr') and depth < 4 else None
+            if v.op == 'phi':
+                return v.block
+            if depth < 6 and (v.op in ('zx', 'sx', 'tr', 'lo', 'hi', 'bits', 'float') or v.op == 'shr' and isc(real(v.a[1]))):
+                return meets(v.a[0], depth + 1)
+            return None
 
         def join_up(e, depth=0):
             t, rows = e.a
@@ -1875,6 +1893,8 @@ class Lifter:
 
     def build(self, t, rows):
         """A struct value from its parts; the whole it was taken from, if it was."""
+        if self.s.empty(t):
+            return real(rows[0][1]) if len(rows) == 1 and not rows[0][0] and real(rows[0][1]).t == t else E('make', (t, ()), 0, False, t)
         if self.var_struct(t) and len(rows) == 1 and not rows[0][0]:
             return real(rows[0][1])
         first = real(rows[0][1]) if rows else None
@@ -2416,6 +2436,9 @@ class Lifter:
                         if y is not x:
                             rest = binary('add', rest, binary('mul', y, const(j)))
                     return x.a[0], binary('add', x.a[1], rest), binary('add', x.a[2], rest)
+                non_null = lambda r: r.op in ('statics', 'local', 'sp') or r.op == 'param' and r.a == 0 and not self.static and (r.t is None or r.t.kind != 'array')
+                if len(terms) == 1 and all(len(rows) == 1 and rows[0][1] == 1 and non_null(rows[0][0]) for rows, _ in (p, q)):
+                    return x.a[0], binary('add', x.a[1], const(off)), binary('add', x.a[2], const(off))
             y = real(x.a[0]) if x.op == 'zx' else x
             if x.op == 'zx' and (y.w == 1 or y.t is not None and self.s.simple(y.t) == 'bool'):
                 base = next((b for b, j in terms if j == 1 and b.t is not None and self.s.reference(b.t) and b.t.kind != 'array'), None)
@@ -3330,7 +3353,7 @@ class Lifter:
                 keep = binary('and', const(0, 32) if old.op == 'undef' else old, const(~(some << shift) & mc.MASK[32], 32))
                 d[('s', base)] = binary('or', keep, binary('shl', binary('and', x, const(some, 32)), const(shift, 8)))
 
-    def spill(self, off, t):
+    def spill(self, off, t, keep=False):
         """A struct on the stack as a local variable with an address; `bring` reads it back. A raising call skips
         that, so a place a handler looks at afterwards is a variable all along, whatever its type."""
         size = self.s.measure(t)[0]
@@ -3346,11 +3369,11 @@ class Lifter:
         if watched and (None in self.homeless or off in self.homeless or
                         not self.s.struct(t) and any((o != off or u != t) and off < o + self.s.measure(u)[0] and o < off + size for o, u in self.homes.items())):
             raise Unknown('a variable passed by reference in a try block that cannot be kept in one place')
-        if (self.s.struct(t) or getattr(t, 'kind', None) == 'var' or watched) and None not in self.homeless:
+        if (self.s.struct(t) or keep and getattr(t, 'kind', None) == 'var' or watched) and None not in self.homeless:
             if off in self.housed and self.housed[off][0] == t and self.home(off, self.s.measure(t)[0]):   # not once the place has another use
                 return self.housed[off][1]
             there = self.homes.get(off)
-            if there is not None and there.index == t.index and there != t:
+            if there is not None and getattr(there, 'kind', None) == getattr(t, 'kind', None) == 'inst' and there.index == t.index and there != t:
                 vague = lambda u: sum(a.name in ('object', 'System.Object') for a in u.args)
                 if vague(t) < vague(there):
                     self.homes[off] = t
@@ -4246,7 +4269,7 @@ class Lifter:
                 v = self.read(at[0][2])
                 if not self.s.reference(on) or v.op == 'sp' or v.t is not None and v.t.byref or v.t is None and not isc(v):
                     if v.op == 'sp':
-                        x = self.spill(v.a, on)
+                        x = self.spill(v.a, on, True)
                         after.append((v.a, on, x))
                         v = E('local', (x,), 64, False, on.ref())
                     args.append(v if v.op == 'undef' else self.pointed(v, on.ref()))
@@ -4897,10 +4920,13 @@ class Lifter:
                         else:
                             self.arrive(b, where, E('pparam', (n, o, k, t), 8 * min(k, 8), False, t))
                     continue
-                parts = []
-                for o, size, path, x in self.s.leaves(t):
-                    w, f = self.natural(x)
-                    parts.append((o, size, E('part', (p, path), w, f, x)))
+                if self.s.empty(t):
+                    parts = [(0, 1, E('param', n, 8, False, t))]
+                else:
+                    parts = []
+                    for o, size, path, x in self.s.leaves(t):
+                        w, f = self.natural(x)
+                        parts.append((o, size, E('part', (p, path), w, f, x)))
                 for o, size, where in at:
                     wide = size == 8 and any(a >= o + 4 and a < o + 8 or a == o and s == 8 for a, s, _ in parts)
                     self.arrive(b, where, self.gather(parts, o, 8 if wide else 4))
@@ -5133,6 +5159,32 @@ class Lifter:
     def managed_form(self, v, t):
         """What C# passes to native code where the machine code passes the place of its contents: null, or the first element."""
         e = real(v)
+        safe_i = self.p.find.get('System.Runtime.InteropServices.SafeHandle')
+        if safe_i is not None:
+            safe = Type('def', 'System.Runtime.InteropServices.SafeHandle', safe_i)
+            if self.s.derives(t, safe):
+                def unwrap(x):
+                    if x.op == 'load' and x.a[0] == 'obj' and len(x.a[3]) == 1:
+                        f, owner = x.a[3][0]
+                        h = real(x.a[1])
+                        if self.m.string(self.m.fields[f].name) == 'handle' and self.s.derives(owner, safe) and h.t is not None and self.s.derives(h.t, t):
+                            return h
+                    return None
+                if (got := unwrap(e)) is not None:
+                    return got
+                if e.op in ('select', 'phi'):
+                    rows = [(None, real(x)) for x in e.a[1:3]] if e.op == 'select' else [(b, real(x)) for b, x in e.a['args']]
+                    inner = [unwrap(x) for _, x in rows if not isc(x, 0)]
+                    if inner and len(inner) in (1, len(rows) - 1) and all(x is not None for x in inner):
+                        whole = inner[0]
+                        if all(self.equal(x, whole) for x in inner):
+                            if e.op == 'select':
+                                c = real(e.a[0])
+                                fits = c.op == 'cmp' and self.equal(c.a[1], whole) and isc(real(c.a[2]), 0) and c.a[0] == ('eq' if isc(rows[0][1], 0) else 'ne')
+                            else:
+                                fits = all(not isc(x, 0) or self.nil(whole, b, e.block) for b, x in rows)
+                            if fits:
+                                return whole
         off = 4 * self.p.w if t.kind == 'array' else 2 * self.p.w + 4 if t == prim('string') else None
         if off is None or e.op not in ('select', 'phi'):
             return v

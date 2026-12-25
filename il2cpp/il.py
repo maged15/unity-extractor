@@ -40,7 +40,7 @@ class Writer:
     def __init__(self, asm, lifted, recovery):
         self.asm, self.x, self.p, self.m, self.s, self.rec = asm, lifted, lifted.p, lifted.m, lifted.s, recovery
         self.items, self.locals, self.home, self.labels = [], [], {}, 0
-        self.temps, self.numbers, self.held = {}, set(), []
+        self.temps, self.numbers, self.held, self.pinned = {}, set(), [], set()
         self.finals, self.seek_finals, self.rewritten = {}, True, False
 
     # ---- output --------------------------------------------------------------------------------
@@ -69,12 +69,15 @@ class Writer:
         else:
             self.op(0x20, struct.pack('<i', v))
 
-    def local(self, t):
+    def local(self, t, pinned=False):
         self.near(t)
         if self.asm.banned and t.kind != 'prim' and self.s.simple(t) not in BYTES:
             self.asm.vet(t)
         self.locals.append(t)
-        return len(self.locals) - 1
+        n = len(self.locals) - 1
+        if pinned:
+            self.pinned.add(n)
+        return n
 
     def ldloc(self, n):
         self.op(0x06 + n) if n < 4 else self.op(0x11, bytes([n])) if n < 256 else self.op(0xfe0c, struct.pack('<H', n))
@@ -1162,6 +1165,8 @@ class Writer:
                 e = const(0, w)
             else:
                 raise Unknown('an object where a number is expected')        # what it is merged with only ever was null
+        if s and e.t is not None and self.s.empty(e.t):
+            raise Unknown('an empty struct used as a number')
         if f:
             e = mc.as_float(e)
             if e.w != w:
@@ -1180,6 +1185,8 @@ class Writer:
     def whole(self, e, signed):
         """Push a small number so that all 32 bits count."""
         e = real(e)
+        if e.t is not None and self.s.empty(e.t):
+            raise Unknown('an empty struct used as a number')
         if e.w >= 32 or e.w == 1:
             return self.push(e)
         if isc(e):
@@ -1194,7 +1201,7 @@ class Writer:
 
     def object(self, e):
         """True for a reference to an object, which is no number to IL."""
-        return e.t is not None and not e.t.byref and e.op not in ('const', 'klass', 'usage', 'objklass') and self.s.reference(e.t)
+        return e.t is not None and not e.t.byref and e.op not in ('const', 'klass', 'usage', 'objklass', 'is') and self.s.reference(e.t)
 
     def open(self, e):
         """True for values of a type parameter: objects only once they are boxed."""
@@ -1408,15 +1415,63 @@ class Writer:
     def raw(self, v):
         return v.t is not None and v.w == 64 and v.t.kind == 'ptr' and not v.t.byref
 
+    def nonempty(self, arr):
+        """True where the only way here comes from checks that arr is neither null nor empty."""
+        b, n = self.way if self.way[0] is not None else (self.here, None)
+        not_null = not_empty = False
+        for _ in range(40):
+            if b is None:
+                break
+            t = b.term
+            if n is not None and t[0] == 'if' and t[2] is not t[3] and real(t[1]).op == 'cmp':
+                kind, x, y = real(t[1]).a
+                x, y = real(x), real(y)
+                if self.x.equal(x, arr) and isc(y, 0) and (kind == 'ne' and n is t[2] or kind == 'eq' and n is t[3]):
+                    not_null = True
+                while x.op in ('zx', 'tr'):
+                    x = real(x.a[0])
+                if x.op == 'len' and len(x.a) == 1 and self.x.equal(x.a[0], arr) and isc(y, 0):
+                    if kind in ('ne', 'ugt', 'sgt') and n is t[2] or kind in ('eq', 'ule', 'sle') and n is t[3]:
+                        not_empty = True
+            if not_null and not_empty:
+                return True
+            ups = [q for q in self.blocks if b in self.x.targets(q)]
+            if len(ups) != 1 or ups[0] is b:
+                break
+            b, n = ups[0], b
+        return False
+
+    def pinned_first(self, e):
+        """True for the address of element 0 of a checked, non-empty 1D unmanaged array."""
+        if e.op != 'add' or e.w != 64 or e.t is not None:
+            return False
+        x, y = map(real, e.a[:2])
+        if not isc(y, 4 * self.p.w) or x.t is None or x.t.kind != 'array' or x.t.rank != 1 or x.t.byref:
+            return False
+        elem = x.t.of
+        if self.s.reference(elem) or not all(self.s.empty(t) or self.s.simple(t) in BYTES for _, _, _, t in self.s.leaves(elem)):
+            return False
+        return self.nonempty(x)
+
     def moved_pointer(self, e):
         """True for an unsafe pointer that some bytes are added to or taken from."""
-        return e.op in ('add', 'sub') and e.w == 64 and e.t is None and any(self.raw(v) or self.moved_pointer(v) for v in map(real, e.a[:2]))
+        return self.pinned_first(e) or e.op in ('add', 'sub') and e.w == 64 and e.t is None and any(self.raw(v) or self.moved_pointer(v) for v in map(real, e.a[:2]))
 
     def native(self, v):
         """Push a value as what pointer arithmetic takes."""
         v = real(v)
         if self.raw(v):
             return self.push(v)
+        if self.pinned_first(v) and id(v) not in self.home:
+            arr = real(v.a[0])
+            elem = arr.t.of
+            self.push(arr)
+            self.number(0)
+            self.token(0x8f, self.asm.token(elem))
+            n = self.local(elem.ref(), pinned=True)
+            self.stloc(n)
+            self.ldloc(n)
+            return self.op(0xe0)
         if self.moved_pointer(v) and id(v) not in self.home:
             x, y = map(real, v.a[:2])
             if v.op == 'add' and isc(y) and mc.SIGN(y.a, 64) < 0:
@@ -2454,7 +2509,7 @@ class Writer:
         out, i = [], 0
         while i < len(rows):
             kind, n = rows[i]
-            if kind == 'store' and i + 1 < len(rows) and rows[i + 1] == ('load', n) and count['load', n] == count['store', n] == 1 and not count['address', n] and self.locals[n].kind != 'var' and self.s.reference(self.locals[n]):
+            if kind == 'store' and i + 1 < len(rows) and rows[i + 1] == ('load', n) and count['load', n] == count['store', n] == 1 and not count['address', n] and n not in getattr(self, 'pinned', ()) and self.locals[n].kind != 'var' and self.s.reference(self.locals[n]):
                 i += 2
                 continue
             out.append(self.items[i])
@@ -2478,7 +2533,7 @@ class Writer:
             elif it[0] == 'switch':
                 end = len(out) + 5 + 4 * len(it[2])
                 out += it[1] + struct.pack('<I', len(it[2])) + b''.join(struct.pack('<i', where[l] - end) for l in it[2])
-        sig = b'\x07' + packed(len(self.locals)) + b''.join(self.asm.sig(t) for t in self.locals) if self.locals else b''
+        sig = b'\x07' + packed(len(self.locals)) + b''.join((b'\x45' if i in self.pinned else b'') + self.asm.sig(t) for i, t in enumerate(self.locals)) if self.locals else b''
         rows = tuple((kind, where[a], where[b] - where[a], where[c], where[d] - where[c], token) for kind, a, b, c, d, token in self.clauses)
         return bytes(out), 32, sig, rows
 

@@ -990,5 +990,259 @@ class SplitRegionTests(unittest.TestCase):
             guards.split_region(t, {b1}, b0, blocks, chains, [inner])
 
 
+class EmptyStructTests(unittest.TestCase):
+    def _shapes(self):
+        unit = Type('def', 'Unit', 0, value=True)
+        holder = Type('def', 'Holder', 1, value=True)
+        cls = Type('def', 'Box', 2, value=False)
+        tv = Type('var', 'T', 0, of=unit, value=True)
+        shapes = object.__new__(Shapes)
+        shapes.simple = lambda t: None
+        shapes.pointer = lambda t: False
+        shapes.fields = lambda t: [(0, 10, unit)] if t is holder else []
+        return shapes, unit, holder, cls, tv
+
+    def test_empty_and_leaves(self):
+        s, unit, holder, cls, tv = self._shapes()
+        self.assertTrue(s.empty(unit))
+        self.assertFalse(s.empty(holder))
+        self.assertFalse(s.empty(cls))
+        self.assertFalse(s.empty(tv))
+        self.assertEqual(s.leaves(unit), [(0, 1, (), unit)])
+        self.assertEqual(s.leaves(holder), [(0, 1, ((10, holder),), unit)])
+
+    def test_lifter_and_writer_handle_empty_struct(self):
+        s, unit, _, _, _ = self._shapes()
+        x = object.__new__(lift.Lifter)
+        x.s = s
+        self.assertEqual(x.natural(unit), (8, False))
+        p = E('param', 0, 8, False, unit)
+        self.assertIs(x.typed(zx(p, 64), unit), p)
+        m = x.typed(const(0, 8), unit)
+        self.assertEqual(m.op, 'make')
+        self.assertEqual(m.a, (unit, ()))
+        self.assertIs(x.build(unit, [((), p)]), p)
+        self.assertEqual(x.build(unit, [((), const(0, 8))]).op, 'make')
+        w = object.__new__(il.Writer)
+        w.s = s
+        with self.assertRaisesRegex(Unknown, 'an empty struct used as a number'):
+            w.whole(p, False)
+
+
+class PinnedArrayTests(unittest.TestCase):
+    def _writer(self, elem, with_null=True, with_len=True):
+        arr_t = Type('array', '', of=elem, rank=1)
+        arr = E('param', 0, 64, False, arr_t)
+        shapes = object.__new__(Shapes)
+        shapes.reference = lambda t: t.kind == 'def' and not t.value
+        shapes.empty = lambda t: False
+        shapes.simple = lambda t: t.name if t.kind == 'prim' else None
+        shapes.leaves = lambda t: [(0, 1, (), t)]
+        shapes.pointer = lambda t: False
+        shapes.struct = lambda t: False
+        b2 = Block(2)
+        b1 = Block(1)
+        b0 = Block(0)
+        b_bad = Block(3)
+        b0.term = ('if', E('cmp', ('ne', arr, const(0, 64)), 1), b1, b_bad) if with_null else ('jump', b1)
+        b1.term = ('if', E('cmp', ('ugt', E('len', (arr,), 32, False, prim('int')), const(0, 32)), 1), b2, b_bad) if with_len else ('jump', b2)
+        b2.term = ('return', None)
+        b_bad.term = ('return', None)
+        x = object.__new__(lift.Lifter)
+        x.equal = lambda a, b: a is b or a == b
+        x.targets = lambda b: [b.term[1]] if b.term[0] == 'jump' else [b.term[2], b.term[3]] if b.term[0] == 'if' else []
+        w = object.__new__(il.Writer)
+        w.p = SimpleNamespace(w=8)
+        w.s = shapes
+        w.x = x
+        w.blocks = [b0, b1, b2, b_bad]
+        w.way = (None, None)
+        w.here = b2
+        w.locals = []
+        w.pinned = set()
+        w.items = []
+        w.home = {}
+        w.numbers = set()
+        w.clauses = []
+        w.asm = SimpleNamespace(banned=False, number=lambda r: r, token=lambda t: 1, sig=lambda t: b'\x10\x05' if t.byref else b'\x05')
+        w.near = lambda t: None
+        return w, arr
+
+    def test_pinned_first_requires_checks_and_unmanaged_1d_array(self):
+        w, arr = self._writer(prim('byte'))
+        e = E('add', (arr, const(32, 64)), 64)
+        self.assertTrue(w.pinned_first(e))
+        self.assertTrue(w.moved_pointer(e))
+        w_nonull, arr2 = self._writer(prim('byte'), with_null=False)
+        self.assertFalse(w_nonull.pinned_first(E('add', (arr2, const(32, 64)), 64)))
+        w_nolen, arr3 = self._writer(prim('byte'), with_len=False)
+        self.assertFalse(w_nolen.pinned_first(E('add', (arr3, const(32, 64)), 64)))
+        w_obj, arr4 = self._writer(Type('def', 'Obj', 0, value=False))
+        self.assertFalse(w_obj.pinned_first(E('add', (arr4, const(32, 64)), 64)))
+
+    def test_encode_emits_pinned_modifier_and_straight_keeps_it(self):
+        w, arr = self._writer(prim('byte'))
+        n = w.local(prim('byte').ref(), pinned=True)
+        w.stloc(n)
+        w.ldloc(n)
+        code, _, sig, _ = w.encode()
+        self.assertTrue(code)
+        self.assertEqual(sig, b'\x07\x01\x45\x10\x05')
+
+
+class ForkAndChooseTests(unittest.TestCase):
+    def test_choose_value_does_not_type_select_with_untyped_add(self):
+        cls = Type('def', 'Holder', 0, value=False)
+        shapes = object.__new__(Shapes)
+        shapes.reference = lambda t: t is cls
+        x = object.__new__(x64.X64)
+        x.s = shapes
+        cond = E('cmp', ('ne', E('param', 1, 32, False, prim('int')), const(0, 32)), 1)
+        left = E('add', (E('param', 0, 64, False, cls), const(72, 64)), 64)
+        right = E('statics', (E('klass', None, 64, False, cls),), 64, False, cls)
+        sel = x.choose_value(cond, left, right)
+        self.assertEqual(sel.op, 'select')
+        self.assertIsNone(sel.t)
+
+    def test_fork_accepts_non_null_fixed_offset_roots_and_rejects_nullable(self):
+        cls = Type('def', 'Holder', 0, value=False)
+        shapes = object.__new__(Shapes)
+        shapes.reference = lambda t: t is cls
+        x = object.__new__(lift.Lifter)
+        x.s = shapes
+        x.static = False
+        x.equal = lambda a, b: a is b or a == b
+        cond = E('cmp', ('ne', E('param', 1, 32, False, prim('int')), const(0, 32)), 1)
+        this_field = E('add', (E('param', 0, 64, False, cls), const(72, 64)), 64)
+        stat = E('statics', (E('klass', None, 64, False, cls),), 64, False, cls)
+        got = x.fork(E('select', (cond, this_field, stat), 64))
+        self.assertIsNotNone(got)
+        self.assertIs(got[0], cond)
+        other_field = E('add', (E('param', 2, 64, False, cls), const(72, 64)), 64)
+        self.assertIsNone(x.fork(E('select', (cond, other_field, stat), 64)))
+        dyn = E('add', (E('select', (cond, this_field, stat), 64), E('param', 3, 64, False, prim('long'))), 64)
+        self.assertIsNone(x.fork(dyn))
+
+
+class MergedShiftedTests(unittest.TestCase):
+    def test_merged_joins_byte_slices_of_phi_into_local(self):
+        st = Type('def', 'Bytes4', 0, value=True)
+        byte_t = prim('byte')
+        shapes = object.__new__(Shapes)
+        shapes.regular = lambda t: t
+        shapes.simple = lambda t: t.name if t.kind == 'prim' else None
+        shapes.reference = lambda t: False
+        shapes.struct = lambda t: t is st
+        shapes.empty = lambda t: False
+        shapes.leaves = lambda t: [(i, 1, ((i, st),), byte_t) for i in range(4)] if t is st else [(0, 1, (), t)]
+        shapes.measure = lambda t: (4, 1) if t is st else (1, 1)
+        q0, q1, b = Block(0), Block(1), Block(2)
+        for bl in (q0, q1, b):
+            bl.index = bl.at
+            bl.stmts = []
+            bl.term = ('return', None)
+        q0.done = q1.done = True
+        q0.live = q1.live = {2}
+        b.preds = [q0, q1]
+        v0 = E('param', 0, 32, False, st)
+        v1 = E('param', 1, 32, False, st)
+        phi = E('phi', {'kind': 'whole', 'args': [(q0, v0), (q1, v1)]}, 32)
+        phi.block = b
+        rows = tuple((((i, st),), tr(phi if i == 0 else E('shr', (phi, const(8 * i, 8)), 32), 8)) for i in range(4))
+        mk = E('make', (st, rows), 0, False, st)
+        mk.block, mk.seq = b, 1
+        use = E('store', ('local', 99, st, (), mk), 0, False, st)
+        use.block, use.seq = b, 2
+        b.stmts = [use]
+        x = object.__new__(lift.Lifter)
+        x.s = shapes
+        x.b = b
+        x.seq = 0
+        x.blocks = [q0, q1, b]
+        x.reached = {0, 1, 2}
+        x.vars = []
+        x.late = float('inf')
+        x.var_struct = lambda t: False
+        x.type_of_path = lambda t, p: byte_t
+        x.natural = lambda t: (8, False)
+        x.copied_whole = lambda t, rs: v0 if all(r[1].a[0] is v0 or (r[1].op == 'tr' and r[1].a[0] is v0) or (r[1].op == 'tr' and r[1].a[0].op == 'shr' and r[1].a[0].a[0] is v0) for r in rs) else v1
+        x.merged()
+        self.assertEqual(real_val := use.a[4], use.a[4])
+        self.assertEqual(real_val.op, 'same')
+        self.assertEqual(real_val.a.op, 'load')
+        self.assertEqual(real_val.a.a[0], 'local')
+        self.assertEqual(len(x.vars), 1)
+        self.assertEqual([s.op for s in q0.stmts], ['store'])
+        self.assertEqual([s.op for s in q1.stmts], ['store'])
+
+
+class SafeHandleAndIsTests(unittest.TestCase):
+    def test_writer_object_excludes_is_result(self):
+        cls = Type('def', 'Item', 0, value=False)
+        shapes = object.__new__(Shapes)
+        shapes.reference = lambda t: t is cls
+        w = object.__new__(il.Writer)
+        w.s = shapes
+        e_is = E('is', (E('param', 0, 64, False, cls),), 1, False, cls)
+        e_param = E('param', 0, 64, False, cls)
+        self.assertFalse(w.object(e_is))
+        self.assertTrue(w.object(e_param))
+
+    def test_managed_form_unwraps_safehandle_handle_field(self):
+        safe = Type('def', 'System.Runtime.InteropServices.SafeHandle', 0, value=False)
+        sub = Type('def', 'NativeHandle', 1, value=False)
+        other = Type('def', 'Other', 2, value=False)
+        shapes = object.__new__(Shapes)
+        shapes.derives = lambda a, b: a == b or (a == sub and b.name == 'System.Runtime.InteropServices.SafeHandle')
+        x = object.__new__(lift.Lifter)
+        x.s = shapes
+        x.p = SimpleNamespace(find={'System.Runtime.InteropServices.SafeHandle': 0}, w=8)
+        x.m = SimpleNamespace(fields=[SimpleNamespace(name='handle')], string=lambda s: s)
+        x.equal = lambda a, b: a is b or a == b
+        h = E('param', 0, 64, False, sub)
+        ld = E('load', ('obj', h, None, ((0, safe),)), 64, False, prim('System.IntPtr'))
+        self.assertIs(x.managed_form(ld, sub), h)
+        self.assertIs(x.managed_form(ld, safe), h)
+        self.assertIs(x.managed_form(ld, other), ld)
+
+
+class SpillVarTests(unittest.TestCase):
+    def _lifter(self):
+        tv = Type('var', 'T', 0)
+        inst = Type('inst', 'Box`1', 0, args=(prim('int'),), value=True)
+        shapes = object.__new__(Shapes)
+        shapes.struct = lambda t: t is inst
+        shapes.measure = lambda t: (8, 8)
+        shapes.leaves = lambda t: [(0, 8, (), prim('long'))]
+        x = object.__new__(lift.Lifter)
+        x.s = shapes
+        x.wanted = set()
+        x.homes = {}
+        x.homeless = set()
+        x.housed = {}
+        x.changed = False
+        x.lent = []
+        x.trys = []
+        x.vars = []
+        x.b = Block(0)
+        x.b.stmts = []
+        x.seq = 0
+        x.var_struct = lambda t: False
+        x.stack_load = lambda off, n: E('undef', 'x', 8 * n)
+        x.emit = lambda e: e
+        return x, tv, inst
+
+    def test_spill_narrows_non_struct_var_and_avoids_inst_collision(self):
+        x, tv, inst = self._lifter()
+        x.spill(0x20, tv)
+        self.assertNotIn(0x20, x.homes)
+        x.spill(0x20, tv, keep=True)
+        self.assertEqual(x.homes.get(0x20), tv)
+        x.homes[0x20] = tv
+        x.leave_home = lambda o: x.homes.pop(o, None)
+        x.spill(0x20, inst)
+        self.assertEqual(x.homes.get(0x20), inst)
+
+
 if __name__ == '__main__':
     unittest.main()
