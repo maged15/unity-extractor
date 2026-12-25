@@ -3,7 +3,7 @@ import collections, re, types
 
 import guards
 import machine as mc
-from machine import E, Block, as_float, as_int, binary, compare, const, fconst, high, insert, isc, join, low, negate, real, select, sx, tr, zx
+from machine import E, Block, as_float, as_int, binary, compare, const, fconst, high, insert, isc, join, known_bits, low, negate, real, select, sx, tr, zx
 from lift import Lifter, same
 from program import prim
 from shapes import CAST, NULL, RANGE, Unknown
@@ -314,8 +314,12 @@ class X64(Lifter):
     def enclose(self, cut, blocks, heads, a):
         """Put the try blocks into the control flow: a block before each, which goes on to its code and to its handler."""
         guard = self.guard
-        quiet = {guards.CATCH, *guards.DONE}                               # they raise nothing, whatever the tables list
-        calls = lambda b: [i for i, c in enumerate(b.code) if c[2] == 'call' and guard.chain(c[0]) is not None and not (c[3].startswith('0x') and self.r.name(int(c[3], 16)) in quiet)]
+        def silent(a):
+            """What raises nothing, whatever the tables list."""
+            if guard.parts:
+                return self.r.name(a) in {guards.CATCH, *guards.DONE}
+            return guards.quiet(self.r.name(a)) or self.r.role.get(self.r.thunk(a)) == 'copy'
+        calls = lambda b: [i for i, c in enumerate(b.code) if c[2] == 'call' and guard.chain(c[0]) is not None and not (c[3].startswith('0x') and silent(int(c[3], 16)))]
 
         def checked():
             """{block: the try blocks around the check that comes just before it}: what it reads was checked there, and in C# only the read itself is there."""
@@ -1129,7 +1133,7 @@ class X64(Lifter):
                 raise Unknown('a division of small numbers')
             lo, hi = ('eax', 'edx') if y.w == 32 else ('rax', 'rdx')
             x, h = as_int(self.reg(lo)), as_int(self.reg(hi))
-            if kind == 'u' and not isc(h, 0) or kind == 's' and not (h.op == 'sar' and isc(h.a[1], y.w - 1) and same(h.a[0], x) or isc(h) and isc(x)):
+            if kind == 'u' and not isc(h, 0) or kind == 's' and not (h.op == 'sar' and isc(h.a[1], y.w - 1) and same(h.a[0], x) or isc(h) and isc(x) or isc(h, 0) and known_bits(x) < x.w):
                 raise Unknown('a division of a wider number')
             self.put(lo, E(kind + 'div', (x, y), y.w))
             self.put(hi, E(kind + 'rem', (x, y), y.w))

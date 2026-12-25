@@ -231,6 +231,12 @@ class Microsoft(Guard):
         return next(j for j in range(first, i + 1) if self.chain(code[j][0]) == c)
 
 
+def quiet(name):
+    """Whether a function of another library never raises anything: C's own, and all of the C++ library's part in exceptions but
+    the two that throw. The compiler knows, and notes nothing down for a call of them, even in the middle of a try block."""
+    return bool(name) and name not in AGAIN and not name.startswith(('_Z', '_Unwind_', '__cxa_guard_'))
+
+
 def whole(place):
     """A register by its full name, whatever part of it is meant; memory without its size."""
     return LOW.get(place, re.sub(r'^\w+ ptr ', '', place))
@@ -268,8 +274,15 @@ class Itanium(Guard):
 
     def arrive(self, code, at):
         """Follow every landing place to where C++ takes the exception; those that meet belong to one try block."""
-        homes = {}
-        for place in dict.fromkeys(p for _, p, catches in self.rows if p and catches):
+        homes, calls = {}, [c for c in code if c[2] == 'call']
+        starts = [c[0] for c in calls]
+
+        def raises(low, high):
+            """Whether anything in a row of the table can raise something. The two ends of a handler cannot, but C++ lists them,
+            with a way on that nothing ever takes: it runs an object's clean-up, which Il2Cpp's own code has called by then."""
+            some = calls[bisect.bisect_left(starts, low):bisect.bisect_left(starts, high)]
+            return not some or any(not c[3].startswith('0x') or not quiet(self.name(int(c[3], 16))) for c in some)
+        for place in dict.fromkeys(p for low, (high, p, catches) in zip(self.at, self.rows) if p and catches and raises(low, high)):
             pc, held, seen = place, {'rdx'}, set()                          # where the number of the kind of exception is
             while True:
                 if pc not in at or pc in seen:

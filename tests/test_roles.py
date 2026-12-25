@@ -252,7 +252,7 @@ class Landing(unittest.TestCase):
             lines.append((at, 4, op, args))
             at += 4
         g = guards.Itanium.__new__(guards.Itanium)
-        g.tries, g.rows, g.decided, g.refused, g.landing = [], [(0x1000, 0x1000, True)], {}, [], {}
+        g.tries, g.at, g.rows, g.decided, g.refused, g.landing = [], [0], [(8, 0x1000, True)], {}, [], {}
         g.name = {0x20: guards.CATCH}.get
         g.arrive(lines, {x[0]: i for i, x in enumerate(lines)})
         return g.tries[0].low
@@ -261,6 +261,25 @@ class Landing(unittest.TestCase):
         rest = [('jne', '0x9000'), ('mov', 'rdi, r15'), ('call', '0x20')]
         self.assertEqual(self.arrive(('mov', 'r13, rdx'), ('mov', 'r15, rax'), ('cmp', 'r13d, 1'), *rest), 0x1014)
         self.assertEqual(self.arrive(('mov', 'rcx, rdx'), ('mov', 'qword ptr [rsp + 8], rcx'), ('cmp', 'dword ptr [rsp + 8], 1'), *rest), 0x1014)
+
+    def test_what_raises_nothing(self):
+        for name, want in ((None, False), ('sqrtf', True), ('__cxa_begin_catch', True), ('__cxa_allocate_exception', True), ('__cxa_throw', False),
+                           ('__cxa_rethrow', False), ('_Unwind_Resume', False), ('_ZSt9terminatev', False)):
+            self.assertEqual(guards.quiet(name), want, name)
+
+    def test_a_place_nothing_leads_to(self):
+        """What C++ lists for the end of a handler is not looked at; the same place for a call that may raise something is refused."""
+        for name, fine in (('__cxa_end_catch', True), (None, False)):
+            lines = [(0x1000, 4, 'call', '0x20'), (0x1004, 4, 'call', '0x30'), (0x1008, 4, 'ret', ''), (0x100c, 4, 'call', '0x40'), (0x1010, 4, 'ret', '')]
+            g = guards.Itanium.__new__(guards.Itanium)
+            g.tries, g.at, g.rows, g.decided, g.refused, g.landing = [], [0x1004], [(0x1008, 0x100c, True)], {}, [], {}
+            g.name = {0x30: name}.get
+            if fine:
+                g.arrive(lines, {x[0]: i for i, x in enumerate(lines)})
+                self.assertEqual(g.tries, [])
+            else:
+                with self.assertRaises(guards.Unknown):
+                    g.arrive(lines, {x[0]: i for i, x in enumerate(lines)})
 
     def test_a_register_with_something_else_by_now(self):
         rest = [('cmp', 'ecx, 1'), ('jne', '0x9000'), ('call', '0x20')]
