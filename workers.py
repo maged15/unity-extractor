@@ -90,7 +90,7 @@ class Workers:
         if self.r.a.jobs < 2 or not (FORK or FRESH) and self.r.size < SMALL:
             return True
         if not FORK and self.fit is None:
-            self.fit, need = memory.fitting(self.r.a.jobs)
+            self.fit, need = memory.fitting(self.r.a.jobs, 1.5)             # the plan it is handed later grows with the game
             if self.fit < self.r.a.jobs:
                 self.r.log(f'{self.fit} of {self.r.a.jobs} processes at once: each needs about {need / (1 << 30):.1f} GB of memory')
         return not FORK and self.fit < 2
