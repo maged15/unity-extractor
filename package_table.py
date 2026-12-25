@@ -4,6 +4,8 @@
 A recovered project uses real packages instead of decompiled copies of them, so references must carry
 the GUIDs the packages' own .meta files have. They do not change between versions of a package.
 Usage: package_table.py [--manifest manifest.json] <package folder> [<package folder> ...] <out.json>
+       package_table.py --later <package folder> [<package folder> ...] <out.json>
+       --later: adds newer versions of packages to a table that is there; it then says from which version an assembly is known
        package_table.py --shaders <package folder> [<package folder> ...] <out.json>
        --shaders: package_shaders.json instead, the same for the shaders and compute shaders
        --manifest: take the address of packages that come from git, not from Unity's registry
@@ -89,10 +91,27 @@ def shader_table(args):
     print(len(out), 'packages,', sum(len(p.get('shaders', ())) for p in out.values()), 'shaders,', sum(len(p.get('compute', ())) for p in out.values()), 'compute shaders')
 
 
+def later(table, new):
+    """Newer versions of packages put into a table: their assemblies that it lacks, with the version, and new classes of the others."""
+    for p, v in new.items():
+        if p not in table:
+            table[p] = v
+            continue
+        t = table[p]
+        t['needs'] = {**t['needs'], **v['needs']}
+        for a, classes in v['assemblies'].items():
+            if a not in t['assemblies']:
+                t.setdefault('since', {})[a] = v['version']
+            t['assemblies'][a] = {**classes, **t['assemblies'].get(a, {})}
+    return table
+
+
 def main():
     if sys.argv[1] == '--shaders':
         return shader_table(sys.argv[2:])
     args, sources_of, out = sys.argv[1:], {}, {}
+    more = args[0] == '--later'
+    args = args[more:]
     if args[0] == '--manifest':
         sources_of = {k: v for k, v in json.loads(Path(args[1]).read_text(encoding='utf-8'))['dependencies'].items() if '://' in v}
         args = args[2:]
@@ -104,6 +123,8 @@ def main():
             sources, dlls = package(folder)
             out[info['name']] = {'version': info['version'], 'needs': info.get('dependencies', {}), 'assemblies': sources, 'libraries': dlls,
                                  **({'source': sources_of[info['name']]} if info['name'] in sources_of else {})}
+    if more:
+        out = later(json.loads(Path(args[-1]).read_text(encoding='utf-8')), out)
     Path(args[-1]).write_text(json.dumps(out, indent=0, sort_keys=True))
     print(len(out), 'packages,', sum(len(p['assemblies']) for p in out.values()), 'assemblies,', sum(len(t) for p in out.values() for t in p['assemblies'].values()), 'classes')
 

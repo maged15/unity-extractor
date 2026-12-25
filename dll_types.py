@@ -2,8 +2,9 @@
 import struct
 
 
-def types(data):
-    """[(namespace, name, is public, is nested)] of every type the DLL defines; [] for a file that is not a managed DLL."""
+def types(data, only=0):
+    """[(namespace, name, is public, is nested)] of every type the DLL defines; [] for a file that is not a managed DLL.
+    `only`: just the types with one of these flags, as 0x20 for interfaces."""
     root = data.find(b'BSJB')
     if root < 0:
         return []
@@ -32,7 +33,8 @@ def types(data):
             flags = struct.unpack_from('<I', data, at + i * step)[0]
             name, space = struct.unpack_from('<2I' if wide & 1 else '<2H', data, at + i * step + 4)
             word = lambda n: data[strings + n:data.index(b'\0', strings + n)].decode('utf-8', 'replace')
-            out.append((word(space), word(name), flags & 7 in (1, 2), flags & 7 > 1))
+            if flags & only or not only:
+                out.append((word(space), word(name), flags & 7 in (1, 2), flags & 7 > 1))
         return out
     except (KeyError, TypeError, ValueError, struct.error, IndexError):       # cut short or protected
         return []

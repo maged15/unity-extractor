@@ -317,5 +317,29 @@ class CurveSampling(unittest.TestCase):
         self.assertEqual(animation_clips.sample(out_stepped, 2.0), 9.0)
 
 
+class NewerPackages(unittest.TestCase):
+    def test_a_table_learns_the_libraries_of_a_newer_version(self):
+        import package_table
+        old = {'p': {'version': '1.0', 'needs': {'a': '1'}, 'assemblies': {'P': {'P.A': 'g1'}}, 'libraries': {}}}
+        new = {'p': {'version': '2.0', 'needs': {'b': '1'}, 'assemblies': {'P': {'P.A': 'g9', 'P.B': 'g2'}, 'P.More': {'P.C': 'g3'}}, 'libraries': {}}}
+        got = package_table.later(old, new)['p']
+        self.assertEqual((got['version'], got['since'], got['needs']), ('1.0', {'P.More': '2.0'}, {'a': '1', 'b': '1'}))
+        self.assertEqual(got['assemblies'], {'P': {'P.A': 'g1', 'P.B': 'g2'}, 'P.More': {'P.C': 'g3'}})
+
+    def test_the_library_of_a_newer_version_asks_for_that_version(self):
+        import json
+        import scripts
+        here = Path(scripts.__file__).parent
+        table = json.loads((here / 'package_scripts.json').read_text(encoding='utf-8'))['com.unity.purchasing']
+        for name, version in (('Unity.Purchasing', table['since']['Unity.Purchasing']), ('UnityEngine.Purchasing', table['version'])):
+            with tempfile.TemporaryDirectory() as d:
+                (Path(d) / f'{name}.dll').write_bytes(b'')
+                x = scripts.Scripts(Path(d), None, [], None)
+                x.version = '2022.3.1f1'
+                x.sort_out()
+                shutil.rmtree(x.work)
+                self.assertEqual((name, x.packages), (name, {'com.unity.purchasing': version}))
+
+
 if __name__ == '__main__':
     unittest.main()

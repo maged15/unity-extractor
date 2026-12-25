@@ -279,6 +279,13 @@ class Scripts:
             for a, f in self.fate.items():
                 if owner.get(a) == p and f == 'package':
                     self.fate[a], self.why[a] = 'library', f'the rest of {p} differs from the table'
+        newer = {}                                   # packages the game has in a newer version than the table: an interface of theirs is not in it
+        for a, f in self.fate.items():
+            if f == 'package' and (p := owner.get(a)) in self.packages:
+                known = {c for v in self.table[p]['assemblies'].values() for c in v}
+                for ns, n, public, inner in dll_types.types((self.managed / f'{a}.dll').read_bytes(), 0x20):
+                    if public and not inner and '`' not in n and f'{ns}.{n}' not in known:
+                        newer.setdefault(p, f'{ns}.{n}')
         recommended = {}
         if self.editor:
             f = self.editor / 'Resources/PackageManager/Editor/manifest.json'
@@ -288,7 +295,9 @@ class Scripts:
             whole = all(used[a] <= c.keys() for a, c in self.table[p]['assemblies'].items() if c)
             t, near = self.table[p], unity(self.version) == TABLE_FROM
             given = None if p.startswith('com.unity.render-pipelines.') and unity(self.version) >= (2021, 2) else choose(self.listed.get(p, {}), self.version)      # those editors bring their own
-            self.packages[p] = self.versions.get(p) or t.get('source') or (t['version'] if whole and near else None) or recommended.get(p, {}).get('version') or (None if near else given) or t['version']
+            late = [given] if p in newer and given and order(given) > order(t['version']) else []
+            late = max(late + [v for a, v in t.get('since', {}).items() if self.fate.get(a) == 'package'], key=order, default=None)
+            self.packages[p] = self.versions.get(p) or t.get('source') or late or (t['version'] if whole and near else None) or recommended.get(p, {}).get('version') or (None if near else given) or t['version']
         # a package that another one brings in keeps the version that one asks for, unless it needs a newer one
         return self
 
