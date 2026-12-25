@@ -97,7 +97,7 @@ def rebuild(metadata, library, out, jobs=4, log=print, only=None):
     result, problems = {}, []
     pool, fresh = None, os.environ.get('UNITY_EXTRACTOR_WORKERS') == 'spawn'
     if jobs > 1 and recovery.machine is not None:
-        if 'fork' in multiprocessing.get_all_start_methods() and not fresh:
+        if 'fork' in multiprocessing.get_all_start_methods() and sys.platform != 'darwin' and not fresh:
             recovery.prepare()                                        # once, for all workers to share
             pool = multiprocessing.get_context('fork').Pool(jobs, maxtasksperchild=8)
         elif fresh or len(p.m.methods) > 20000:                       # below that, one process is done before fresh ones have read the code

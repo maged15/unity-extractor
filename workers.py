@@ -1,10 +1,10 @@
 """Worker processes for the recovery.
 
-Where the system can fork, a worker is a copy of this process and shares everything that was read so far. Windows cannot: a
-worker starts from nothing there. It opens the game itself and is handed the plan as a file, in which the game's files and
+Where the system can fork, a worker is a copy of this process and shares everything that was read so far. Windows cannot, and
+macOS only unreliably: a worker starts from nothing there. It opens the game itself and is handed the plan as a file, in which the game's files and
 objects are only named. The workers stay, and read the plan again whenever it has changed.
 """
-import atexit, contextlib, multiprocessing, os, pickle, shutil, tempfile, traceback
+import atexit, contextlib, multiprocessing, os, pickle, shutil, sys, tempfile, traceback
 from pathlib import Path
 
 import broken
@@ -13,7 +13,7 @@ R = None                    # the planned recovery, in a worker
 READ = None                 # the plan file it was read from
 WRONG = None                # why this worker could not open the game
 FRESH = os.environ.get('UNITY_EXTRACTOR_WORKERS') == 'spawn'            # for tests: as on Windows
-FORK = 'fork' in multiprocessing.get_all_start_methods() and not FRESH
+FORK = 'fork' in multiprocessing.get_all_start_methods() and sys.platform != 'darwin' and not FRESH          # macOS has it, but its own libraries do not survive it
 SMALL = 40 << 20            # bytes: a smaller game is done before fresh workers have opened it
 
 
