@@ -161,6 +161,29 @@ public static class Helpers
     }
 }
 
+public struct Goal { public double High; public long Low; public int Unit; public static implicit operator Goal(int x) { return new Goal { High = x * 1.5, Low = x + 7L, Unit = x % 9 }; } }
+
+public class Challenge                                                   // the field is given its value, then once more
+{
+    public int Id;
+    public bool Done, Open;
+    public Goal Target = 311040000;
+    public Challenge(int id) { Id = id; Done = false; Open = false; Target = 311040000; }
+}
+
+public static class Twice
+{
+    public static int Made(int x)
+    {
+        var rows = new Challenge[3];
+        Func<int, Challenge> make = i => new Challenge(i + x);
+        for (int i = 0; i < rows.Length; i++) rows[i] = make(i);
+        var last = new Challenge(x);
+        last.Target = x;                                                // this one is not the constructor's
+        return rows[2].Id + (int)rows[1].Target.Low + rows[0].Target.Unit + (int)last.Target.Low + (rows[1].Done || rows[2].Open ? 1 : 0);
+    }
+}
+
 public static class T
 {
     public static string log = "";
@@ -179,4 +202,5 @@ public static class T
     public static void M0013(int k) { log = ""; log += Helpers.Pools(k); }
     public static void M0014(int k) { log = ""; log += Helpers.Scalings(k); }
     public static void M0015(int k) { log = ""; log += Helpers.Ways(k); }
+    public static void M0016(int k) { log = ""; log += Twice.Made(k); }
 }

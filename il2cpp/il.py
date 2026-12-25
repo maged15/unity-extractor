@@ -212,12 +212,12 @@ class Writer:
                     if q.op in ('cast', 'as'):
                         out.append((id(real(q.a[0])), id(q), None))
                         continue
-                    objects, arrays, opened = set(), set(), set()
+                    objects, arrays, opened = set(), [], set()
                     for w in (q, *(w for v in self.parts(q) for w in self.inside(v) if w.op not in STATEMENTS)):
                         if w.op in ('load', 'store', 'addr') and w.a[0] in ('obj', 'elem', 'unboxed'):
                             objects.add(id(real(w.a[1])))
                             if w.a[0] == 'elem':
-                                arrays.add(id(real(w.a[1])))
+                                arrays.append((id(real(w.a[1])), w.a[2]))
                         elif w.op in ('len', 'throw'):
                             objects.add(id(real(w.a[0])))
                         elif w.op == 'unbox':
@@ -231,7 +231,57 @@ class Writer:
                         out.append((objects, arrays, q.op in HAPPENS, opened))
             return notes[b.index]
 
-        def repeated(b, v, which):
+        def plain(i):
+            i = real(i)
+            while i.op in ('zx', 'sx', 'tr'):
+                i = real(i.a[0])
+            return i
+
+        def again(asks, j):
+            """Whether a use of place j makes the same check as this one: the same place, or one further on."""
+            if asks is None or not isinstance(j, E):
+                return False
+            i, dim = asks
+            j = real(j)
+            if j.op == 'indices':
+                j = j.a[dim or 0]
+            elif dim is not None:
+                return False
+            i, j = plain(i), plain(j)
+            if isc(i) and isc(j):
+                return j.a >= i.a
+            return i is j or self.x.equal(i, j)
+
+        def asked(c):
+            """(place, dimension or None) a range check asks about."""
+            if c.op != 'cmp':
+                return None
+            how, x, y = c.a[0], plain(c.a[1]), real(c.a[2])
+            if how == 'ult' and plain(y).op == 'len':
+                n, place = plain(y), x
+            elif x.op == 'len' and how == 'ugt':
+                n, place = x, y
+            elif x.op == 'len' and how == 'ne' and isc(y, 0):
+                n, place = x, y
+            elif x.op == 'len' and how == 'uge' and isc(y) and y.a:
+                n, place = x, const(y.a - 1, y.w)
+            elif how == 'ne' and isc(y, 0) and x.op == 'and' and plain(x.a[0]).op == 'len' and isc(real(x.a[1])):
+                n, low = plain(x.a[0]), ~real(x.a[1]).a & mc.MASK[x.w]        # some bit above these is set: at least so many
+                if low & low + 1:
+                    return None
+                place = const(low, 32)
+            else:
+                return None
+            return place, n.a[1] if len(n.a) > 1 else None
+
+        def sure(asks, v):
+            """Whether an array that was made here has that place anyway."""
+            if asks is None or v.op != 'newarr':
+                return False
+            n, i = real(v.a[asks[1] or 0]), plain(asks[0])
+            return isc(n) and isc(i) and i.a < n.a
+
+        def repeated(b, v, which, place=None):
             seen, todo, within = set(), [], b.within
 
             def follow(b, same):
@@ -246,7 +296,7 @@ class Writer:
                                 x = real(x)
                                 if id(x) in same:
                                     more.add(id(e))
-                                met = met or any(w.op == 'addr' and w.a[0] in (('elem', 'obj'), ('elem',), (), ())[which] and id(real(w.a[1])) in same for w in self.inside(x))
+                                met = met or any(w.op == 'addr' and w.a[0] in (('elem', 'obj'), ('elem',), (), ())[which] and id(real(w.a[1])) in same and (which != 1 or again(place, w.a[2])) for w in self.inside(x))
                     if not met and (n.index, frozenset(more)) not in seen:
                         seen.add((n.index, frozenset(more)))
                         todo.append((n, more))
@@ -259,7 +309,7 @@ class Writer:
                     if row[2] is None:
                         if row[0] in same:
                             same = same | {row[1]}
-                    elif not same.isdisjoint(row[which]):
+                    elif any(a in same and again(place, i) for a, i in row[1]) if which == 1 else not same.isdisjoint(row[which]):
                         if not all(n in t.body for t in within):
                             return False                  # the use lies outside the try block: its error would get past the handler
                         break
@@ -288,7 +338,10 @@ class Writer:
                     continue
                 if v.w != 64:                               # a number asked in place of the object that is null when it is zero
                     v = None
-            if v is None or not repeated(b, v, which):
+            asks = asked(c) if which == 1 else None
+            if v is not None and which == 1 and sure(asks, v):
+                continue
+            if v is None or not repeated(b, v, which, asks):
                 e = E('check', (c, error), 0)
                 at = self.under(b)
                 e.block = at

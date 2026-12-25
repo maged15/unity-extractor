@@ -3902,6 +3902,8 @@ class Lifter:
                 except Ways as ways:
                     why.ways = ways
             raise why
+        if kind == 'statics' and isinstance(y, list) and y:
+            raise Unknown('an address with a computed part')
         if kind in ('obj', 'statics'):
             i = y or x.t
             rows = self.s.fields(i) if kind == 'obj' else self.static_fields(i)
@@ -3941,6 +3943,8 @@ class Lifter:
                 return [(got[0].t.plain(), got[1])]
             kind, x, y, off = self.place(addr)
             if kind not in ('obj', 'statics', 'elem', 'ref', 'unboxed'):
+                return []
+            if kind == 'statics' and isinstance(y, list) and y:
                 return []
             if kind in ('obj', 'statics'):
                 i = y or x.t
@@ -4256,6 +4260,8 @@ class Lifter:
     def exchange(self, arg, a):
         """Interlocked.CompareExchange: the runtime's own function is called in its place."""
         kind, x, y, off = self.place(arg[0])
+        if kind == 'statics' and isinstance(y, list) and y:
+            raise Unknown('an address with a computed part')
         i = y or x.t if kind in ('obj', 'statics') else None
         rows = [(o, path, t) for o, _, path, t in self.cells(kind, x, y) if o == off] if kind in ('obj', 'statics', 'elem', 'ref') else []
         t = rows[0][2] if len(rows) == 1 else None

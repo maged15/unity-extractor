@@ -649,6 +649,10 @@ class X64(Lifter):
         self.blocks = order[::-1]
         for i, b in enumerate(self.blocks):
             b.index, b.preds, b.loop, b.writes = i, [], None, self.written(b)
+        for t in self.trys:
+            for b in t.body:                                              # some of it may have become a copy that nothing leads to
+                if b not in seen:
+                    b.writes = self.written(b)
         for b in self.blocks:
             for n in dict.fromkeys(b.next):
                 n.preds.append(b)

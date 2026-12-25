@@ -628,6 +628,18 @@ class Known(unittest.TestCase):
         self.assertEqual(looked, [2, 3])
 
 
+class InOrder(unittest.TestCase):
+    """Two copies of a method may read neighbouring fields in another order; nothing else may move."""
+    def test_reads(self):
+        import il
+        a, b, t = E('param', 0, 64), E('param', 1, 64), None
+        read = lambda x, f: E('load', ('ref', x, t, ((f, t),)), 32, False, None)
+        one, two, far, call = read(a, 2), read(a, 1), read(b, 0), E('call', (0, t, (), (), False), 0)
+        x = SimpleNamespace(blocks=[SimpleNamespace(stmts=[one, two, far, call, one])])
+        il.in_order(x)
+        self.assertEqual([id(q) for q in x.blocks[0].stmts], [id(q) for q in (two, one, far, call, one)])
+
+
 class WholeNumbers(unittest.TestCase):
     """A flag and the numbers behind it, copied from the second byte on."""
     def copied(self, text):
