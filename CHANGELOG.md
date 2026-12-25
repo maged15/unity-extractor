@@ -47,8 +47,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 - The report and the shader file name shaders that other graphics APIs draw differently or upside down, or that lost reduced
   precision or sampler states. The report says when a program is Metal tessellation.
 - Several processes on Windows and macOS too. With a small Il2Cpp game five of them took 74 seconds and one 192 (measured on
-  Linux with the same kind of processes). Each opens the game itself, so each needs memory of its own; `--jobs`, or "Parts at
-  once" in the window, sets how many.
+  Linux with the same kind of processes). Each opens the game itself, so only as many are started as fit into the free
+  memory; `--jobs`, or "Parts at once" in the window, sets the most.
 
 ### Fixed
 

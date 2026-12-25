@@ -171,11 +171,12 @@ Work in progress. This list is meant to be complete; the [issues](https://github
     the lost**. Other games can do worse. A method that does not come back throws an exception that says why.
   - ***Wrong results:*** **a recovered method can run without an error and still give a wrong result**
     ([issue 26](https://github.com/maged15/unity-extractor/issues/26)). Such methods are searched for with random C# methods, made
-    to be difficult, that are compiled with Il2Cpp, recovered and run next to the originals. Two new sets, 4,800 methods together, showed
-    three more faults, which are fixed. Of the 2,400 in the set after them, 980 came back and 21 of those behaved differently for
-    some inputs, all of them where a whole number is divided by zero: Il2Cpp leaves C#'s check for that out of a build unless
-    the project asks for it, so it cannot come back. Version 0.1.0 got 828 of 2,414 wrong, so for an Il2Cpp game use the code
-    on `main` until the next release. A [test of small cases](CONTRIBUTING.md#il2cpp-behaviour-test) finds none. In the
+    to be difficult, that are compiled with Il2Cpp, recovered and run next to the originals. New sets still show a fault now
+    and then. All that were found are fixed, but expect that some are left. In the six newest sets, 14,800 methods, 7,584 come back now
+    and 97 of those behave differently for some inputs. In 87 a whole number is divided by zero: Il2Cpp leaves C#'s check for that
+    out of a build unless the project asks for it, so it cannot come back. The other 10 were looked at one by one and come from the
+    build or from the test, such as a negative `float` turned into a `uint`, which C# leaves open. Version 0.1.0 got 828 of 2,414
+    wrong, so for an Il2Cpp game use the code on `main` until the next release. A [test of small cases](CONTRIBUTING.md#il2cpp-behaviour-test) finds none. In the
     converted game, some 9,800 recovered methods were run side by side with the originals and none gave a wrong value. **All of
     this was done with Linux builds.** What is read in another way in Windows builds could not be compared with originals
   - *What looks different:* a `finally` block, also the hidden one of `using`, `foreach` and `lock`, comes back as `finally` where
@@ -294,7 +295,7 @@ a command the window opens. Some options of `recover`; `--help` lists all of the
 | `--new-prefabs` | Also make prefabs for objects that repeat but have none in the game |
 | `--originals Library.unitypackage,Other.zip` | Use the [original releases](docs/originals.md) of open-source libraries where they match |
 | `--paths overrides.json` | Decide [where assets go](docs/recovery.md#choose-where-assets-go). Paths the game itself records are used automatically |
-| `--jobs 2` | How many parts of the work are done at once (4 if not given). Each needs memory of its own |
+| `--jobs 2` | How many parts of the work are done at once (4 if not given). On Windows and macOS each opens the game itself, so only as many are started as fit into the free memory |
 
 `python -m unittest discover tests` checks an installation without needing a game.
 
