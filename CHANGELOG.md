@@ -3,6 +3,23 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). What is proven and what is not is in the
 [README](README.md#what-has-been-tested).
 
+## Unreleased
+
+### Added
+
+- Il2Cpp: most async methods, also with `try` and `catch` inside each other; fields that each thread has for itself
+  (`[ThreadStatic]`); structs that the compiler copied in overlapping pieces; copies of a method that the compiler built in
+  another way than the method itself, taken for it only when both decode to exactly the same code; constructors that set a
+  field twice.
+- Il2Cpp: generic code of Linux builds with exactly eight assemblies was not found.
+- Recovered source is compiled against the full class library of an installed Unity editor, where there is one.
+
+### Fixed
+
+- Il2Cpp, **wrong result**: the check of an array's range was left out when the same array was used again later, even at
+  another place, so an `IndexOutOfRangeException` could get lost. 0.2.0 has this fault.
+- Il2Cpp: internal errors that cost a method.
+
 ## 0.2.0 - 2026-12-25
 
 ### Added

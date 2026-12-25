@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 
 // Properties whose hidden cache the compiler reads in place, small functions of the runtime, and calls that several ways share.
 public interface IShape { int Area(int x); int Sides(); }
@@ -173,14 +174,13 @@ public class Challenge                                                   // the 
 
 public static class Twice
 {
-    public static int Made(int x)
+    [MethodImpl(MethodImplOptions.NoInlining)] static Challenge One(int x) { return new Challenge(x); }
+    [MethodImpl(MethodImplOptions.NoInlining)] static Challenge Changed(int x) { var c = new Challenge(x); c.Target = x; return c; }      // the last one is not the constructor's
+
+    public static string Made(int x)
     {
-        var rows = new Challenge[3];
-        Func<int, Challenge> make = i => new Challenge(i + x);
-        for (int i = 0; i < rows.Length; i++) rows[i] = make(i);
-        var last = new Challenge(x);
-        last.Target = x;                                                // this one is not the constructor's
-        return rows[2].Id + (int)rows[1].Target.Low + rows[0].Target.Unit + (int)last.Target.Low + (rows[1].Done || rows[2].Open ? 1 : 0);
+        Challenge a = One(x), b = Changed(x);
+        return a.Id + " " + a.Target.High + " " + a.Target.Low + " " + a.Target.Unit + " " + b.Id + " " + b.Target.High + " " + b.Target.Low + " " + b.Target.Unit + (a.Done || b.Open ? "!" : "");
     }
 }
 
