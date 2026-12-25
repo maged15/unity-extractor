@@ -4,7 +4,7 @@ import collections, gc, struct
 import finals
 import guards
 import machine as mc
-from assembly import PROPERTIES, packed
+from assembly import Assembly, PROPERTIES, packed
 from machine import E, as_int, binary, compare, const, isc, known_bits, negate, real, tr, zx
 from program import Type, prim
 from native import Border
@@ -122,7 +122,9 @@ class Writer:
                     live.add(n.index)
                     todo.append(n)
         self.blocks = [b for b in self.blocks if b.index in live]
-        self.live = live
+        if not x.trys:
+            self.pass_through()
+        self.live = live = {b.index for b in self.blocks}
         self.joined()
         self.uses, self.need, self.users = collections.Counter(), {}, {}
         todo = []
@@ -1028,7 +1030,10 @@ class Writer:
             return self.push(e)
         w, f = self.x.natural(t)
         s = self.s.simple(t)
-        if s and (e.op == 'text' or w == 64 and not f and e.t is not None and e.t.kind != 'var' and not e.t.byref and self.s.reference(e.t)):
+        whole = real(e.a[0]) if e.op == 'tr' and e.t is None else None
+        if s and not f and whole is not None and whole.w == 64 and whole.op not in ('const', 'usage') and whole.t is not None and whole.t.kind != 'var' and not whole.t.byref and self.s.reference(whole.t):
+            e = whole                                                       # half of an object's address
+        if s and (e.op == 'text' or (w == 64 or e is whole) and not f and e.t is not None and e.t.kind != 'var' and not e.t.byref and self.s.reference(e.t)):
             if self.found_null(e):                                          # a register that was just found to be zero stands for the number
                 e = const(0, w)
             else:
@@ -1070,6 +1075,9 @@ class Writer:
     def push(self, e, whole=True):
         e = real(e)
         n = self.home.get(id(e))
+        known = self.known_state(e)
+        if known is not None:
+            return self.number(known)
         self.ldloc(n) if n is not None else self.build(e)
         if whole and self.open(e):
             if not self.s.reference(e.t):
@@ -1423,8 +1431,14 @@ class Writer:
             k, order = self.rec.maker(t, [p for p, _ in rows])
         if k is not None:
             by = dict(rows)
-            for path in order:
-                self.push_as(by[path], self.x.type_of_path(t, path))
+            at = self.m.methods[k].parameterStart
+            for i, path in enumerate(order):
+                it = self.x.type_of_path(t, path)
+                self.push_as(by[path], it)
+                if self.p.type(self.m.params[at + i].type).byref:
+                    n = self.local(it)
+                    self.stloc(n)
+                    self.ldloca(n)
             return self.token(0x28 if self.m.methods[k].flags & 0x10 else 0x73, self.asm.method_token(k, t))
         n = self.local(t)
         self.ldloca(n)
@@ -1513,6 +1527,39 @@ class Writer:
         for path, v in rows:
             by.setdefault(path[:1], []).append((path[1:], v))
         return [(p, v[0][1] if len(v) == 1 and not v[0][0] else self.x.build(self.x.type_of_path(t, p), v)) for p, v in by.items()]
+
+    def pass_through(self):
+        """A block that does nothing but choose a value, for one that chooses again: the compiler made one end of several.
+        Its ways go straight on to where the value is used, each with its own."""
+        phis = collections.defaultdict(list)
+        for e in self.x.phis:
+            if e.op == 'phi':
+                phis[e.block].append(e)
+        if not any(not b.stmts and b.term[0] == 'jump' and b in phis and b.term[1] in phis for b in self.blocks):
+            return
+        up = guards.dominators(self.blocks[0], self.blocks, lambda b: list(dict.fromkeys(self.x.targets(b))))[0]
+        ways = collections.defaultdict(list)
+        for b in self.blocks:
+            for n in dict.fromkeys(self.x.targets(b)):
+                ways[n].append(b)
+        gone = set()
+        for m in self.blocks[1:]:
+            n = m.term[1] if m.term[0] == 'jump' else None
+            if n is None or n is m or m.stmts or m.check or not phis[m] or not phis[n] or up.get(n) is m or any(p.term[0] not in ('jump', 'if', 'switch') or n in self.x.targets(p) for p in ways[m]):
+                continue
+            mine = [(e, next((real(v) for q, v in e.a['args'] if q is m), None)) for e in phis[n]]
+            own = {id(e): dict((q, v) for q, v in e.a['args']) for e in phis[m]}
+            if any(v is None or id(v) not in own and any(w.block is m for w in self.inside(v)) for _, v in mine) or not any(id(v) in own for _, v in mine) or any(p not in row for row in own.values() for p in ways[m]):
+                continue
+            for e, v in mine:
+                e.a['args'] = [(q, w) for q, w in e.a['args'] if q is not m] + [(p, own[id(v)][p] if id(v) in own else v) for p in ways[m]]
+            for p in ways[m]:
+                t = p.term
+                swap = lambda q: n if q is m else q
+                p.term = ('jump', n) if t[0] == 'jump' else ('if', t[1], swap(t[2]), swap(t[3])) if t[0] == 'if' else ('switch', t[1], [swap(q) for q in t[2]], swap(t[3]), *t[4:])
+            ways[n] = [q for q in ways[n] if q is not m] + ways[m]
+            gone.add(m)
+        self.blocks = [b for b in self.blocks if b not in gone]
 
     def joined(self):
         """A vector that is stored number by number, all in one go, was one value in the source."""
@@ -1743,6 +1790,7 @@ class Writer:
                 if e.op == 'table' or self.uses[id(e)] > 1 and e.op not in ('part', 'zx', 'sx', 'tr', 'lo', 'hi', 'indices') and not (e.op == 'select' and mc_mask(e)):
                     keep[e.block.index].append(e)
         self.present(keep)
+        self.share()
         order = {b.index: i for i, b in enumerate(self.blocks)}
         marks = {b.index: self.label() for b in self.blocks}
         if self.m.string(x.d.name) == '.ctor' and not x.me.value:
@@ -1754,6 +1802,7 @@ class Writer:
                 b(marks)
                 continue
             self.mark(marks[b.index])
+            self.here = b
             after = steps[i + 1] if i + 1 < len(steps) and not callable(steps[i + 1]) else None
             rows = keep.get(b.index, [])
             homes = {id(e): self.local(self.type_for(e)) for e in rows}
@@ -1873,7 +1922,7 @@ class Writer:
             if v is None:
                 raise Unknown('a way the values do not cover')
             v = real(v)
-            if v is e or v.op == 'undef':
+            if v is e or v.op == 'undef' or id(v) in self.home and self.home[id(v)] == self.home.get(id(e)):
                 continue
             if v.op == 'klass' and v.a is None:
                 raise Unknown('a value from the runtime\'s own data')
@@ -1886,11 +1935,86 @@ class Writer:
             self.stloc(self.home[id(e)])
         return bool(rows)
 
+    @staticmethod
+    def within(e, rows):
+        """True when one of these is e or made of it."""
+        seen, todo = set(), list(rows)
+        while todo:
+            x = todo.pop()
+            if isinstance(x, E):
+                x = real(x)
+                if x is e:
+                    return True
+                if x.op == 'phi' or id(x) in seen:                       # one that merges elsewhere has a variable of its own
+                    continue
+                seen.add(id(x))
+                todo.append(x.a)
+            elif isinstance(x, (tuple, list)):
+                todo += x
+        return False
+
+    def share(self):
+        """One variable for a value and what it becomes when it is null: x = cache; if (x == null) x = cache = ... The compiler
+        writes lambdas so, and only so a decompiler knows them."""
+        ways = collections.defaultdict(list)
+        for b in self.blocks:
+            for n in dict.fromkeys(self.x.targets(b)):
+                ways[n].append(b)
+        for n in self.blocks:
+            phis = self.phis.get(n.index, ())
+            for e in phis:
+                if id(e) not in self.home:
+                    continue
+                for q, v in e.a['args']:
+                    v, b = real(v), q
+                    if v is e or v.block is None or v.op == 'phi' or id(v) not in self.home or self.uses[id(v)] != 2 or self.home[id(v)] == self.home[id(e)]:
+                        continue
+                    if b is not v.block and not b.stmts and b.term[0] == 'jump' and len(ways[b]) == 1:
+                        b = ways[b][0]                                   # nothing happens on this way
+                    c = real(b.term[1]) if b.term[0] == 'if' and b.term[2] is not b.term[3] else None
+                    if b is not v.block or c is None or c.op != 'cmp' or c.a[0] not in ('eq', 'ne') or real(c.a[1]) is not v or not isc(real(c.a[2]), 0) or self.type_for(v) != self.type_for(e):
+                        continue
+                    other = next((t for t in b.term[2:4] if t is not n and t is not q), None)
+                    way, todo = [], [other]                              # all there is on the other way to the same place
+                    while todo and None not in todo and len(way) < 16:
+                        at = todo.pop()
+                        if at is not n and at not in way:
+                            way.append(at)
+                            todo += self.x.targets(at)
+                    if other is None or todo or b in way or any(w.kind == 'hand' or w.term[0] == 'try' or any(u is not b and u not in way for u in ways[w]) for w in way):
+                        continue
+                    met = [*phis, *(p for w in way for p in self.phis.get(w.index, ()))]
+                    if not self.within(e, [s for w in (b, *way) for s in (*w.stmts, *w.term[1:2])] + [u for p in met for _, u in p.a['args']]):
+                        self.home[id(v)] = self.home[id(e)]
+
     way = None, None                                                     # the block whose end is written, and the one it goes on to
+    here = None                                                          # the block that is written
+
+    def known_state(self, e):
+        """The state of an iterator or async method where only one way leads from the test of it. The compiler takes the register for
+        any number of that value, but a decompiler that turns the class into a method again has no state left to show."""
+        if e.op != 'load' or e.w != 32 or not e.a[3] or self.m.string(self.m.fields[e.a[3][-1][0]].name) != '<>1__state':
+            return None
+        b, n = self.way if self.way[0] is not None else (self.here, None)
+        for _ in range(60):
+            if b is None:
+                return None
+            t = b.term
+            if n is not None and t[0] == 'if' and t[2] is not t[3] and real(t[1]).op == 'cmp':
+                kind, x, y = real(t[1]).a
+                if real(x) is e and isc(real(y)) and (kind == 'eq' and n is t[2] or kind == 'ne' and n is t[3]):
+                    return mc.SIGN(real(y).a, 32)
+            elif n is not None and t[0] == 'switch' and real(t[1]) is e and n is not t[3] and t[2].count(n) == 1:
+                return t[2].index(n)
+            ups = [q for q in self.blocks if b in self.x.targets(q)]
+            if len(ups) != 1 or ups[0] is b:
+                return None
+            b, n = ups[0], b
+        return None
 
     def found_null(self, e):
         """True where the only way to the place that is written comes from a test that found this object to be null."""
-        b, n = self.way
+        b, n = self.way if self.way[0] is not None else (self.here, None)
         for _ in range(40):
             if b is None:
                 return False
@@ -2155,7 +2279,32 @@ class Writer:
         elif t[0] != 'throw':
             raise Unknown('an end that is none')
 
+    def straight(self):
+        """An object that is stored and loaded once, right after: it can stay where it is. A decompiler takes a lambda for one only so."""
+        def variable(it):
+            if it[0] != 'op':
+                return None, None
+            code = int.from_bytes(it[1], 'big')
+            for kind, first, short, long in ('load', 0x06, 0x11, 0xfe0c), ('store', 0x0a, 0x13, 0xfe0e), ('address', None, 0x12, 0xfe0d):
+                if first is not None and first <= code < first + 4:
+                    return kind, code - first
+                if code in (short, long):
+                    return kind, int.from_bytes(it[2], 'little')
+            return None, None
+        rows = [variable(it) for it in self.items]
+        count = collections.Counter(rows)
+        out, i = [], 0
+        while i < len(rows):
+            kind, n = rows[i]
+            if kind == 'store' and i + 1 < len(rows) and rows[i + 1] == ('load', n) and count['load', n] == count['store', n] == 1 and not count['address', n] and self.locals[n].kind != 'var' and self.s.reference(self.locals[n]):
+                i += 2
+                continue
+            out.append(self.items[i])
+            i += 1
+        self.items = out
+
     def encode(self):
+        self.straight()
         at, where = 0, {}
         for it in self.items:
             if it[0] == 'mark':
@@ -2176,11 +2325,30 @@ class Writer:
         return bytes(out), 32, sig, rows
 
 
-NOT_BUILT = 'the build has no code for it, as nothing in the game used it'
+NOT_BUILT = 'the build lists no code for it, mostly because nothing in the game used it'
 
 
 def mc_mask(e):
     return isc(real(e.a[1]), 0xffffffff) and isc(real(e.a[2]), 0)
+
+
+def in_order(x):
+    """Fields read one right after the other from one place are read in the order they lie in: only to compare two copies of a method."""
+    def place(s):
+        s = real(s)
+        if s.op != 'load' or s.a[0] not in ('ref', 'obj') or not isinstance(s.a[1], E):
+            return None
+        return s.a[0], id(real(s.a[1]))
+    for b in x.blocks:
+        out, i = [], 0
+        while i < len(b.stmts):
+            j = i + 1
+            if place(b.stmts[i]) is not None:
+                while j < len(b.stmts) and place(b.stmts[j]) == place(b.stmts[i]):
+                    j += 1
+            out += sorted(b.stmts[i:j], key=lambda s: repr([f for f, *_ in real(s).a[3]])) if j - i > 1 else b.stmts[i:j]
+            i = j
+        b.stmts[:] = out
 
 
 class Recovery:
@@ -2198,9 +2366,30 @@ class Recovery:
         self.machine, self.lifted, self.makers, self.fields, self.heirs = Machine, {}, {}, {}, None
         if Machine:
             from attributes import Values
+            self.r.does_the_same = self.does_the_same
             program.values = lambda image: Values(self).of(image, 0x20000001)
         self.good, self.bad, self.reasons = 0, {}, collections.Counter()
         self.border, self.unclear = Border(self), {}
+
+    def does_the_same(self, a, k):
+        """Whether the code at `a`, which belongs to no method, is another copy of method `k`: read as that method it says exactly the same."""
+        d = self.m.methods[k]
+        if k not in self.p.code_of or self.p.code_of[k] == a:
+            return False
+        kept = self.last, self.first, self.stead, self.comparing
+        asm = Assembly(self.p, self.m.image_of[d.declaring], None)
+        try:
+            self.stead, self.comparing = None, True
+            own = self.version(asm, k, 0)
+            self.stead = a
+            return self.version(asm, k, 0) == own
+        except (Unknown, RecursionError):
+            return False
+        finally:
+            self.last, self.first, self.stead, self.comparing = kept
+
+    last = first = stead = None
+    comparing = False
 
     def prepare(self):
         """Find out now what every method asks for, so that worker processes share it."""
@@ -2328,13 +2517,15 @@ class Recovery:
     def read(self, asm, k, i, plain, opening, again, door, pieces):
         for seek in (True, False):                                      # a finally block that cannot be written is a handler as before
             x = self.last = self.machine(self.p, self.s, self.r)
-            x.insist, x.pieces, x.one_door = again, pieces, door
+            x.insist, x.pieces, x.one_door, x.stead = again, pieces, door, self.stead
             try:
                 x.lift(k, i, plain, opening)
             except NoWay:
                 x = self.last = self.machine(self.p, self.s, self.r)
-                x.insist, x.pieces, x.one_door = again, pieces, not door
+                x.insist, x.pieces, x.one_door, x.stead = again, pieces, not door, self.stead
                 x.lift(k, i, plain, opening)
+            if self.comparing:
+                in_order(x)
             # plain: a place on the stack is only sometimes a struct; opening: helpers without a name are read in place
             asm.banned = {t.name for t in x.solid}
             w = Writer(asm, x, self)
@@ -2352,6 +2543,21 @@ class Recovery:
         text = struct.pack('<I', asm.user('Not recovered from Il2Cpp: ' + reason))
         ref = asm.member(asm.named('System.NotImplementedException'), '.ctor', b'\x20\x01\x01\x0e')
         return b'\x72' + text + b'\x73' + struct.pack('<I', asm.number(ref)) + b'\x7a', 8, b'', ()
+
+    def inert(self, image):
+        """Base classes of this assembly's classes whose constructor does nothing that anybody could notice running earlier."""
+        out = set()
+        if self.machine is None:
+            return out
+        for i in range(image.typeStart, image.typeStart + image.typeCount):
+            up = self.s.parent(Type('def', self.p.full[i], i))
+            if up is None or up.index < 0:
+                continue
+            t = self.m.types[up.index]
+            k = next((k for k in range(t.methodStart, t.methodStart + t.methodCount) if self.m.string(self.m.methods[k].name) == '.ctor' and not self.m.methods[k].parameterCount), None)
+            if k is not None and self.machine(self.p, self.s, self.r).inert(k):
+                out.add(self.p.full[up.index])
+        return out
 
     def not_built(self):
         """Methods the build left out: only their names are still there."""
@@ -2491,7 +2697,9 @@ class Recovery:
                         break
                     if v is not None and isc(v, 0) and self.p.type(self.m.fields[s.a[3][-1][0]].type).attrs & 7 == 1:
                         continue                                            # clears the place of the fields it sets next
-                    if v is None or s.a[0] != 'ref' or real(s.a[1]).op != 'param' or v.op != 'param' or v.a in table:
+                    if v is not None and v.op == 'load' and v.a[0] == 'ref' and not v.a[3] and real(v.a[1]).op == 'param' and x.types[real(v.a[1]).a].byref:
+                        v = real(v.a[1])                                    # it is told where the value is
+                    if v is None or s.a[0] != 'ref' or real(s.a[1]).op != 'param' or real(s.a[1]).a or v.op != 'param' or not v.a or v.a in table:
                         break
                     table[v.a] = s.a[3]
                 else:

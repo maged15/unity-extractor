@@ -118,7 +118,8 @@ class Program:
                 b += w
             if len({at[x] for x in run}) >= min(len(images), len(m.images)) - 1 and len(run) >= 1 and (not self.modules or len(run) > len(self.modules)):
                 self.modules, first = {at[x]: x for x in run}, a
-                self.code = next((p for p, v in words if v == first and val.get(p - w) == len(run)), None)
+                self.codes = [p for p, v in words if v == first and val.get(p - w) == len(run)]       # with 8 modules a relocation (what to write, kind 8) looks the same
+                self.code = next(iter(self.codes), None)
         if self.modules and self.code is None:
             pass
         self.pointers = {}
@@ -135,10 +136,12 @@ class Program:
         if not rows or self.code is None:
             return []
         top = max(r[1] for r in rows) + 1
-        for k in range(1, 24):                                # the count stands in front of its pointer, both before the module list
-            a = self.code - w * k
-            if top <= self.val.get(a - w, 0) < top + 64 and l.inside(self.val.get(a, 0)):
-                return l.ptrs(self.val[a], self.val[a - w])
+        for code in self.codes:
+            for k in range(1, 24):                            # the count stands in front of its pointer, both before the module list
+                a = code - w * k
+                if top <= self.val.get(a - w, 0) < top + 64 and l.inside(self.val.get(a, 0)):
+                    self.code = code
+                    return l.ptrs(self.val[a], self.val[a - w])
         return []
 
     @functools.cached_property

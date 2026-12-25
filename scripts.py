@@ -14,11 +14,14 @@ import collections, json, os, re, shutil, subprocess, tempfile, unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import dll_types
 import pipeline
 import project_files as pf
 import unity_fileid
 from package_table import SPACE, TYPE
 from package_versions import choose, order, unity
+
+PLAIN = 'AnonymousMethods', 'AnonymousTypes', 'YieldReturn', 'AsyncAwait', 'LocalFunctions', 'ExpressionTrees', 'SwitchStatementOnString'
 
 GENERATED = ('__JobReflectionRegistrationOutput__*.cs', '-BurstDirectCallInitializer.cs', 'UnitySourceGeneratedAssemblyMonoScriptTypes_v1.cs')
 SYSTEM = re.compile(r'(System($|\.)|mscorlib$|netstandard$|Mono\.|Microsoft\.(CSharp|Win32)|WindowsBase$|Accessibility$|I18N|UnityEngine($|\.)|UnityEditor)')
@@ -39,6 +42,21 @@ def find_editor(version, given=None):
             if (q / 'Managed/UnityEngine').is_dir():
                 return q
     return None
+
+
+def link(path, to):
+    """The file at a second place. Windows only lets administrators and developers make links; a copy does as well."""
+    try:
+        os.symlink(path, to)
+    except OSError:
+        shutil.copyfile(path, to)
+
+
+def closest_editor(version):
+    """The Data folder of an installed editor for its libraries: the same release if there is one, else the newest."""
+    found = [p for root in hubs() if root.is_dir() for p in root.iterdir() if p.is_dir()]
+    rows = sorted(found, key=lambda p: (unity(p.name) == unity(version), order(p.name)), reverse=True)
+    return next(filter(None, (find_editor(p.name) for p in rows)), None)
 
 
 def find_compiler(editor=None):
@@ -96,6 +114,109 @@ def file_names(folder, names):
             path.rename(path.with_name(new))
 
 
+TUPLE = re.compile(r'\bnew\(((?:[^()\n;]|\([^()\n;]*\))*)\)(?=\s*\{\s*Item\d+ =)')
+
+
+def tuples(text):
+    """A pair made with an initializer, which the decompiler writes as `new(int, float) { Item1 = ...`: that is no C#."""
+    def whole(m):
+        parts, depth = [''], 0
+        for c in m[1]:
+            depth += (c in '<([') - (c in '>)]')
+            if c == ',' and not depth:
+                parts.append('')
+            else:
+                parts[-1] += c
+        kinds = []
+        for x in (p.strip() for p in parts):
+            depth, end = 0, len(x)
+            for i, c in enumerate(x):
+                depth += (c in '<([') - (c in '>)]')
+                if c == ' ' and not depth:                               # the name of the value follows
+                    end = i
+                    break
+            kinds.append(x[:end])
+        return m[0] if not 1 < len(kinds) < 8 or not all(kinds) else f"new global::System.ValueTuple<{', '.join(kinds)}>"
+    return TUPLE.sub(whole, text)
+
+
+EVENT = re.compile(r'(?m)^(?P<i>\t*)(?P<head>[^\n{;=(]*\bevent (?P<type>[^\n{;=(]+) (?P<name>\w+))\n(?P=i)\{\n(?P<body>(?:(?!(?P=i)\}).*\n)*)(?P=i)\}(?=\n)')
+
+
+def events(text):
+    """An event beside a field of the same name and type: C# only has that where the compiler wrote both for `event Action X;`.
+    The decompiler may have put m_ before a private one, so there the marks of the compiler have to say so."""
+    for head in dict.fromkeys(m['i'] + m['head'] for m in EVENT.finditer(text)):
+        m = next((m for m in EVENT.finditer(text) if m['i'] + m['head'] == head), None)          # every change moves the others
+        if m is None:
+            continue
+        i, name = m['i'], m['name']
+        field = lambda mark, n: list(re.finditer(rf"(?m)^{mark}{i}(?:(?:private|protected|internal|public|static|readonly)\s+)*{re.escape(m['type'])} {n};\n\n?", text))
+        found, alias = field(rf"(?:{i}\[[^\n]*\]\n)*", name), name
+        if not found and len(re.findall(rf"(?m)^{i}\t\[CompilerGenerated\]\n{i}\t(?:add|remove)$", m['body'])) == 2:
+            found, alias = field(rf"{i}\[CompilerGenerated\]\n(?:{i}\[[^\n]*\]\n)*", 'm_' + name), 'm_' + name
+        if len(found) != 1 or len(re.findall(rf"(?m)^{i}[^\n{{;=(]*\bevent [^\n{{;=(]+ {name}$", text)) != 1:
+            continue
+        for start, end, new in sorted([(*m.span(), f"{i}{m['head']};"), (*found[0].span(), '')], reverse=True):
+            text = text[:start] + new + text[end:]
+        if alias != name:
+            text = re.sub(rf'\b{alias}\b', name, text)
+    return text
+
+
+EARLY = re.compile(r'(?m)^(?P<i>\t+)(?P<head>(?:(?:public|protected|private|internal) )*(?P<name>\w+)\((?P<params>[^\n]*)\))\n(?P=i)\{\n(?P<before>(?:(?P=i)\t[^\n]*\n|\n)+?)'
+                   r'(?P=i)\t(?P<up>base|this)\._002Ector\((?P<args>[^\n]+)\);\n(?P<rest>(?:(?P=i)\t[^\n]*\n|\n)*)(?P=i)\}\n')
+
+
+def pieces(text):
+    """A list of arguments or parameters, at its commas."""
+    out, deep, start, quote = [], 0, 0, None
+    for k, c in enumerate(text):
+        if quote:
+            quote = None if c == quote and (text[k - 1] != '\\' or text[k - 2:k] == '\\\\') else quote
+        elif c in '"\'':
+            quote = c
+        elif c in '([{' or c == '<' and re.match(r'[\w<>\[\],.?:() ]*>(?=[\w (>,?\[.)]|$)', text[k + 1:]) and text[k - 1:k] != ' ':
+            deep += 1
+        elif c in ')]}' or c == '>' and deep and text[k - 1:k] not in ('=', ' ', '-'):
+            deep -= 1
+        elif c == ',' and not deep:
+            out.append(text[start:k].strip())
+            start = k + 1
+    return [*out, text[start:].strip()] if text.strip() else []
+
+
+def before_base(text):
+    """A constructor that works something out before it calls another one. C# only has that call first, so what comes before it goes into a
+    static method that the call's arguments start with. If it needs the object itself this does not compile, and rightly so."""
+    count = 0
+
+    def write(m):
+        nonlocal count
+        i, params, args, rest = m['i'], pieces(m['params']), pieces(m['args']), m['rest']
+        if any(re.match(r'(ref|out|in) ', p) for p in params) or '_002Ector(' in m['before'] + rest:
+            return m[0]
+        count += 1
+        name = f'BeforeConstructor{count}'
+        names = [re.sub(r'\s*=.*', '', p).split(' ')[-1] for p in params]
+        clean = [re.sub(r'^(?:\[[^\]]*\] )*(?:params |this )?(.*?)(?: = .*)?$', r'\1', p) for p in params]
+        local = dict((n, t) for t, n in re.findall(rf'(?m)^{i}\t((?!return |throw |await |goto )[\w(][\w<>\[\],.?:() ]*?) (\w+)(?:;| =(?!=)[^\n]*|)$', m['before']))
+        used = lambda t: [n for n in local if re.search(rf'(?<![\w.]){n}\b', t)]
+        own = [k for k, a in enumerate(args) if used(a)]
+        note = f"{i}// what the constructor above does before it calls the other one\n"
+        if len(own) == 1 and args[own[0]] in local and not used(rest) and all(re.fullmatch(r'[\w.]+|"[^"]*"', a) for a in args):
+            n = args[own[0]]
+            args[own[0]] = f"{name}({', '.join(names)})"
+            body = f"{i}private static {local[n]} {name}({', '.join(clean)})\n{i}{{\n{m['before']}{i}\treturn {n};\n{i}}}\n"
+        else:
+            out = list(dict.fromkeys(used(m['args']) + used(rest)))
+            args[0] = f"({name}({', '.join(names + [f'out {local[n]} {n}' for n in out])}), {args[0]}).Item2"
+            sets = ''.join(f'{i}\t{n}_out = {n};\n' for n in out)
+            body = f"{i}private static bool {name}({', '.join(clean + [f'out {local[n]} {n}_out' for n in out])})\n{i}{{\n{m['before']}{sets}{i}\treturn true;\n{i}}}\n"
+        return f"{i}{m['head']}\n{i}\t: {m['up']}({', '.join(args)})\n{i}{{\n{rest}{i}}}\n\n{note}{body}"
+    return EARLY.sub(write, text)
+
+
 def escaped_names(data):
     """{what the decompiler writes: the name} for the names in an assembly that hold a character C# allows in a name and
     the decompiler does not know to: combining marks, as in a decomposed é or in Indic scripts, and their like."""
@@ -149,7 +270,7 @@ class Scripts:
                 self.fate[a] = 'engine'
             elif p or dll.name in lib:
                 self.fate[a], self.packages[p or lib[dll.name]] = 'package', None
-            elif SYSTEM.match(a) and a.startswith('UnityEngine'):
+            elif re.fullmatch(r'UnityEngine(\..*Module)?', a):               # others of that name are in packages, as the one for ads
                 self.fate[a] = 'engine'
             else:
                 self.fate[a] = 'own'
@@ -172,14 +293,19 @@ class Scripts:
         return self
 
     # ---- source ---------------------------------------------------------------------------------
-    def decompile(self, a):
+    def decompile(self, a, plain=False):
+        """`plain` leaves the classes that the compiler makes of lambdas, iterators and anonymous types as they are."""
         tool = shutil.which('ilspycmd') or str(Path.home() / '.dotnet/tools/ilspycmd')
-        out = self.work / a
+        out = self.work / 'plain' / a if plain else self.work / a
+        more = [x for s in PLAIN for x in ('-ds', f'{s}=false')] if plain else []
         env = {**os.environ, 'DOTNET_ROLL_FORWARD': 'Major', 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'}
         for _ in range(3):
             shutil.rmtree(out, ignore_errors=True)
-            r = subprocess.run([tool, '--disable-updatecheck', '-p', '-lv', 'CSharp' + language(self.version).replace('.', '_'), '-r', str(self.managed), '-o', str(out), str(self.managed / f'{a}.dll')], capture_output=True, encoding='utf-8', errors='replace', env=env)
+            r = subprocess.run([tool, '--disable-updatecheck', '-p', '-lv', 'CSharp' + language(self.version).replace('.', '_'), *more, '-r', str(self.managed), '-o', str(out), str(self.managed / f'{a}.dll')], capture_output=True, encoding='utf-8', errors='replace', env=env)
             files = list(out.rglob('*.cs'))
+            for f in [f for f in files if re.match(r'-(-f__AnonymousType|PrivateImplementationDetails)', f.name) and not f.stat().st_size]:       # the compiler's own, written where they are used
+                f.unlink()
+                files.remove(f)
             if r.returncode == 0 and (out / f'{a}.csproj').exists() and files and all(f.stat().st_size for f in files):       # it can stop half way and leave empty files
                 return out
         raise RuntimeError(f'decompiler failed: {(r.stderr or r.stdout).strip()[-200:]}')
@@ -192,8 +318,39 @@ class Scripts:
             raise RuntimeError(f'types of {path.name} not readable: {r.stderr.strip()[-120:]}')
         return {l.split(' ', 1)[1].strip() for l in r.stdout.splitlines() if re.match(r'(Class|Struct|Interface|Delegate|Enum) ', l) and not re.search(r'[<$]|__JobReflection|UnitySourceGenerated|\.BurstDirectCall|PostfixBurstDelegate|BurstCompilerInitialize|^\w+ (Microsoft\.CodeAnalysis|System\.Runtime\.CompilerServices)\.', l)}
 
+    il2cpp, against = False, {}         # {assembly: which libraries its source compiled with}
+
+    @property
+    def near(self):
+        if 'nearest' not in self.__dict__:
+            self.nearest = self.editor or closest_editor(self.version)
+        return self.nearest
+
+    def references(self, kind):
+        """The DLLs to compile against: those of the game, which hold only what it uses, or an editor's full ones of .NET Standard or Framework."""
+        game = {p.stem: p for p in sorted(self.managed.glob('*.dll'))}
+        if kind == 'game':
+            return game
+        for folders in {'standard': (['NetStandard/ref/2.1.0', 'NetStandard/compat/2.1.0/shims/netfx', 'NetStandard/compat/2.1.0/shims/netstandard', 'NetStandard/Extensions/2.0.0'],
+                                     ['NetStandard/ref/2.0.0', 'NetStandard/compat/2.0.0/shims/netfx', 'NetStandard/compat/2.0.0/shims/netstandard']),
+                        'framework': (['UnityReferenceAssemblies/unity-4.8-api', 'UnityReferenceAssemblies/unity-4.8-api/Facades'],
+                                      ['MonoBleedingEdge/lib/mono/4.7.1-api', 'MonoBleedingEdge/lib/mono/4.7.1-api/Facades'])}[kind]:
+            if (self.near / folders[0]).is_dir():
+                full = {p.stem: p for d in [*reversed(folders), 'Managed/UnityEngine'] for p in sorted((self.near / d).glob('*.dll')) if not p.stem.startswith('UnityEditor')}
+                return {**{a: p for a, p in game.items() if a not in ('mscorlib', 'netstandard')}, **full}
+        return {}
+
+    def kinds(self):
+        """Which libraries to try, the most telling first. An Il2Cpp build leaves out so much that its own say little."""
+        full = ['standard', 'framework'] if self.near else []
+        if self.il2cpp:
+            return full + ['game']
+        return ['game'] + (['framework' if self.framework() else 'standard'] if full else [])
+
     def framework(self):
         """True when the project used the .NET Framework profile: its code then refers to mscorlib, otherwise to netstandard."""
+        if self.il2cpp and any(k != 'game' for k in self.against.values()):           # there everything refers to mscorlib
+            return 'framework' in self.against.values()
         own = [self.managed / f'{a}.dll' for a, f in self.fate.items() if f == 'source' or a.startswith('Assembly-CSharp')]
         return any(b'\0mscorlib\0' in p.read_bytes() for p in own if p.exists())
 
@@ -220,9 +377,10 @@ class Scripts:
             info.write_text('\n'.join(keep), encoding='utf-8')
         for f in folder.rglob('*.cs'):
             t = f.read_text(encoding='utf-8-sig')
-            new, names = self.aliased(t)
-            if names:
+            new, names = self.aliased(before_base(events(tuples(t))))
+            if new != t:
                 f.write_text(new, encoding='utf-8')
+            if names:
                 notes.append(f'{f.stem}: said which {", ".join(names)} is meant')
         mine = {(ns, c) for x, ns, c, _ in self.monos if x == a}
         where = {}
@@ -258,13 +416,13 @@ class Scripts:
         path.write_text('\n'.join(lines[:start] + lines[end + 1:]), encoding='utf-8')
         return True
 
-    def compile(self, a, folder):
+    def compile(self, a, folder, kind='game'):
         """[(file, line, code, message)] of the compile errors."""
         out = self.work / 'built' / f'{a}.dll'
         out.parent.mkdir(exist_ok=True)
         rsp = self.work / f'{a}.rsp'
         rows = ['-nologo -target:library -langversion:' + language(self.version) + ' -optimize+ -deterministic -unsafe -nostdlib -noconfig -warn:0', f'-out:"{out}"']
-        rows += [f'-r:"{p}"' for p in sorted(self.managed.glob('*.dll')) if p.stem != a] + [f'"{p}"' for p in sorted(folder.rglob('*.cs'))]
+        rows += [f'-r:"{p}"' for x, p in self.references(kind).items() if x != a] + [f'"{p}"' for p in sorted(folder.rglob('*.cs'))]
         rsp.write_text('\n'.join(rows), encoding='utf-8')
         r = subprocess.run([*self.compiler, '-noconfig', '-utf8output', f'@{rsp}'], capture_output=True, encoding='utf-8', errors='replace', env={**os.environ, 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'})
         bad = [(m[1], int(m[2]), m[3], m[4]) for m in re.finditer(r'^(.*?)\((\d+),\d+\): error (CS\d+): (.*)$', r.stdout, re.M)]
@@ -291,10 +449,25 @@ class Scripts:
                         lines[n - 1], done = new, True
                 elif code == 'CS0117' and re.match(r"'(MonoBehaviour|ScriptableObject|StateMachineBehaviour)' does not contain a definition for '_002Ector'", message) and l.strip() == 'base._002Ector();':
                     lines[n - 1], done = '', True                  # C# calls it by itself, before everything else, and to these classes the order means nothing
+                elif code == 'CS0117' and l.strip() == 'base._002Ector();' and self.harmless(message):
+                    lines[n - 1], done = '', True                  # as above: nothing before it can tell whether the base class was made already
                 elif code == 'CS0220' and m:                       # constants fold in a checked context, the shipped code ran unchecked
                     lines[n - 1], done = f'{m[1]}unchecked({m[2]});', True
             path.write_text('\n'.join(lines), encoding='utf-8')
         return done
+
+    inert = frozenset()         # classes of an Il2Cpp game whose constructor only fills its own object with fixed values
+
+    def harmless(self, message):
+        """True when every class the message can mean is one of these."""
+        m = re.match(r"'([\w.]+)(?:<.*>)?' does not contain a definition for '_002Ector'", message)
+        if not m:
+            return False
+        last = lambda full: re.split(r'[./]', full)[-1].split('`')[0]
+        name = last(m[1])
+        if not hasattr(self, 'every'):
+            self.every = [('/' if inner else ns + '.' if ns else '') + n for p in self.managed.glob('*.dll') for ns, n, _, inner in dll_types.types(p.read_bytes())]
+        return bool(name) and all(t in self.inert for t in self.every if last(t) == name)
 
     def engine_type(self, name):
         if not hasattr(self, 'engine_names'):
@@ -346,10 +519,12 @@ class Scripts:
         other = layouts.ShippedLayouts(self.version)
         both = self.work / 'check' / a
         both.mkdir(parents=True, exist_ok=True)
-        for p in self.managed.glob('*.dll'):
+        kind = self.against.get(a, 'game')
+        more = [p for x, p in self.references(kind).items() if not (self.managed / f'{x}.dll').exists()] if kind != 'game' else []       # netstandard, which the new DLL refers to
+        for p in [*self.managed.glob('*.dll'), *more]:
             to = both / p.name
             if not to.exists():
-                os.symlink(self.work / 'built' / p.name if p.stem == a else p, to)
+                link(self.work / 'built' / p.name if p.stem == a else p, to)
         other.load_local_dll_folder(str(both))
         flat = lambda g, full: [(n.m_Level, n.m_Type, n.m_Name) for n in g.get_nodes(a + '.dll', full)]
         lost, marks = [], 0
@@ -392,19 +567,29 @@ class Scripts:
     def source(self, a):
         folder = self.decompile(a)
         notes = self.tidy(a, folder)
-        for _ in range(4):
-            bad = self.compile(a, folder)
+        tries = {}
+        for kind in self.kinds():
+            for _ in range(6):
+                bad = self.compile(a, folder, kind)
+                if not bad or not self.repair(bad):
+                    break
             if not bad:
                 break
-            if not self.repair(bad):
-                return folder, f'{len(bad)} compile errors, first: {Path(bad[0][0]).name}:{bad[0][1]} {bad[0][2]} {bad[0][3][:90]}', notes
+            tries[kind] = bad
+        if bad:
+            bad, swapped = self.plainer(a, folder, min(tries, key=lambda k: len(tries[k])))
+            notes += [f'{len(swapped)} files with the classes the compiler makes of lambdas and iterators: {", ".join(sorted(swapped)[:8])}'] if swapped else []
+            kind = min(tries, key=lambda k: len(tries[k]))
+        if bad:
+            return folder, f'{len(bad)} compile errors, first: {Path(bad[0][0]).name}:{bad[0][1]} {bad[0][2]} {bad[0][3][:90]}', notes
+        self.__dict__.setdefault('against', {})[a] = kind                # several assemblies at a time
         absent = sorted(self.types(self.managed / f'{a}.dll') - self.types(self.work / 'built' / f'{a}.dll'))
         if absent:
             return folder, f'{len(absent)} types are missing from the source, first: {absent[0]}', notes
         lost, marks = self.layouts(a, folder)
         if marks:
             notes.append(f'{marks} files: dropped [field: SerializeField] put back')
-            bad = self.compile(a, folder)
+            bad = self.compile(a, folder, kind)
             for p in (self.work / 'check' / a).glob('*.dll'):
                 p.unlink()
             lost, _ = self.layouts(a, folder) if not bad else (lost, 0)
@@ -444,6 +629,7 @@ class Scripts:
             if a in refused:
                 self.why[a] = f'original not used: {refused[a]}; {self.why[a]}'
         self.renamed = [a for a in UNITYS_OWN if self.fate.get(a) == 'library']
+        self.hiding = self.hidden()
         for a, f in self.fate.items():
             if f == 'library':
                 self.install_library(a)
@@ -483,6 +669,42 @@ class Scripts:
             return self.source(a)
         except Exception as e:  # noqa: BLE001 -- the shipped DLL is used instead, and the report says why
             return self.work / a if (self.work / a).exists() else None, f'{type(e).__name__}: {str(e)[:200]}', []
+
+    def plainer(self, a, folder, kind):
+        """(what still does not compile, names of the files) with plain versions of the files that did not, and of what those refer to."""
+        plain = self.decompile(a, plain=True)
+        self.tidy(a, plain)
+        files = {p.relative_to(plain): p for p in plain.rglob('*.cs')}
+        before = {p: p.read_bytes() for p in folder.rglob('*.cs')}
+        where = collections.defaultdict(set)
+        for r, p in files.items():
+            for c in TYPE.findall(p.read_text(encoding='utf-8-sig')):
+                where[c].add(r)
+        for r, p in files.items():                                       # those of anonymous types and the like have no place in the other version
+            if not (folder / r).exists():
+                (folder / r).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(p, folder / r)
+        done, bad = set(), []
+        for _ in range(12):
+            for _ in range(6):
+                bad = self.compile(a, folder, kind)
+                if not bad or not self.repair(bad):
+                    break
+            want = {Path(b[0]).resolve().relative_to(folder.resolve()) for b in bad if b[0]}
+            for _, _, code, message in bad:                              # a class of the compiler's inside another file
+                for x in re.findall(r"in the type '([\w.]+)|^'([\w.]+)\.\w+' is inaccessible", message) if code in ('CS0426', 'CS0122', 'CS0117') else ():
+                    want |= where[(x[0] or x[1]).split('.')[-1]]
+            want = {r for r in want - done if r in files}
+            if not want:
+                break
+            for r in want:
+                shutil.copyfile(files[r], folder / r)
+            done |= want
+        if bad:                                                          # only for reading then, so rather the short version
+            for p in folder.rglob('*.cs'):
+                p.write_bytes(before[p]) if p in before else p.unlink()
+            return bad, set()
+        return bad, {r.stem for r in done}
 
     def is_game_code(self, a):
         """Assemblies named after the product or company are the game's own; the rest is third-party middleware."""
@@ -542,10 +764,36 @@ class Scripts:
             text = re.sub(rf'(?<=, ){a}(?=[,\]"\'\n])|(?<= asm: ){a}(?=[,}}])', a.replace('-', '_', 1), text)
         return text
 
+    hiding = {}                 # {DLL that is not referenced by itself: names of its classes that would hide others}
+
+    def hidden(self):
+        """The DLLs of the game with a class outside every namespace that is called like one of C#, Unity or a package, such as
+        Console. In a project every package would see that class first and not compile, so only what names the DLL gets it."""
+        dlls = {p.stem: dll_types.types(p.read_bytes()) for p in sorted(self.managed.glob('*.dll'))}
+        plain = {a: {n for ns, n, public, inner in dlls.get(a, ()) if public and not inner and not ns} for a, f in self.fate.items() if f == 'library'}
+        if not any(plain.values()):
+            return {}
+        known = [t for a, ts in dlls.items() if self.fate.get(a, 'package') in ('package', 'engine') for t in ts]
+        for folder in ('Managed/UnityEngine', 'NetStandard/ref/2.1.0', 'NetStandard/ref/2.0.0') if self.near else ():      # a build only has what it uses
+            known += [t for p in sorted((self.near / folder).glob('*.dll')) for t in dll_types.types(p.read_bytes())]
+        known = {n for ns, n, public, inner in known if public and not inner and ns}
+        out = {}
+        for a, names in plain.items():
+            same = sorted(names & known)
+            users = [x for x, f in self.fate.items() if f in ('source', 'original') and b'\0' + a.encode() + b'\0' in (self.managed / f'{x}.dll').read_bytes()] if same else ()
+            if same and not users:
+                out[a] = same
+                self.why[a] = '; '.join(filter(None, (self.why.get(a), f"Auto Referenced is off, as {', '.join(same[:6])} would hide the class{'es' * (len(same) > 1)} of that name from packages")))
+            elif same:
+                self.why[a] = '; '.join(filter(None, (self.why.get(a), f"its {', '.join(same[:6])} can hide the class of that name from packages")))
+        if out:
+            self.log(f'scripts: {len(out)} DLLs are not referenced automatically, as their classes would hide others: ' + ', '.join(f"{n} in {a}" for a, ns in sorted(out.items()) for n in ns[:3])[:300])
+        return out
+
     def install_library(self, a):
         rel = f'Assets/Plugins/Managed/{a.replace("-", "_", 1) if a in self.renamed else a}.dll'
         g = pf.guid_for(rel)
-        self.w.put(rel, self.in_dll((self.managed / f'{a}.dll').read_bytes()), pf.library(g, self.orders(a)))
+        self.w.put(rel, self.in_dll((self.managed / f'{a}.dll').read_bytes()), pf.library(g, self.orders(a), a in self.hiding))
         for x, ns, c, _ in self.monos:
             if x == a:
                 self.refs[(a, ns, c)] = '{fileID: %d, guid: %s, type: 3}' % (unity_fileid.file_id(ns, c), g)

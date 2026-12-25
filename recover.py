@@ -83,7 +83,7 @@ class Recover:
         self.size = sum(p.stat().st_size for p in self.data.rglob('*') if p.is_file())
         self.il2cpp = any((self.shipped / n).exists() for n in ('GameAssembly.dll', 'GameAssembly.so', 'Contents/Frameworks/GameAssembly.dylib')) or (self.data / 'il2cpp_data').exists()
         self.log(f'{self.name}: Unity {self.version}, {"Il2Cpp" if self.il2cpp else "Mono"}')
-        self.managed, self.methods = self.data / 'Managed', {}
+        self.managed, self.methods, self.inert = self.data / 'Managed', {}, set()
         self.missing, self.stats, self.notes = collections.Counter(), collections.Counter(), collections.defaultdict(list)
         if self.il2cpp:
             self.step(0.01, 'Recovering code from the machine code')
@@ -126,6 +126,7 @@ class Recover:
             if where is None:
                 raise ValueError('its GameAssembly library or global-metadata.dat is missing')
             self.methods, problems = managed.rebuild(*where, folder, self.a.jobs, self.log)
+            self.inert = {c for r in self.methods.values() for c in r.pop('inert')}
         except Exception as e:  # noqa: BLE001 -- the assets do not depend on the code
             why = str(e) if isinstance(e, ValueError) else f'{type(e).__name__} {e}'
             if isinstance(e, (struct.error, IndexError)):          # a table that ends early: the library's words say nothing
@@ -783,7 +784,7 @@ class Recover:
         if self.managed and not self.codeless:
             self.code = scripts.Scripts(self.managed, self.b.side.generator, monos, self.w, scripts.find_editor(self.version, self.a.editor), self.a.scripts,
                                         json.loads(Path(self.a.manifest).read_text(encoding='utf-8-sig'))['dependencies'] if self.a.manifest else None, self.log)
-            self.code.names = game_settings.product(self.b)
+            self.code.names, self.code.inert, self.code.il2cpp = game_settings.product(self.b), self.inert, self.il2cpp
             self.code.originals = [x for x in (self.a.originals or '').split(',') if x]
             self.code.skip_plugins = self.skip_plugins
             self.code.native_files = {f.name.lower() for f in game_settings.native_files(self.data, self.skip_plugins)}

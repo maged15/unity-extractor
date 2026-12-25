@@ -202,7 +202,7 @@ class X64(Lifter):
         """Put the code of a small function in place of a call to it."""
         code = self.r.code(a)
         depth = self.nested.get(b, 0) + 1
-        if not code or len(code) > 200 or depth > 6 or len(self.blocks) > 700 or b.kind or b.end == ('stop',) or guards.of(self.p.l, self.r, a):
+        if not code or len(code) > 320 or depth > 6 or len(self.blocks) > 700 or b.kind or b.end == ('stop',) and i == len(b.code) - 1 or guards.of(self.p.l, self.r, a):
             return False
         at = {c[0]: j for j, c in enumerate(code)}
         heads, ends, todo, reached = {a}, {}, [a], set()
@@ -686,8 +686,141 @@ class X64(Lifter):
         for b in self.blocks:
             if b.loop is not None and not any(c[2] == 'call' or c[2] == 'lea' and '[rsp' in c[3] for q in b.loop for c in q.code):
                 self.quiet.add(b.index)
-        if len(self.blocks) > 1500:
+        if len(self.blocks) > 5000:
             raise Unknown('a method of extraordinary size')
+        self.whole_numbers()
+        self.read_at_once()
+
+    def whole_numbers(self):
+        """A flag and what it is about are copied in pieces of 16 bytes, from the second byte on: this cuts the numbers in two.
+        Right behind such a piece the numbers in it are copied once more, each as a whole, which changes nothing in memory."""
+        place = re.compile(r'\w+ ptr \[(.*?)(?: ([+-]) (0x[0-9a-f]+|\d+))?\]')
+
+        def at(m, n, size):
+            n += int(f'{m[2] or "+"}{int(m[3] or "0", 0)}')
+            return f'{"q" if size == 8 else "d"}word ptr [{m[1]} {"-" if n < 0 else "+"} {abs(n):#x}]'
+        for b in self.blocks:
+            waiting, code, before, wrote = {}, [], {}, {'[': -1}             # before: pieces already copied, and when; wrote: when registers and other memory changed
+            for now, c in enumerate(b.code):
+                code.append(c)
+                rows = operands(c[3])
+                if c[2] in ('movups', 'movdqu', 'movupd') and len(rows) == 2:
+                    m, n = place.fullmatch(rows[1]), place.fullmatch(rows[0])
+                    if m and vector(rows[0]):
+                        waiting[rows[0]] = m, len(code), now
+                        continue
+                    if n and rows[1] in waiting:
+                        m, i, then = waiting.pop(rows[1])
+                        side = next((x for x in (m, n) if 'rbp' not in x[1] and 'rip' not in x[1] and '*' not in x[1]), None)
+                        odd = -int(f'{side[2] or "+"}{int(side[3] or "0", 0)}') % 8 if side else 0
+                        if odd % 4:
+                            parts = [(4, odd - 4)] * (odd > 4) + [(8, odd)] + [(4, odd + 8)] * (odd < 4)
+                            piece = m[1], int(f'{m[2] or "+"}{int(m[3] or "0", 0)}'), n[1], int(f'{n[2] or "+"}{int(n[3] or "0", 0)}')
+                            first = before.get((piece[0], piece[1] - 16, piece[2], piece[3] - 16), (-1,))[0]
+                            since = max(t for r, t in wrote.items() if r in f'[{piece[0]} {piece[2]}')
+                            if first > since and then > since and not any(min(first, then) < t < max(first, then) for _, t in before.values()):
+                                parts = [(8, odd - 8)] + [q for q in parts if q[1] != odd - 4]      # begins in the piece before
+                            before[piece] = then, now
+                            names = []
+                            for size, _ in parts:
+                                self.spare += 1
+                                names.append((f'xmm{self.spare}', 'movsd' if size == 8 else 'movss'))
+                            code[i:i] = [(*c[:2], op, f'{x}, {at(m, o, size)}') for (x, op), (size, o) in zip(names, parts)]
+                            code += [(*c[:2], op, f'{at(n, o, size)}, {x}') for (x, op), (size, o) in zip(names, parts)]
+                            waiting = {r: (p, k + len(parts) if k >= i else k, t) for r, (p, k, t) in waiting.items()}
+                        else:
+                            wrote['['] = now
+                        continue
+                if c[2] == 'call':
+                    waiting = {}
+                elif rows and rows[0] in waiting:
+                    del waiting[rows[0]]
+                if c[2] == 'call' or rows and '[' in rows[0] and c[2] not in ('cmp', 'test') or c[2] in ('push', 'pop', 'xchg', 'cdq', 'cqo', 'cdqe'):
+                    wrote['['] = now
+                elif rows and rows[0] in PART:
+                    wrote[PART[rows[0]][0]] = now
+            b.code = code
+
+    def read_at_once(self):
+        """Where several ways meet, one piece of code reads the struct that any of them left somewhere else on the stack, or hands
+        it to a call: a register says where. Each way does that itself instead, before it goes on."""
+        for b in self.blocks:
+            if len(b.preds) < 2 or b.kind or any(q.kind or q is b or len(q.next) != 1 or not q.end or q.end[0] != 'jump' for q in b.preds):
+                continue
+            left = [self.points_to_stack(q) for q in b.preds]
+            differs = self.told_apart(left)
+            upto = 0
+            for i, (_, _, op, args) in enumerate(b.code[:40]):
+                if op == 'ret' or op[0] == 'j' or not differs:
+                    break
+                rows = operands(args)
+                new = PART[rows[0]][0] if rows and rows[0] in PART and op not in ('cmp', 'test', 'push', 'call') else None
+                read = {PART[w][0] for k, a in enumerate(rows) if k or a not in PART or op not in ('mov', 'lea', 'movzx', 'movsxd', 'movsx') for w in re.findall(r'\w+', a) if w in PART}
+                if op == 'call':
+                    read |= set(self.conv.ints)
+                if differs & read and not (op == 'xor' and len(set(rows)) == 1):
+                    upto = i + 1
+                differs -= {new} if op != 'call' else {'rax', 'rcx', 'rdx', 'r8', 'r9', 'r10', 'r11'} | ({'rsi', 'rdi'} if 'rdi' in self.conv.ints else set())
+            if upto and upto < len(b.code):
+                self.before_going_on(b, b.code[:upto])
+                del b.code[:upto]
+            left = [self.points_to_stack(q) for q in b.preds]
+            for r in sorted(self.told_apart(left)):
+                moved = {}
+                for q, i, c in self.read_later(b, r):                    # behind a check: a register that no machine has keeps it until then
+                    d, src = operands(c[3])
+                    if (c[2], src) not in moved:
+                        self.spare += 1
+                        moved[c[2], src] = f'xmm{self.spare}'
+                        self.before_going_on(b, [(*c[:3], f'{moved[c[2], src]}, {src}')])
+                    q.code[i] = (*c[:2], 'movaps', f'{d}, {moved[c[2], src]}')
+
+    @staticmethod
+    def told_apart(left):
+        """Registers that hold a place on the stack on every way, but not the same one."""
+        return {r for r in left[0] if all(r in rows for rows in left) and len({rows[r] for rows in left}) > 1}
+
+    spare = 99
+
+    @staticmethod
+    def before_going_on(b, code):
+        for q in b.preds:
+            at = len(q.code) - (bool(q.code) and q.code[-1][2] == 'jmp')
+            q.code[at:at] = code
+
+    @staticmethod
+    def read_later(b, r):
+        """[(block, step, instruction)] that load a vector register from where r leads, before anything is written or called."""
+        out, todo = [], [(b, 0)]
+        while todo:
+            q, depth = todo.pop()
+            for i, c in enumerate(q.code):
+                rows = operands(c[3])
+                if c[2] in ('call', 'ret') or rows and '[' in rows[0] and c[2] not in ('cmp', 'test'):
+                    break
+                if len(rows) == 2 and vector(rows[0]) and re.search(rf'\[{r}( \+ (0x)?[0-9a-f]+)?\]$', rows[1]) and c[2] in ('movups', 'movaps', 'movsd', 'movss', 'movupd', 'movapd'):
+                    out.append((q, i, c))
+                elif rows and rows[0] in PART and PART[rows[0]][0] == r and c[2] not in ('cmp', 'test'):
+                    break
+            else:
+                todo += [(n, depth + 1) for n in q.next if len(n.preds) == 1 and not n.kind and depth < 4]
+        return out
+
+    def points_to_stack(self, b):
+        """{register: the place on the stack it holds at the end of a block}, as far as the block itself shows; for what a call returned, the call."""
+        out, seen = {}, set()
+        for at, _, op, args in reversed(b.code):
+            rows = operands(args)
+            if op == 'call':
+                if 'rax' not in seen:
+                    out['rax'] = at, b.index
+                break
+            if rows and rows[0] in PART and op not in ('cmp', 'test', 'push'):
+                r = PART[rows[0]][0]
+                if r not in seen and op == 'lea' and re.match(r'\[(rsp|rbp)\b', rows[1]):
+                    out[r] = rows[1]
+                seen.add(r)
+        return out
 
     def ahead_of(self, t, blocks, checked):
         """The start of a try block's first block that cannot raise anything, as a block of its own before it: what it
@@ -1204,6 +1337,9 @@ class X64(Lifter):
         self.leave()
 
     def do_call(self, s):
+        code, i = self.b.code, self.step_no
+        if self.conv.stack == 'rsp' and i + 1 < len(code) and code[i + 1][2:] == ('sub', 'rsp, rax') and real(self.get('rax')).op == 'const':
+            return                                                          # room for more than a page of variables: this only touches the pages, and keeps all registers
         self.call(self.value(s, 8))
         if self.b.term is None and self.b.end == ('stop',) and self.insn is self.b.code[-1]:
             self.b.term = ('stop',)

@@ -232,8 +232,8 @@ class Assembly:
                 self.my_methods[k] = len(self.my_methods) + 1
                 for j in range(m.methods[k].parameterCount):
                     self.my_params[m.methods[k].parameterStart + j] = len(self.my_params) + 1
-            for j in self.trimmed(i):
-                self.my_methods['set', j] = len(self.my_methods) + 1
+            for x in self.trimmed(i):
+                self.my_methods[x] = len(self.my_methods) + 1
         n = p.assembly(self.image.assembly)
         self.row('Module', 0, self.s(m.string(self.image.name)), 1, 0, 0)
         self.row('Assembly', 0x8004, *n['version'], 0, 0, self.s(n['name']), self.s(n['culture']))
@@ -258,19 +258,38 @@ class Assembly:
                 self.field(i, t, f)
             for k in range(t.methodStart, t.methodStart + t.methodCount):
                 params = self.method(k, params)
-            for j in self.trimmed(i):                                  # public, by its name only, special to the compiler
-                d = m.methods[t.methodStart + m.properties[j].get]
-                self.row('MethodDef', None, 0, 0x886, self.s('set_' + m.string(m.properties[j].name)), self.b(b'\x20\x01\x01' + self.sig(p.type(d.returns))), params)
-                self.pending.append(('set', j))
+            for what, j in self.trimmed(i):                            # public, by its name only, special to the compiler
+                q = m.properties[j]
+                if what == 'set':
+                    signature = b'\x20\x01\x01' + self.sig(p.type(m.methods[t.methodStart + q.get].returns))
+                else:
+                    signature = b'\x20\x00' + self.sig(p.type(m.params[m.methods[t.methodStart + q.set].parameterStart].type))
+                self.row('MethodDef', None, 0, 0x886, self.s(f'{what}_' + m.string(q.name)), self.b(signature), params)
+                self.pending.append((what, j))
             self.semantics(i, t)
             self.overrides(i, t)
         self.attributes(order)
 
     def trimmed(self, i):
         """Properties of a type whose setter the build left out, as nothing in the game calls it. Inlined code of the engine does
-        what they do, so recovered methods call them, and the engine itself always has them."""
+        what they do, so recovered methods call them, and the engine itself always has them.
+        And those of an attribute whose getter it left out: C# lets [A(X = 1)] only name what can be read too."""
         t, names = self.m.types[i], {n[1] if isinstance(n, tuple) else n for n in PROPERTIES.get(self.p.full[i], {}).values()}
-        return [j for j in range(t.propertyStart, t.propertyStart + t.propertyCount) if names and self.m.string(self.m.properties[j].name) in names and self.m.properties[j].set < 0 <= self.m.properties[j].get]
+        rows = [(j, self.m.properties[j]) for j in range(t.propertyStart, t.propertyStart + t.propertyCount)]
+        out = [('set', j) for j, q in rows if names and self.m.string(q.name) in names and q.set < 0 <= q.get]
+        if any(q.get < 0 <= q.set for _, q in rows) and self.attribute_class(i):
+            out += [('get', j) for j, q in rows if q.get < 0 <= q.set and self.m.methods[t.methodStart + q.set].flags & 0x17 == 6 and self.m.methods[t.methodStart + q.set].parameterCount == 1]
+        return out
+
+    def attribute_class(self, i):
+        for _ in range(20):
+            if self.p.full[i] == 'System.Attribute':
+                return True
+            up = self.p.type(self.m.types[i].parent)
+            if up is None or up.index < 0:
+                return False
+            i = up.index
+        return False
 
     def layout(self, i, t):
         kind = t.flags & 0x18
@@ -377,8 +396,9 @@ class Assembly:
                 for x, code in ((get, 2), (put, 1)):
                     if x is not None:
                         self.row('MethodSemantics', code, self.my_methods[x], ('Property', r))
-                if ('set', j) in self.my_methods:
-                    self.row('MethodSemantics', 1, self.my_methods['set', j], ('Property', r))
+                for what, code in ('set', 1), ('get', 2):
+                    if (what, j) in self.my_methods:
+                        self.row('MethodSemantics', code, self.my_methods[what, j], ('Property', r))
         if t.eventCount:
             self.row('EventMap', self.mine[i], len(self.rows['Event']) + 1)
             for j in range(t.eventStart, t.eventStart + t.eventCount):

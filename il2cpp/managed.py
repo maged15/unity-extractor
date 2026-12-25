@@ -66,7 +66,7 @@ def write(i):
         (out / name).write_bytes(assembly.Assembly(p, image, bodies, recovery.attributes).finish())
     except Exception:  # noqa: BLE001
         return name[:-4], None, traceback.format_exc()[-500:]
-    return name[:-4], None if plain else {'recovered': recovery.good, 'not recovered': len(recovery.bad), 'why': dict(recovery.reasons.most_common()), 'not in the build': recovery.not_built(), 'errors': dict(bodies.failed)}, None
+    return name[:-4], None if plain else {'recovered': recovery.good, 'not recovered': len(recovery.bad), 'why': dict(recovery.reasons.most_common()), 'not in the build': recovery.not_built(), 'errors': dict(bodies.failed), 'inert': sorted(recovery.inert(image))}, None
 
 
 def opened(metadata, library, out):
@@ -120,7 +120,7 @@ def rebuild(metadata, library, out, jobs=4, log=print, only=None):
         log(f'Il2Cpp: {good} of {good + bad} methods recovered ({100 * good / (good + bad):.1f} %)')
         lost = sum(len(r['not in the build']) for r in result.values())
         if lost:
-            log(f'Il2Cpp: {lost} methods are not in the build at all, as nothing in the game used them; the report names them')
+            log(f'Il2Cpp: {lost} methods have no code in the lists of the build, mostly because nothing in the game used them; the report names them')
     return result, problems
 
 

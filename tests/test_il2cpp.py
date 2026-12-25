@@ -15,7 +15,7 @@ import x64  # noqa: E402
 import machine as mc  # noqa: E402
 from machine import E, Block, binary, const, zx  # noqa: E402
 from program import prim  # noqa: E402
-from shapes import BYTES, Shapes, Type, Unknown  # noqa: E402
+from shapes import BYTES, PER_THREAD, Shapes, Type, Unknown  # noqa: E402
 
 BASE = 0x10000
 
@@ -541,6 +541,161 @@ class Layout(unittest.TestCase):
         self.assertEqual(self.offsets(False), [0x10, 0x18, 0x19, 0x1c])
 
 
+class Known(unittest.TestCase):
+    """What a call on the stack or a helper of the runtime can only be."""
+    SCREEN, POINT, OTHER = (Type('def', n, i, value=True) for i, n in enumerate(('Screen', 'Point', 'Other')))
+
+    def lifter(self, text, table):
+        x = object.__new__(x64.X64)
+        x.b, x.r = SimpleNamespace(code=lines(text)), SimpleNamespace()
+        x.step_no = next(i for i, c in enumerate(x.b.code) if c[2] == 'call')
+        x.m = SimpleNamespace(methods=collections.defaultdict(lambda: SimpleNamespace(flags=0)))
+        rows = {a: list(enumerate(ts, a)) for a, ts in table.items()}
+        x.candidates = lambda a: [(k, None) for k, _ in rows.get(a, ())]
+        owners = {k: t for r in rows.values() for k, t in r}
+        x.signature = lambda k: (owners[k], (), None)
+        return x
+
+    def test_calls_one_after_the_other_tell_what_lies_on_the_stack(self):
+        text = """lea rcx, [rsp + 0x70]
+            call 0x5000
+            lea rcx, [rsp + 0x70]
+            call 0x6000
+            lea rcx, [rsp + 0x90]
+            call 0x7000"""
+        table = {0x5000: (self.OTHER, self.SCREEN, self.POINT), 0x6000: (self.SCREEN, self.POINT), 0x7000: (self.OTHER,)}
+        self.assertEqual(self.lifter(text, table).next_ones(('r', 'rcx')), {self.SCREEN, self.POINT})
+        self.assertEqual(self.lifter(text.replace('0x90', '0x70'), {**table, 0x7000: (self.SCREEN,)}).next_ones(('r', 'rcx')), {self.SCREEN})
+        self.assertEqual(self.lifter(text.replace('0x90', '0x70'), table).next_ones(('r', 'rcx')), {self.SCREEN, self.POINT})     # used again as something else
+        self.assertIsNone(self.lifter(text.replace('lea rcx, [rsp + 0x70]', 'mov rcx, rbx'), table).next_ones(('r', 'rcx')))
+
+    def test_an_object_handed_out_by_a_property_is_there(self):
+        x = object.__new__(x64.X64)
+        x.never_none = {5}
+        ask = lambda k: x.meaning(E('cmp', ('eq', E('call', (k, None, (), (), False), 64), const(0, 64)), 1))
+        self.assertEqual((ask(5).op, ask(5).a), ('const', 0))
+        self.assertEqual(ask(6).op, 'cmp')
+
+    def merged(self, first, second, end, after=None):
+        """Two ways that meet: what each of them and the rest consist of once every way reads its own struct."""
+        x = object.__new__(x64.X64)
+        x.conv = SimpleNamespace(ints=('rcx', 'rdx', 'r8', 'r9'))
+        x.blocks = [Block(n) for n in range(4 if after else 3)]
+        for n, (b, text) in enumerate(zip(x.blocks, (first, second, end, after))):
+            b.index, b.code = n, lines(text, 0x1000 * (n + 1))
+        a, b, c = x.blocks[:3]
+        a.next, b.next, c.preds, a.end, b.end = [c], [c], [a, b], ('jump', 0x3000), ('jump', 0x3000)
+        if after:
+            c.next, x.blocks[3].preds = [x.blocks[3]], [c]
+        x.read_at_once()
+        return [[' '.join(c[2:]) for c in b.code] for b in x.blocks]
+
+    def test_every_way_reads_the_struct_it_left(self):
+        one, two = 'lea rcx, [rsp + 0x20]\ncall 0x5000\njmp 0x3000', 'lea rcx, [rsp + 0x40]\ncall 0x5000'
+        a, b, c = self.merged(one, two, 'movups xmm0, xmmword ptr [rax]\nmov ebx, 1\nmov eax, 2\nret ')
+        self.assertEqual(a, ['lea rcx, [rsp + 0x20]', 'call 0x5000', 'movups xmm0, xmmword ptr [rax]', 'jmp 0x3000'])
+        self.assertEqual(b, ['lea rcx, [rsp + 0x40]', 'call 0x5000', 'movups xmm0, xmmword ptr [rax]'])
+        self.assertEqual(c, ['mov ebx, 1', 'mov eax, 2', 'ret '])
+
+    def test_and_hands_it_to_the_call(self):
+        end = 'mov r8d, 3\ncall 0x6000\nmovaps xmm7, xmm0\nret '
+        a, b, c = self.merged('lea rdx, [rsp + 0x20]', 'lea rdx, [rsp + 0x40]', end)
+        self.assertEqual((a[1:], b[1:], c), (['mov r8d, 3', 'call 0x6000'],) * 2 + (['movaps xmm7, xmm0', 'ret '],))
+        same = self.merged('lea rdx, [rsp + 0x20]', 'lea rdx, [rsp + 0x20]', end)
+        self.assertEqual([len(q) for q in same], [1, 1, 4])                        # one place: nothing to tell apart
+        unread = self.merged('lea rdx, [rsp + 0x20]', 'lea rdx, [rsp + 0x40]', 'xor edx, edx\n' + end)
+        self.assertEqual([len(q) for q in unread], [1, 1, 5])
+
+    def test_or_keeps_it_until_after_a_check(self):
+        end = 'test rbx, rbx\nje 0x9000'
+        a, b, c, d = self.merged('call 0x5000', 'call 0x5000', end, 'movups xmm0, xmmword ptr [rax]\nmovups xmmword ptr [rbx], xmm0')
+        self.assertEqual((a, b), (['call 0x5000', 'movups xmm100, xmmword ptr [rax]'],) * 2)
+        self.assertEqual((c, d), (end.split('\n'), ['movaps xmm0, xmm100', 'movups xmmword ptr [rbx], xmm0']))
+        d = self.merged('call 0x5000', 'call 0x5000', end, 'mov dword ptr [rsp + 0x20], ecx\nmovups xmm0, xmmword ptr [rax]')[3]
+        self.assertEqual(d[1], 'movups xmm0, xmmword ptr [rax]')                   # something was written before it is read
+
+    def test_the_search_for_an_interface_method_stays_a_call(self):
+        looked = []
+        x = object.__new__(x64.X64)
+        x.b, x.slots = SimpleNamespace(stmts=[], defs={}), None
+        x.conv, x.r = SimpleNamespace(ints=('rcx', 'rdx', 'r8', 'r9'), result=('rax',)), SimpleNamespace()
+        x.m = SimpleNamespace(types=[SimpleNamespace(flags=0), SimpleNamespace(flags=0x20)])
+        x.type_by_name, x.clobber, x.emit, x.look_into = lambda args: None, lambda: None, lambda e: e, lambda a, why: looked.append(a)
+        for a, i, slot in ((1, 1, const(2, 32)), (2, 0, const(2, 32)), (3, 1, const(0x5000, 32))):
+            given = dict(rcx=E('param', 0), rdx=E('klass', (), 64, False, Type('def', 'T', i)), r8=slot, r9=const(0))
+            x.get = given.get
+            self.assertEqual(x.helper(a).op, 'helper')
+        self.assertEqual(looked, [2, 3])
+
+
+class WholeNumbers(unittest.TestCase):
+    """A flag and the numbers behind it, copied from the second byte on."""
+    def copied(self, text):
+        x = object.__new__(x64.X64)
+        x.blocks = [Block(0)]
+        x.blocks[0].code = lines(text)
+        x.whole_numbers()
+        return [' '.join(c[2:]) for c in x.blocks[0].code]
+
+    def run_on(self, code, memory):
+        """What memory holds afterwards: every byte by its address."""
+        memory, regs = dict(memory), {}
+        for c in code:
+            op, (d, s) = c.split(' ', 1)[0], c.split(' ', 1)[1].split(', ')
+            n = {'movups': 16, 'movsd': 8, 'movss': 4}.get(op)
+            at = lambda t: (t.split('[')[1].split()[0], int(t.split('+ ')[1].rstrip(']'), 0))
+            if n and '[' in d:
+                r, o = at(d)
+                memory.update({(r, o + i): v for i, v in enumerate(regs[s][:n])})
+            elif n:
+                r, o = at(s)
+                regs[d] = [memory.get((r, o + i)) for i in range(n)]
+        return memory
+    TEXT = """movups xmm0, xmmword ptr [rdi + 0x11]
+        movups xmm1, xmmword ptr [rdi + 0x21]
+        movups xmmword ptr [rsp + 0x31], xmm0
+        movups xmmword ptr [rsp + 0x41], xmm1"""
+
+    def test_numbers_are_copied_as_a_whole_too(self):
+        code = self.copied(self.TEXT)
+        self.assertTrue(any(c.startswith('movsd') and '[rsp + 0x38]' in c for c in code))
+        self.assertTrue(any(c.startswith('movsd') and '[rsp + 0x40]' in c for c in code))        # half of it lies in each piece
+
+    def test_and_nothing_else_changes(self):
+        memory = {('rdi', i): i for i in range(0x60)}
+        self.assertEqual(self.run_on(self.copied(self.TEXT), memory), self.run_on([' '.join(c[2:]) for c in lines(self.TEXT)], memory))
+
+    def test_not_across_a_write_or_a_changed_register(self):
+        for between in ('mov byte ptr [rcx], 1', 'mov rdi, rbx', 'call 0x5000'):
+            rows = self.TEXT.split('\n')
+            code = self.copied('\n'.join([rows[0], rows[2], between, rows[1], rows[3]]))
+            self.assertFalse(any('[rsp + 0x40]' in c for c in code), between)
+
+    def test_copies_that_cut_nothing_stay_as_they_are(self):
+        text = 'movups xmm0, xmmword ptr [rdi + 0x10]\nmovups xmmword ptr [rsp + 0x20], xmm0'
+        self.assertEqual(self.copied(text), text.split('\n'))
+
+
+class PerThread(unittest.TestCase):
+    """Static fields that every thread has for itself."""
+    def test_the_function_that_finds_them(self):
+        r = object.__new__(lift.Runtime)
+        r.p, r.thunk = SimpleNamespace(l=SimpleNamespace(bytes=lambda a, n: a)), lambda a: a
+        for text, known in (('mov ecx, dword ptr [rcx + 0x114]\njmp 0x7000', True), ('mov edi, dword ptr [rdi + 0x114]\njmp 0x7000', True),
+                            ('mov ecx, dword ptr [rdx + 0x114]\njmp 0x7000', False), ('mov ecx, dword ptr [rcx + 0x114]\nret ', False)):
+            r.dis = lambda data, a, text=text: lines(text, a)
+            self.assertEqual(r.per_thread(0x9000), known, text)
+
+    def test_they_are_counted_from_a_place_of_their_own(self):
+        kinds = [SimpleNamespace(attrs=0x10, size=n) for n in (4, 8, 8, 4)]
+        x = object.__new__(Shapes)
+        x.w = 8
+        x.m = SimpleNamespace(types=[SimpleNamespace(fieldStart=0, fieldCount=4, container=0)], fields=[SimpleNamespace(type=k) for k in range(4)])
+        x.p = SimpleNamespace(type=lambda k: kinds[k], offsets=lambda i: {0: 0, 1: -2147483648, 2: 8, 3: -2147483640}, l=SimpleNamespace(windows=True))
+        x.put, x.measure, x.leaves = lambda t, args: t, lambda t: (t.size, t.size), lambda t: [(0, t.size, (), t)]
+        self.assertEqual([r[0] for r in x.statics(Type('inst', 'Row', 0, (Type('prim', 'int'),)))], [0, PER_THREAD, 8, PER_THREAD + 8])
+
+
 class Folded(unittest.TestCase):
     """Constructors that the compiler wrote into the method that calls them."""
     NAME, TEXT = ((5, 'Thing'),), Type('prim', 'string')
@@ -632,6 +787,17 @@ class Attributes(unittest.TestCase):
 
     def value(self, v, kind, lists=None):
         return self.values().value(v, kind, lists or {})[1]
+
+    def test_a_getter_the_build_left_out(self):
+        """[A(X = 1)] needs one to compile; other classes keep what they have."""
+        import assembly
+        row = lambda **k: SimpleNamespace(**k)
+        x = object.__new__(assembly.Assembly)
+        x.m = row(types=[row(propertyStart=0, propertyCount=3, methodStart=0, parent=1), row(parent=-1), row(propertyStart=0, propertyCount=3, methodStart=0, parent=-1)], string=lambda n: n,
+                  properties=[row(name='X', get=-1, set=0), row(name='Y', get=1, set=2), row(name='Z', get=-1, set=3)], methods=[row(flags=f, parameterCount=1) for f in (6, 6, 6, 1)])
+        x.p = row(full=['My', 'System.Attribute', 'Plain'], type=lambda t: Type('def', '', t))
+        self.assertEqual(x.trimmed(0), [('get', 0)])
+        self.assertEqual(x.trimmed(2), [])
 
     def test_numbers(self):
         self.assertEqual(self.value(const(0x40a00000, 32), self.KINDS['float']), 5.0)
@@ -830,6 +996,104 @@ class Ending(unittest.TestCase):
 
     def test_a_loop_with_its_way_out_is_fine(self):
         self.method(lambda head, out: ('if', const(1, 1), head, out)).still_ends()
+
+
+class Lambdas(unittest.TestCase):
+    """x = cache; if (x == null) x = cache = new ...: a decompiler only knows a lambda in just these instructions."""
+    def lifted(self, terms, entry=1):
+        b = {n: Block(n) for n in terms}
+        for n, q in b.items():
+            q.index, t = n, terms[n]
+            q.term = tuple(b[x] if isinstance(x, int) else x for x in t)
+        w = object.__new__(il.Writer)
+        w.blocks, w.phis, w.home, w.uses = list(b.values()), {}, {}, {}
+        w.type_for = lambda e: 'T'
+        w.x = SimpleNamespace(phis=[], trys=[], targets=lambda n: [q for q in n.term if isinstance(q, Block)])
+        return w, b
+
+    def merge(self, w, block, *args):
+        e = E('phi', {'args': list(args)}, 64)
+        e.block = block
+        w.x.phis.append(e)
+        w.phis.setdefault(block.index, []).append(e)
+        w.home[id(e)] = len(w.home)
+        return e
+
+    def value(self, w, block, op='load', uses=2):
+        v = E(op, (), 64)
+        v.block = block
+        block.stmts.append(v)
+        w.home[id(v)], w.uses[id(v)] = len(w.home), uses
+        return v
+
+    def cached(self, between=1):
+        """1 loads and asks, 2 makes a new one, 3 uses what there is."""
+        w, b = self.lifted({1: ('if', None, 2, 3), 2: ('jump', 3), 3: ('return', None)})
+        v = self.value(w, b[1])
+        new = self.value(w, b[2], 'newobj')
+        b[1].term = ('if', E('cmp', ('eq', v, const(0, 64)), 1), b[2], b[3])
+        return w, b, v, new, self.merge(w, b[3], (b[1], v), (b[2], new))
+
+    def test_a_cached_object_and_a_new_one_share_a_variable(self):
+        w, b, v, new, e = self.cached()
+        w.share()
+        self.assertEqual(w.home[id(v)], w.home[id(e)])
+        self.assertNotEqual(w.home[id(new)], w.home[id(e)])
+
+    def test_not_where_the_old_value_is_still_needed(self):
+        for where in 'statement', 'merge', 'merge between':
+            w, b, v, new, e = self.cached()
+            if where == 'statement':
+                b[2].stmts.append(E('store', (e, v)))
+            elif where == 'merge':
+                self.merge(w, b[3], (b[1], const(0, 64)), (b[2], e))
+            else:
+                self.merge(w, b[2], (b[1], e))
+            w.share()
+            self.assertNotEqual(w.home[id(v)], w.home[id(e)], where)
+
+    def test_not_where_the_other_way_can_be_entered_from_elsewhere(self):
+        w, b, v, new, e = self.cached()
+        b[4] = Block(4)
+        b[4].index, b[4].term = 4, ('jump', b[2])
+        w.blocks.append(b[4])
+        w.share()
+        self.assertNotEqual(w.home[id(v)], w.home[id(e)])
+
+    def test_a_block_that_only_passes_values_on(self):
+        """1 and 2 end in 3, which only merges, and 3 and 4 in 5."""
+        def make():
+            w, b = self.lifted({0: ('if', None, 1, 6), 6: ('if', None, 2, 4), 1: ('jump', 3), 2: ('jump', 3), 3: ('jump', 5), 4: ('jump', 5), 5: ('return', None)})
+            x, y, z = (const(n, 32) for n in (1, 2, 3))
+            inner = self.merge(w, b[3], (b[1], x), (b[2], y))
+            return w, b, (x, y, z), inner, self.merge(w, b[5], (b[3], inner), (b[4], z))
+        w, b, (x, y, z), inner, outer = make()
+        w.pass_through()
+        self.assertEqual({q.index: v.a for q, v in outer.a['args']}, {1: 1, 2: 2, 4: 3})
+        self.assertEqual([b[1].term[1], b[2].term[1], b[3] in w.blocks], [b[5], b[5], False])
+        w, b, _, inner, outer = make()                                    # it does something of its own
+        b[3].stmts.append(E('store', ()))
+        w.pass_through()
+        self.assertEqual(len(outer.a['args']), 2)
+        w, b, _, inner, outer = make()                                    # what goes on is made of the merged value
+        outer.a['args'][0] = (b[3], E('add', (inner, const(1, 32)), 32))
+        w.parts = lambda v: v.a if isinstance(v.a, tuple) else ()
+        w.pass_through()
+        self.assertEqual(len(outer.a['args']), 2)
+
+    def test_an_object_that_stays_on_the_stack(self):
+        def run(kinds, *codes):
+            w = object.__new__(il.Writer)
+            w.items, w.locals, w.s = [], [SimpleNamespace(kind=k) for k in kinds], SimpleNamespace(reference=lambda t: t.kind != 'number')
+            for c in codes:
+                w.mark(1) if c == 'mark' else w.op(*c) if isinstance(c, tuple) else w.op(c)
+            w.straight()
+            return [it[1] if it[0] == 'mark' else it[1][0] for it in w.items]
+        self.assertEqual(run(['def'], 0x14, 0x0a, 0x06, 0x2a), [0x14, 0x2a])
+        self.assertEqual(run(['x'] * 4 + ['def'], 0x14, (0x13, b'\x04'), (0x11, b'\x04'), 0x2a), [0x14, 0x2a])
+        for kinds, codes in ((['number'], (0x22, 0x0a, 0x06)), (['var'], (0x14, 0x0a, 0x06)),      # a float is rounded when it is stored
+                             (['def'], (0x14, 0x0a, 0x06, 0x06)), (['def'], (0x14, 0x0a, 'mark', 0x06)), (['def'], (0x14, 0x0a, 0x06, (0x12, b'\x00')))):
+            self.assertEqual(run(kinds, *codes), [c[0] if isinstance(c, tuple) else 1 if c == 'mark' else c for c in codes])
 
 
 class HiddenBesideOpen(unittest.TestCase):

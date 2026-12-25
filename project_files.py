@@ -68,11 +68,11 @@ def script(guid, order=0):
     return HEAD.format(guid) + f'MonoImporter:\n  externalObjects: {{}}\n  serializedVersion: 2\n  defaultReferences: []\n  executionOrder: {order}\n  icon: {{instanceID: 0}}\n' + TAIL
 
 
-def library(guid, orders=None):
-    """A managed DLL for every platform. `orders`: {full class name: execution order}."""
+def library(guid, orders=None, apart=False):
+    """A managed DLL for every platform. `orders`: {full class name: execution order}; apart: only what names it sees its classes (Auto Referenced off)."""
     o = '  executionOrder:\n' + ''.join(f'    {k}: {v}\n' for k, v in sorted(orders.items())) if orders else '  executionOrder: {}\n'
     return HEAD.format(guid) + 'PluginImporter:\n  externalObjects: {}\n  serializedVersion: 2\n  iconMap: {}\n' + o + \
-        '  defineConstraints: []\n  isPreloaded: 0\n  isOverridable: 0\n  isExplicitlyReferenced: 0\n  validateReferences: 0\n  platformData:\n' \
+        '  defineConstraints: []\n  isPreloaded: 0\n  isOverridable: 0\n  isExplicitlyReferenced: ' + str(int(apart)) + '\n  validateReferences: 0\n  platformData:\n' \
         '  - first:\n      Any: \n    second:\n      enabled: 1\n      settings: {}\n' \
         '  - first:\n      Editor: Editor\n    second:\n      enabled: 1\n      settings:\n        DefaultValueInitialized: true\n' + TAIL
 

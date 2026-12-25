@@ -1,7 +1,7 @@
 """Checks that need no game: python -m unittest discover tests
 
 Everything here is made up on the spot. Tests that need ffmpeg are skipped without it."""
-import collections, io, json, random, re, shutil, struct, subprocess, sys, tarfile, tempfile, unittest, zlib
+import collections, io, json, random, re, shutil, struct, subprocess, sys, tarfile, tempfile, unittest, unittest.mock, zlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -489,6 +489,128 @@ class Assemblies(unittest.TestCase):
         self.assertEqual(pv.best({'versions': {'1.2.0': {'unity': '2020.3'}, '1.10.0': {'unity': '2020.3'}, '2.0.0-pre.1': {'unity': '2020.3'}, '3.0.0-pre.1': {'unity': '2021.1'}, '0.1.0': {}}}),
                          {'2017.1': '0.1.0', '2020.3': '1.10.0', '2021.1': '3.0.0-pre.1'})
         self.assertEqual(pv.choose({'2020.3': '1.10.0', '2021.1': '3.0.0-pre.1'}, '2022.1.0f1'), '1.10.0')
+
+
+def dll(*types):
+    """The metadata of a DLL with these types: (namespace, name, visibility)."""
+    text, at = b'\0', {}
+    for w in {w for ns, n, _ in types for w in (ns, n)} - {''}:
+        at[w] = len(text)
+        text += w.encode() + b'\0'
+    at[''] = 0
+    rows = struct.pack('<IBBBBQQ', 0, 2, 0, 0, 1, 1 << 0 | 1 << 2, 0) + struct.pack('<2I', 1, len(types)) + bytes(10)
+    rows += b''.join(struct.pack('<I5H', seen, at[n], at[ns], 0, 1, 1) for ns, n, seen in types)
+    head = b'BSJB' + struct.pack('<HHI', 1, 1, 0) + struct.pack('<I', 4) + b'v4\0\0' + struct.pack('<HH', 0, 2)
+    start = len(head) + 8 + 4 + 8 + 12
+    head += struct.pack('<II', start, len(rows)) + b'#~\0\0' + struct.pack('<II', start + len(rows), len(text)) + b'#Strings\0\0\0\0'
+    return b'MZ' + head + rows + text
+
+
+class SameNames(unittest.TestCase):
+    """The game's classes and those of C#, Unity and packages in one project."""
+    GAME = dll(('', '<Module>', 0), ('', 'Console', 1), ('', 'Menu', 1), ('', 'Random', 0), ('', 'Debug', 2), ('Mine', 'Input', 1))
+    ENGINE = dll(('UnityEngine', 'Random', 1), ('UnityEngine', 'Debug', 1), ('UnityEngine', 'Input', 1), ('System', 'Console', 1))
+
+    def test_types_are_read(self):
+        import dll_types
+        self.assertEqual(dll_types.types(self.GAME), [('', '<Module>', False, False), ('', 'Console', True, False), ('', 'Menu', True, False), ('', 'Random', False, False),
+                                                      ('', 'Debug', True, True), ('Mine', 'Input', True, False)])
+        self.assertEqual(dll_types.types(b'MZ no metadata'), [])
+        self.assertEqual(dll_types.types(self.GAME[:120]), [])
+
+    def hidden(self, fate, **more):
+        import scripts
+        with tempfile.TemporaryDirectory() as d:
+            for a, data in {'Game': self.GAME, 'UnityEngine.CoreModule': self.ENGINE, **more}.items():
+                (Path(d) / f'{a}.dll').write_bytes(data)
+            x = scripts.Scripts(Path(d), None, [], None, log=lambda *a: None)
+            x.nearest, x.fate = None, {'UnityEngine.CoreModule': 'engine', **fate}
+            return x.hidden(), x.why
+
+    def test_a_dll_whose_class_hides_another_is_not_referenced_by_itself(self):
+        got, why = self.hidden({'Game': 'library'})
+        self.assertEqual(got, {'Game': ['Console']})                 # not the one in a namespace, inside another class or not public
+        self.assertIn('Console', why['Game'])
+        self.assertEqual(self.hidden({'Game': 'source'})[0], {})
+
+    def test_it_stays_referenced_where_code_needs_it(self):
+        got, why = self.hidden({'Game': 'library', 'User': 'source'}, User=b'\0Game\0')
+        self.assertEqual(got, {})
+        self.assertIn('can hide', why['Game'])
+
+    def test_a_copy_where_links_are_not_allowed(self):
+        import scripts
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch('os.symlink', side_effect=OSError(1314, 'A required privilege is not held by the client')):
+            (Path(d) / 'a').write_bytes(b'x')
+            scripts.link(Path(d) / 'a', Path(d) / 'b')
+            self.assertEqual((Path(d) / 'b').read_bytes(), b'x')
+
+    def test_not_all_that_is_named_like_the_engine_is_part_of_it(self):
+        import scripts
+        with tempfile.TemporaryDirectory() as d:
+            names = 'UnityEngine', 'UnityEngine.CoreModule', 'UnityEngine.NewerThanThisModule', 'UnityEngine.Advertisements', 'Game'
+            for n in names:
+                (Path(d) / f'{n}.dll').write_bytes(b'')
+            x = scripts.Scripts(Path(d), None, [], None)
+            x.version = '2022.3.1f1'
+            x.sort_out()
+            shutil.rmtree(x.work)
+            self.assertEqual([x.fate[n] for n in names], ['engine', 'engine', 'engine', 'own', 'own'])
+
+    def test_pairs_made_with_an_initializer(self):
+        import scripts
+        made = '\n\t{\n\t\tItem1 = 1'
+        for x, want in (('int, float', 'int, float'), ('int a, Dictionary<int, string> b', 'int, Dictionary<int, string>'), ('(int, int) a, T[] b', '(int, int), T[]')):
+            self.assertEqual(scripts.tuples(f'x = new({x}){made}'), f'x = new global::System.ValueTuple<{want}>{made}')
+        for same in ('x = new(1, 2);', 'x = new (int, int)[3];', 'x = new(a, b)\n{\n\tName = 1'):
+            self.assertEqual(scripts.tuples(same), same)
+
+    def test_what_a_constructor_does_before_the_other_one(self):
+        import scripts
+        for t, want in (('a, f(b, c), "x, y", new D<int, F<G>>(1, 2)', ['a', 'f(b, c)', '"x, y"', 'new D<int, F<G>>(1, 2)']), ('a < b, c', ['a < b', 'c']), ('D<int, F> a, (int, int) b', ['D<int, F> a', '(int, int) b']),
+                        ('(C x) => x.y, 2', ['(C x) => x.y', '2']), ('', [])):
+            self.assertEqual(scripts.pieces(t), want)
+        text = '\tpublic A(int x, string s = null)\n\t{\n\t\tList<int> list = new List<int>();\n\t\tlist.Add(x);\n\t\tbase._002Ector(K.A, list);\n\t\tb = 1;\n\t}\n'
+        got = scripts.before_base(text)
+        self.assertIn('\tpublic A(int x, string s = null)\n\t\t: base(K.A, BeforeConstructor1(x, s))\n\t{\n\t\tb = 1;\n\t}\n', got)
+        self.assertIn('\tprivate static List<int> BeforeConstructor1(int x, string s)\n\t{\n\t\tList<int> list = new List<int>();\n\t\tlist.Add(x);\n\t\treturn list;\n\t}\n', got)
+        got = scripts.before_base(text.replace('b = 1', 'b = list'))      # used again afterwards
+        self.assertIn(': base((BeforeConstructor1(x, s, out List<int> list), K.A).Item2, list)', got)
+        self.assertIn('private static bool BeforeConstructor1(int x, string s, out List<int> list_out)', got)
+        self.assertIn('\t\tlist_out = list;\n\t\treturn true;\n', got)
+        for other in (text.replace('int x', 'ref int x'), text.replace('K.A, list', '')):
+            self.assertEqual(scripts.before_base(other), other)
+
+    def test_an_event_the_compiler_wrote(self):
+        import scripts
+        event = 'class A\n{{\n{}\tpublic event Action<int> Hit\n\t{{\n\t\t[CompilerGenerated]\n\t\tadd\n\t\t{{\n\t\t\tx();\n\t\t}}\n\t\tremove\n\t\t{{\n\t\t}}\n\t}}\n{}}}\n'
+        field = '\t[CompilerGenerated]\n\tinternal Action<int> Hit;\n\n'
+        self.assertEqual(scripts.events(event.format(field, '')), 'class A\n{\n\tpublic event Action<int> Hit;\n}\n')
+        self.assertEqual(scripts.events(event.format('', '\n' + field + '\tint b;\n')), 'class A\n{\n\tpublic event Action<int> Hit;\n\n\tint b;\n}\n')
+        private = event.replace('\t\tremove', '\t\t[CompilerGenerated]\n\t\tremove').replace('x();', 'x(m_Hit);')
+        field = '\t[CompilerGenerated]\n\tprivate Action<int> m_Hit;\n\n'
+        self.assertEqual(scripts.events(private.format(field, '\n\tint a = m_Hit.b;\n')), 'class A\n{\n\tpublic event Action<int> Hit;\n\n\tint a = Hit.b;\n}\n')
+        both = private.format(field, '').replace('\n}\n', '\n\n') + private.format(field, '').replace('Hit', 'Miss').split('{\n', 1)[1]
+        self.assertEqual(scripts.events(both), 'class A\n{\n\tpublic event Action<int> Hit;\n\n\tpublic event Action<int> Miss;\n}\n')
+        for own in (private.format(field.replace('\t[CompilerGenerated]\n', ''), ''), event.format(field, '')):        # somebody wrote those by hand
+            self.assertEqual(scripts.events(own), own)
+        for other in (event.format('', ''), event.format('\tinternal Action Hit;\n', '')):          # one with code of its own
+            self.assertEqual(scripts.events(other), other)
+
+    def test_a_late_call_of_a_harmless_constructor_goes(self):
+        import scripts
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'Game.dll').write_bytes(dll(('Mine', 'Plain', 1), ('Mine', 'Twice', 1), ('Other', 'Twice', 1), ('Mine', 'Busy', 1)))
+            x = scripts.Scripts(Path(d), None, [], None)
+            x.inert = {'Mine.Plain', 'Mine.Twice'}
+            says = lambda c: f"'{c}' does not contain a definition for '_002Ector'"
+            self.assertEqual([x.harmless(says(c)) for c in ('Plain', 'Plain<int>', 'Twice', 'Busy')], [True, True, False, False])
+            f = Path(d) / 'A.cs'
+            f.write_text('a = 1;\nbase._002Ector();\n')
+            self.assertTrue(x.repair([(str(f), 2, 'CS0117', says('Plain'))]))
+            self.assertEqual(f.read_text(), 'a = 1;\n\n')
+            f.write_text('a = 1;\nbase._002Ector();\n')
+            self.assertFalse(x.repair([(str(f), 2, 'CS0117', says('Busy'))]))
 
 
 class Clashes(unittest.TestCase):

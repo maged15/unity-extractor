@@ -19,6 +19,9 @@ class NoWay(Unknown):
     """A loop that is entered at more than one place."""
 
 
+PER_THREAD = -1 << 31                  # static fields that every thread has for itself are counted from here
+
+
 class TooLong(Unknown):
     pass
 
@@ -232,15 +235,19 @@ class Shapes:
             t = Type('def', FULL[t.name], self.p.find[FULL[t.name]], value=t.name not in ('string', 'object'))
         d = self.m.types[t.index]
         at = self.p.offsets(t.index)
-        out, end = [], 0
+        out, end, own = [], 0, PER_THREAD
         for f in range(d.fieldStart, d.fieldStart + d.fieldCount):
             x = self.p.type(self.m.fields[f].type)
             if x.attrs & 0x10 and not x.attrs & 0x40:
                 if t.kind == 'inst':                                 # laid out when the type is first used, one after the other
                     x = self.put(x, t.args)
                     size, align = self.measure(x)
-                    end = -(-end // align) * align
-                    at, end = {**at, f: end}, end + size
+                    if at.get(f, 0) < 0:
+                        own = -(-own // align) * align
+                        at, own = {**at, f: own}, own + size
+                    else:
+                        end = -(-end // align) * align
+                        at, end = {**at, f: end}, end + size
                 out += [(at.get(f, 0) + a, n, ((f, t), *path), y) for a, n, path, y in self.leaves(x)]
         return out
 
