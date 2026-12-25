@@ -650,6 +650,78 @@ class InOrder(unittest.TestCase):
         self.assertEqual((x.reached, c.term[0], c.term[1].index), ({0, 1, 3}, 'jump', 1))
 
 
+class OwnPlaces(unittest.TestCase):
+    """A place on the stack that one variable leaves to another."""
+    def machine(self, ways, handlers=()):
+        x, rows = object.__new__(x64.X64), {n: Block(n) for n in ways}
+        for n, (text, to) in ways.items():
+            rows[n].code, rows[n].next = lines(text.replace('; ', '\n')), [rows[k] for k in to]
+        x.blocks, x.trys = [rows[n] for n in ways], [SimpleNamespace(hand=rows[h], body=[rows[b] for b in body]) for h, body in handlers]
+        for t in x.trys:
+            for b in t.body:
+                b.next.append(t.hand)
+        x.p, x.r = SimpleNamespace(at_code={}, l=SimpleNamespace(windows=True)), SimpleNamespace(what=lambda a: 'raise' if a == 0x99 else None, ends_here=lambda a: False, code=lambda a: [])
+        x.types, x.static, x.about, x.back = [], False, False, None
+        x.conv = SimpleNamespace(arguments=lambda *a: [[[(0, 0, ('r', 'rcx'))]]])
+        return x, rows
+
+    def test_frames(self):
+        x, b = self.machine({1: ('push rbx; sub rsp, 0x40; lea rbp, [rsp + 0x10]; mov rax, qword ptr [rbp + 8]', [2]), 2: ('call 0x5', [3]), 9: ('', [4]),
+                             4: ('push rbp; mov rbp, rdx; mov qword ptr [rbp + 0x30], rax; pop rbp; ret', [3]), 3: ('mov rcx, qword ptr [rsp + 0x30]', [])}, [(9, [2])])
+        f = x.frames()
+        self.assertEqual((f[b[1]][-1], f[b[3]][0]), ((-72, -56), (-72, -56)))
+        self.assertEqual(x.spot('[rbp + 0x30]', f[b[4]][2]), x.spot('[rsp + 0x30]', f[b[3]][0]))         # the same place, seen from both functions
+
+    def waits(self, before='nop', behind='test rcx, rcx'):
+        x, b = self.machine({1: (f'sub rsp, 0x40; lea rcx, [rsp + 0x30]; call 0x5; {before}', [2]), 2: ('mov qword ptr [rsp + 0x30], 0; lea rax, [rsp + 0x60]; mov qword ptr [rsp + 0x38], rax', [5]), 5: ('call 0x5', [3]),
+                             9: ('', [4]), 4: ('push rbp; mov rbp, rdx; mov rax, qword ptr [rbp + 0x20]; mov rcx, qword ptr [rax]; mov qword ptr [rbp + 0x30], rcx; pop rbp; ret', [3]),
+                             3: (f'lea rcx, [rsp + 0x38]; call 0x6; mov rcx, qword ptr [rsp + 0x30]; {behind}', [])}, [(9, [5])])
+        x.this_aside()
+        return {n: '; '.join(c[3] for c in q.code) for n, q in b.items()}
+
+    def test_an_exception_that_waits(self):
+        got = self.waits()
+        self.assertIn('[rsp + 0x30]', got[1])                                                       # the other variable stays
+        self.assertNotIn('[rsp + 0x3', got[2] + got[3])
+        self.assertNotIn('[rbp + 0x30]', got[4])
+
+    def test_what_is_no_exception_stays(self):
+        got = self.waits(behind='mov rdx, rcx')
+        self.assertIn('[rsp + 0x30]', got[2])
+        self.assertIn('[rbp + 0x30]', got[4])
+
+    def kept(self, between, handlers=()):
+        x, b = self.machine({1: (f'sub rsp, 0x40; mov qword ptr [rsp + 0x30], rcx; call 0x5; mov rax, qword ptr [rsp + 0x30]; {between}; ret', [])}, handlers)
+        x.this_aside()
+        return '; '.join(c[3] for c in b[1].code)
+
+    def test_this_and_another_variable(self):
+        self.assertIn('rax, qword ptr [rsp - ', self.kept('lea rcx, [rsp + 0x30]; call 0x5; mov rdx, qword ptr [rsp + 0x30]'))
+        self.assertIn('rax, qword ptr [rsp - ', self.kept('mov qword ptr [rsp + rcx*8 + 0x20], rax'))              # a table that covers the place
+        self.assertNotIn('[rsp - ', self.kept('mov qword ptr [rsp + rcx*8 + 0x38], rax'))                          # one that lies behind it
+
+    def test_a_frame_pointer_names_the_same_place(self):
+        x, b = self.machine({1: ('sub rsp, 0x40; lea rbp, [rsp + 0x10]; mov qword ptr [rsp + 0x30], rcx', [2]), 2: ('mov qword ptr [rbp + 0x20], rdx; mov rax, qword ptr [rsp + 0x30]', [])})
+        x.this_aside()
+        self.assertEqual(b[2].code[-1][3], 'rax, qword ptr [rsp + 0x30]')
+
+    def aligned(self, load, store, between='nop'):
+        x, b = self.machine({1: (f'{load}; {between}; {store}; ret', [])})
+        x.whole_again()
+        return [c[3] for c in b[1].code]
+    LOAD = 'movsd xmm0, qword ptr [rax + 1]; mov ecx, dword ptr [rax + 9]; movzx edx, word ptr [rax + 0xd]; movzx r8d, byte ptr [rax + 0xf]'
+    STORE = 'movsd qword ptr [rsp + 0x31], xmm0; mov dword ptr [rsp + 0x39], ecx; mov word ptr [rsp + 0x3d], dx; mov byte ptr [rsp + 0x3f], r8b'
+
+    def test_a_flag_and_its_number(self):
+        got = self.aligned(self.LOAD, self.STORE)
+        self.assertEqual(got[:4], ['xmm0, qword ptr [rax + 0x8]', 'ecx, dword ptr [rax + 0x4]', 'edx, word ptr [rax + 0x2]', 'r8d, byte ptr [rax + 0x1]'])
+        self.assertEqual(got[5:9], ['qword ptr [rsp + 0x38], xmm0', 'dword ptr [rsp + 0x34], ecx', 'word ptr [rsp + 0x32], dx', 'byte ptr [rsp + 0x31], r8b'])
+
+    def test_a_piece_that_is_used_or_changed(self):
+        for between in ('add ecx, 1', 'mov esi, ecx; test esi, esi; cmp ecx, 5', 'mov cx, 7'):
+            self.assertIn('xmm0, qword ptr [rax + 1]', self.aligned(self.LOAD, self.STORE, between), between)
+
+
 class WholeNumbers(unittest.TestCase):
     """A flag and the numbers behind it, copied from the second byte on."""
     def copied(self, text):

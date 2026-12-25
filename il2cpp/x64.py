@@ -2128,16 +2128,18 @@ class X64(Lifter):
     do_punpckhqdq = do_unpckhpd
 
     def do_psrldq(self, d, n):
-        x, n = self.lanes(d), int(n, 0)
-        if n % 4:
-            raise Unknown('a vector shifted by odd bytes')
-        self.set_lanes(d, [*x, *[const(0, 32)] * 4][n // 4:][:4] if n < 16 else [const(0, 32)] * 4)
+        x, n = [*self.lanes(d), *[const(0, 32)] * 5], int(n, 0)
+        k = 8 * (n % 4)
+        if n < 16 and k:
+            return self.set_lanes(d, [binary('or', binary('shr', as_int(x[i]), const(k, 8)), binary('shl', as_int(x[i + 1]), const(32 - k, 8))) for i in range(n // 4, n // 4 + 4)])
+        self.set_lanes(d, x[n // 4:][:4] if n < 16 else [const(0, 32)] * 4)
 
     def do_pslldq(self, d, n):
-        x, n = self.lanes(d), int(n, 0)
-        if n % 4:
-            raise Unknown('a vector shifted by odd bytes')
-        self.set_lanes(d, [*[const(0, 32)] * (n // 4), *x][:4] if n < 16 else [const(0, 32)] * 4)
+        x, n = [*[const(0, 32)] * 5, *self.lanes(d)], int(n, 0)
+        k = 8 * (n % 4)
+        if n < 16 and k:
+            return self.set_lanes(d, [binary('or', binary('shl', as_int(x[i]), const(k, 8)), binary('shr', as_int(x[i - 1]), const(32 - k, 8))) for i in range(5 - n // 4, 9 - n // 4)])
+        self.set_lanes(d, x[5 - n // 4:][:4] if n < 16 else [const(0, 32)] * 4)
 
     def do_shufps(self, d, s, n):
         x, y, n = self.lanes(d), self.lanes(s), int(n, 0)

@@ -106,9 +106,42 @@ class Writer:
         return self.asm.token(t)
 
     # ---- which values are needed ---------------------------------------------------------------
+    def awaited(self):
+        """`await` on a task ends with a check that the C++ compiler builds in: did it fail, and if so, which error to raise. GetResult does all of that."""
+        for b in self.blocks:
+            c = real(b.term[1]) if b.term and b.term[0] == 'if' else None
+            if c is None or c.op != 'cmp' or c.a[0] not in ('eq', 'ne') or not isc(real(c.a[2]), 0x1000000):
+                continue
+            v, failed = real(c.a[1]), b.term[2 + (c.a[0] == 'eq')]
+            if v.op != 'and' or not isc(real(v.a[1]), 0x11000000) or real(v.a[0]).op != 'load' or not failed.stmts or failed.stmts[0].op != 'call':
+                continue
+            task, k = real(real(v.a[0]).a[1]), failed.stmts[0].a[0]
+            if self.m.string(self.m.methods[k].name) == 'HandleNonSuccessAndDebuggerNotification' and real(failed.stmts[0].a[3][0]) is task and all(q.op != 'phi' for q in failed.stmts):
+                b.term = ('jump', failed)
+                self.x.awaits = {*getattr(self.x, 'awaits', ()), id(failed.stmts[0])}
+
+    def await_ended(self, e):
+        """task.GetAwaiter().GetResult()"""
+        done, start = (self.library(n, w) for n, w in (('System.Runtime.CompilerServices.TaskAwaiter', 'GetResult'), ('System.Threading.Tasks.Task', 'GetAwaiter')))
+        owner = Type('def', 'System.Runtime.CompilerServices.TaskAwaiter', self.p.find['System.Runtime.CompilerServices.TaskAwaiter'], value=True)
+        self.push(e.a[3][0])
+        self.token(0x6f, self.asm.method_token(start))
+        n = self.local(owner)
+        self.stloc(n)
+        self.ldloca(n)
+        self.token(0x28, self.asm.method_token(done))
+
+    def library(self, name, method):
+        i = self.p.find.get(name)
+        k = next((k for k in self.x.methods_of(Type('def', name, i)) if self.m.string(self.m.methods[k].name) == method and self.m.methods[k].flags & 7 == 6), None) if i is not None else None
+        if k is None:
+            raise Unknown(f'{name}.{method}, which this build does not have')
+        return k
+
     def plan(self):
         x = self.x
         self.blocks = [b for b in x.blocks if b.index in x.reached]
+        self.awaited()
         self.demands()
         self.narrow()
         self.rewrite()
@@ -794,11 +827,11 @@ class Writer:
                     return k
         raise Unknown(f'the hidden field {owner.name}.{name}')
 
-    def setter(self, f, owner):
+    def setter(self, f, owner, static=False):
         """A public method that does nothing but set a field."""
         for k in self.x.methods_of(owner):
             d = self.m.methods[k]
-            if (d.flags & 7 == 6 or d.flags & 7 in (4, 5) and self.descends(owner.index)) and d.parameterCount == 1 and not d.flags & 0x10 and self.rec.sets_field(k, f):
+            if (d.flags & 7 == 6 or d.flags & 7 in (4, 5) and self.descends(owner.index)) and d.parameterCount == 1 and bool(d.flags & 0x10) == static and self.rec.sets_field(k, f):
                 return k
         return None
 
@@ -919,6 +952,10 @@ class Writer:
                     return self.token(0x28, self.asm.method_token(k, None, owner.args))
             if owner.name == 'Unity.Collections.NativeArray`1' and self.m.string(self.m.fields[f].name) == 'm_Buffer' and not static and not address:
                 return self.buffer(owner)
+            if owner.name == 'System.Runtime.CompilerServices.TaskAwaiter' and self.m.string(self.m.fields[f].name) == 'm_task' and not address:      # all there is in it
+                t = self.x.type_of_path(owner, ((f, owner),))
+                self.token(0x28, self.asm.method_token(self.library('Unity.Collections.LowLevel.Unsafe.UnsafeUtility', 'As'), None, (owner, t)))
+                return self.op(0x50)
             try:
                 k = self.getter(f, owner, static)
             except Unknown:
@@ -1017,8 +1054,11 @@ class Writer:
         if path:
             f, owner = path[-1]
             if hidden:
-                if kind != 'statics':
+                if kind != 'statics' or len(path) > 1:
                     return self.set_property(f, owner)
+                k = self.setter(f, owner, True)
+                if k is not None:
+                    return self.token(0x28, self.asm.method_token(k, owner))
                 raise Unknown(f'a write to the hidden field {owner.name}.{self.m.string(self.m.fields[f].name)}')
             self.token(0x80 if kind == 'statics' and len(path) == 1 else 0x7d, self.asm.field_token(f, owner))
         elif kind == 'elem':
@@ -1694,6 +1734,8 @@ class Writer:
             return self.write_store(e)
         elif op == 'call':
             k, owner, own, args, virtual = a
+            if id(e) in getattr(self.x, 'awaits', ()):
+                return self.await_ended(e)
             d = self.m.methods[k]
             _, ts, back = self.x.signature(k, owner.args, own)
             stand = STAND_INS.get((owner.name, self.m.string(d.name))) if d.flags & 7 != 6 else None
@@ -2775,6 +2817,10 @@ class Recovery:
         except Unknown:
             return False
         rows = [q for q in x.blocks[0].stmts if q.op != 'load'] if len(x.reached) == 1 else ()
+        if d.flags & 0x10:                                                      # with a jump over what sets the class up
+            some = [b for b in x.blocks if b.index in x.reached]
+            rows = [q for b in some for q in b.stmts if q.op != 'load'] if not x.trys and all(b.term and b.term[0] in ('jump', 'return') for b in some) else ()
+            return len(rows) == 1 and rows[0].op == 'store' and rows[0].a[0] == 'statics' and [p[0] for p in rows[0].a[3]] == [f] and real(rows[0].a[4]).op == 'param' and real(rows[0].a[4]).a == 0
         return len(rows) == 1 and rows[0].op == 'store' and rows[0].a[0] in ('obj', 'ref') and real(rows[0].a[1]).op == 'param' and real(rows[0].a[1]).a == 0 and [p[0] for p in rows[0].a[3]] == [f] and real(rows[0].a[4]).op == 'param' and real(rows[0].a[4]).a == 1
 
     def ignores(self, k, i):
