@@ -71,7 +71,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   past the `finally` or `catch` around it. A `finally` in a loop that is nothing but a `try` block ran once instead of on every
   round.
 - Il2Cpp: one read after a choice between two places (`a ? X.first : Y.second`), arithmetic with pointers in unsafe code,
-  numbers that are put together from two halves, and arguments that the called method ignores come back.
+  numbers that are put together from two halves, divisions of `long` and `ulong` by a constant, and arguments that the called
+  method ignores come back.
 - Il2Cpp: virtual calls of generic methods, tables of numbers and strings, `async` state machines that are started from
   shared code, and helpers of C++ libraries come back in many more methods.
 - Il2Cpp: a clean-up loop without an end made the tool hang, `0.0` and `-0.0` counted as the same when copies of code were

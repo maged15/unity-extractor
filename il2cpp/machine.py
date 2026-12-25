@@ -359,6 +359,48 @@ def division(x, y):
     return None
 
 
+def divisor_of_long(m, n, signed, bits=64):
+    """d when multiplying by m and dropping n bits divides every number of so many bits by d (for a negative one, once 1 is added)."""
+    for d in range((1 << n) // m, (1 << n) // m + 2) if m > 0 else ():
+        rest = m * d - (1 << n)
+        most = (1 << n - 63) - (signed < 0 and (1 << 63) % d == d - 1) if signed else 1 << n - bits    # by -d the smallest number counts too, one further out
+        if 1 < d < 1 << 63 and (signed and 1 or 0) <= rest <= most:
+            return d
+    return None
+
+
+def factor(e, op):
+    """(a, M) of the upper half of a product of two 64-bit numbers, one of them a constant."""
+    e = real(e)
+    if e.op == op:
+        for a, m in (e.a, e.a[::-1]):
+            if isc(real(m)):
+                return real(a), real(m).a & MASK[64]
+    return None, 0
+
+
+def long_division(x, y):
+    """x + y as a signed division of a 64-bit number by a constant, if that is what they are."""
+    for p, q in ((x, y), (y, x)):
+        q, n, top = real(q), 64, real(p)
+        if q.op != 'shr' or not isc(real(q.a[1]), 63):
+            continue
+        if top.op == 'sar' and isc(real(top.a[1])):
+            n, top = n + real(top.a[1]).a, real(top.a[0])
+        a, m = factor(top, 'smulh')
+        m = SIGN(m, 64)
+        for u, v in (top.a, top.a[::-1]) if a is None and top.op == 'add' else (top.a,) if a is None and top.op == 'sub' else ():
+            a, m = factor(u, 'smulh')                                   # the constant was too large: the number itself is added, or taken away
+            if a is not None and alike(a, v):
+                m = SIGN(m, 64) + (1 << 64 if top.op == 'add' else -1 << 64)
+                break
+            a = None
+        d = divisor_of_long(abs(m), n, m > 0 or -1) if a is not None and any(alike(q.a[0], v) for v in ((a, p, top) if m > 0 else (p, top))) else None
+        if d:
+            return E('sdiv', (a, const(d if m > 0 else -d, 64)), 64)
+    return None
+
+
 def times(e):
     """(x, factor) of a multiple."""
     e = real(e)
@@ -454,6 +496,24 @@ def binary(op, x, y):
             return E(p.op[0] + 'rem', p.a, w)
         if alike(p, q) and p.op not in ('sp', 'const') and (p.t is None or p.w == 32):
             return binary('shl', p, const((m + n).bit_length() - 1, 8)) if m + n > 0 and not (m + n) & (m + n - 1) else binary('mul', p, const(m + n, w))
+        if op == 'add' and w == 64:
+            d = long_division(x, y)
+            if d is not None:
+                return d
+        if op == 'add' and w == 64:
+            for u, v in ((x, y), (y, x)):                          # ((a - t) / 2 + t): an unsigned division by a constant of 65 bits
+                if u.op == 'shr' and isc(real(u.a[1]), 1) and real(u.a[0]).op == 'sub' and alike(real(u.a[0]).a[1], v):
+                    a, m = factor(v, 'umulh')
+                    if a is not None and alike(a, real(u.a[0]).a[0]):
+                        return E('long', (a, m + (1 << 64), 65, E('add', (x, y), 64)), 64)
+        if op == 'add' and w == 32 and x.op == 'tr' == y.op and real(x.a[0]).w == 64 == real(y.a[0]).w:
+            for u, v in ((x, y), (y, x)):                          # only the lower half of the result is asked for: which shift it was does not show there
+                u, v = real(u.a[0]), real(v.a[0])
+                if u.op == 'shr' and isc(real(u.a[1])) and real(u.a[1]).a <= 32:
+                    u = E('sar', u.a, 64)
+                d = long_division(u, v)
+                if d is not None:
+                    return tr(d, 32)
         if op == 'add' and w == 32:
             d = division(x, y)
             if d is not None:
@@ -463,7 +523,25 @@ def binary(op, x, y):
                     a, m = scaled(real(v.a[0]).a[0], 'zx') if v.op == 'tr' and real(v.a[0]).op == 'shr' and isc(real(real(v.a[0]).a[1]), 32) else scaled(v.a[0], 'zx') if v.op == 'hi' else (None, 0)
                     if a is not None and alike(a, real(u.a[0]).a[0]):
                         return E('long', (a, m + (1 << 32), 33, E('add', (x, y), 32)), 32)
-    if op == 'shr' and x.op == 'long' and y.op == 'const':
+    if op == 'shl' and w == 64 and y.op == 'const' and x.op == 'add':
+        for u, v in (x.a, x.a[::-1]):                                  # the upper bits are pushed out: which shift it was does not show
+            u = real(u)
+            if u.op == 'shr' and isc(real(u.a[1])) and real(u.a[1]).a <= y.a:
+                d = long_division(E('sar', u.a, 64), v)
+                if d is not None:
+                    return binary('shl', d, y)
+    if op == 'shr' and x.op == 'umulh' and y.op == 'const':
+        a, m = factor(x, 'umulh')
+        d = divisor_of_long(m, 64 + y.a, False, min(known_bits(a), 64)) if a is not None else None
+        if d and a.op == 'shr' and isc(real(a.a[1])) and d << real(a.a[1]).a < 1 << 63:                # the zeros at the divisor's end were taken off first
+            return E('udiv', (a.a[0], const(d << real(a.a[1]).a, 64)), 64)
+        if d:
+            return E('udiv', (a, const(d, 64)), 64)
+    if op == 'shr' and x.op == 'long' and x.w == 64 and y.op == 'const':
+        d = divisor_of_long(x.a[1], x.a[2] + y.a, False)
+        if d:
+            return E('udiv', (x.a[0], const(d, 64)), 64)
+    if op == 'shr' and x.op == 'long' and x.w == 32 and y.op == 'const':
         d = divisor(x.a[1], x.a[2] + y.a, 32)
         if d:
             return E('udiv', (x.a[0], const(d, 32)), 32)
