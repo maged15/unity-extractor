@@ -404,15 +404,15 @@ class Borders(unittest.TestCase):
 class Generic(unittest.TestCase):
     """Generic methods whose code was made for one set of types at a time."""
     def recovery(self, *versions, sizes=(4, 12, 16)):
-        """versions: (body or None, solid, numbers in it)."""
+        """versions: (body or None, solid, numbers in it, whether a call may be on a copy)."""
         r = object.__new__(il.Recovery)
         rows = [(0x1000 * i, (f'type {i}',), ()) for i, _ in enumerate(versions)]
         r.p = type('Program', (), {'code_of': {}, 'shared': {7: rows}})
-        r.s = type('Shapes', (), {'struct': staticmethod(lambda t: True), 'measure': staticmethod(lambda t: (sizes[int(t[-1])], 4))})
+        r.s = type('Shapes', (), {'struct': staticmethod(lambda t: bool(versions[int(t[-1])][1])), 'measure': staticmethod(lambda t: (sizes[int(t[-1])], 4))})
 
         def version(asm, k, i):
-            body, solid, numbers = versions[i]
-            r.last = type('Lifted', (), {'solid': solid, 'numbers': set(numbers)})
+            body, solid, numbers, *torn = versions[i]
+            r.last = type('Lifted', (), {'solid': solid, 'numbers': set(numbers), 'torn': any(torn)})
             if body is None:
                 raise Unknown('unclear')
             return body
@@ -436,6 +436,19 @@ class Generic(unittest.TestCase):
         self.assertEqual(self.body(self.recovery(('a', {1}, {3, 8}))), 'a')
         with self.assertRaisesRegex(Unknown, 'type to type'):
             self.body(self.recovery(('a', {1}, {3, 4})))
+
+    def test_code_for_a_struct_decides_whether_a_copy_was_made(self):
+        shared = ('a', (), (), True)
+        self.assertEqual(self.body(self.recovery(shared)), 'a')                                   # only classes: nobody can tell
+        self.assertEqual(self.body(self.recovery(shared, ('b', {1}, ()))), 'b')
+        self.assertEqual(self.body(self.recovery(shared, ('b', {1}, {12}), ('a', {2}, {16}))), 'a')
+        self.assertEqual(self.body(self.recovery(('a', {1}, {4}), shared)), 'a')
+        with self.assertRaisesRegex(Unknown, 'only the code for a struct shows'):
+            self.body(self.recovery(shared, (None, {1}, ())))
+        with self.assertRaisesRegex(Unknown, 'type to type'):
+            self.body(self.recovery(shared, ('b', {1}, {12})))
+        with self.assertRaisesRegex(Unknown, 'type to type'):
+            self.body(self.recovery(shared, ('b', {1}, ()), (None, {2}, ())))
 
     def test_the_first_reason_is_given(self):
         with self.assertRaisesRegex(Unknown, 'unclear'):

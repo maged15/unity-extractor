@@ -656,6 +656,7 @@ class Lifter:
     slots = None
     stead = None                      # code to read as if it were the method's own
     doubled = False                     # that was done
+    torn = False                     # a value was called that may be a variable or a copy of it
     pieces = False                   # structs in fields without a name are read number by number
     slow = False                      # interface methods are found by the runtime's function alone
     one_door = True                     # copy the start of loops that are entered at more than one place
@@ -2455,6 +2456,8 @@ class Lifter:
         if all(real(x).op == 'klass' for _, x in rows):                   # one class or another: what is asked of it is the way to its static fields, or whether it is set up
             got = [(q, self.load(binary('add', x, const(off)), n)) for q, x in rows]
             return self.brought(e, off, n, got) if all(real(v).op in ('statics', 'const') for _, v in got) else None
+        if off == 0 and n == 8 and all(real(x).op == 'wrapper' for _, x in rows):
+            self.by_ways([(e, 1)], 'an exception from more than one try block', True)
         picked = lambda x: n == 8 and not off and (self.strings(x) or x.op == 'select' and self.references_only(x))
         if not all(real(x).op == 'const' or picked(real(x)) for _, x in rows):
             return self.each_way(e, off, n)
@@ -2499,8 +2502,11 @@ class Lifter:
         return (x.op, x.a) if x.op == 'param' else id(x)
 
     def store(self, addr, value, n):
-        if real(addr).op == 'thrown' and real(value).op == 'caught':
-            return None
+        if real(addr).op == 'thrown':
+            if real(value).op == 'caught':
+                return None
+            if real(value).op == 'phi' and isinstance(real(value).a, dict) and all(real(v).op == 'caught' for _, v in real(value).a['args']):
+                self.by_ways([(real(value), 1)], 'an exception from more than one try block', True)
         ways = self.fork(addr)
         if ways:                                                       # one of two fields is written to
             c, p, q = ways
@@ -2723,6 +2729,9 @@ class Lifter:
             return E('klass', v, 64, False, v)
         if kind == 'string':
             return E('text', v, 64, False, prim('string'))
+        if kind == 'constrained':
+            t, k, spec = v
+            return E('usage', ('method', (k, spec)), 64, False, t)
         return E('usage', (kind, v), 64)
 
     # ---- stack -----------------------------------------------------------------------------------
@@ -3018,7 +3027,7 @@ class Lifter:
         if watched and (None in self.homeless or off in self.homeless or
                         not self.s.struct(t) and any((o != off or u != t) and off < o + self.s.measure(u)[0] and o < off + size for o, u in self.homes.items())):
             raise Unknown('a variable passed by reference in a try block that cannot be kept in one place')
-        if (self.s.struct(t) or watched) and None not in self.homeless:
+        if (self.s.struct(t) or getattr(t, 'kind', None) == 'var' or watched) and None not in self.homeless:
             if off in self.housed and self.housed[off][0] == t and self.home(off, self.s.measure(t)[0]):   # not once the place has another use
                 return self.housed[off][1]
             there = self.homes.get(off)
@@ -3151,13 +3160,13 @@ class Lifter:
             except Unknown:
                 return None
             if v.op == 'undef':
-                return None
-            if v.op == 'usage' and v.a[0] == 'method' and v.a[1][1] is not None:
+                continue
+            if v.op == 'usage' and v.a[0] == 'method' and v.a[1][1] is not None and v is not self.about:
                 k, cls, own = self.p.spec(v.a[1][1])
                 _, ts, back = self.signature(k, cls, own)
                 places, _ = self.conv.arguments([*ts, prim('System.IntPtr')], back)
                 if places[-1][0][2] == ('r', self.conv.ints[i]):
-                    return k, cls, own
+                    return k, cls, own, v.t
                 return None
         return None
 
@@ -3567,12 +3576,15 @@ class Lifter:
             if not rows:
                 k = self.named()
                 if k:
-                    return self.invoke(*k, False)
+                    return self.invoke(*k[:3], k[3] is not None, on=k[3])
                 if self.r.ends_here(target.a) and self.r.fails(target.a) in self.p.find:       # nothing was checked: the code just ends in this error
                     self.b.term = ('fail', self.r.fails(target.a))
                     return None
                 k = self.invoker(target.a)
                 return self.invoke(*k[:3], True, before=k[3]) if k else self.helper(target.a)
+            k = self.named()
+            if k and k[3] is not None and self.resolves_constrained(k[3], *k[:3], rows):
+                return self.invoke(*k[:3], True, on=k[3])
             if self.r.empty(target.a) and len(rows) > 1:
                 k = self.nothing(rows)
                 if k is None:                                              # one of many empty methods: nothing happens either way
@@ -3588,9 +3600,10 @@ class Lifter:
                 return self.b.defs.get(self.conv.result[0])
             return self.invoke(*k, False)
         if target.op == 'code':
-            k, spec = target.a[0].a[1]
+            u = target.a[0]
+            k, spec = u.a[1]
             d, cls, own = self.p.spec(spec) if spec is not None else (k, (), ())
-            return self.invoke(k, cls, own, False)
+            return self.invoke(k, cls, own, u.t is not None, on=u.t)
         if target.op == 'kfield' and real(target.a[0]).op == 'objklass' and target.a[1] >= self.at['virtual']:
             o = real(real(target.a[0]).a[0])
             t = self.sharper(o) if o.t is not None else None
@@ -3709,11 +3722,42 @@ class Lifter:
             cls = t.args
         return k, cls, ()
 
+    def resolves_constrained(self, t, k, cls, own, rows):
+        """True when `rows` holds the method that `t` resolves (k, cls, own) to."""
+        if t.kind == 'var' and t.of is None:
+            return any(r == k for r, _ in rows)
+        if own:
+            return False
+        s = self.solid_of(t)
+        if s.kind == 'prim':
+            name = FULL.get(s.name)
+            if name is None or name not in self.p.find:
+                return False
+            s = Type('def', name, self.p.find[name], value=s.value)
+        if s.kind not in ('def', 'inst'):
+            return False
+        d = self.m.methods[k]
+        i, up, slot = d.declaring, self.m.types[s.index], d.slot
+        if self.m.types[i].flags & 0x20:
+            offs = [self.m.interface_offsets[x] for x in range(up.offsetsStart, up.offsetsStart + up.offsetsCount)]
+            offs = [(self.s.put(self.p.type(x), s.args), off) for x, off in offs]
+            fits = {off for x, off in offs if x.index == i and [self.s.regular(a) for a in x.args] == [self.s.regular(self.solid_of(a)) for a in cls]}
+            if len(fits) != 1:
+                return False
+            slot += fits.pop()
+        try:
+            got, _, _ = self.virtual(s, slot)
+        except Unknown:
+            return False
+        return any(r == got for r, _ in rows)
+
     def constrained(self, t, k, cls, own):
         """The method that a struct of a known type has in place of one of an interface or of Object."""
+        if t.kind == 'var':
+            return 'constrained', (t, k, (k, tuple(cls), tuple(own)))
         d = self.m.methods[k]
         i, up = d.declaring, self.m.types[t.index] if t.kind in ('def', 'inst') else None
-        if up is None or not t.value or own or self.open_type(t):
+        if up is None or not t.value or own:
             raise Unknown('a method that depends on a type parameter')
         slot = d.slot
         if self.m.types[i].flags & 0x20:
@@ -3726,6 +3770,8 @@ class Lifter:
         got, args, _ = self.virtual(t, slot)
         if self.m.methods[got].declaring != t.index:                       # inherited, so the struct is boxed for it
             raise Unknown('a method that a struct inherits')
+        if self.m.methods[got].flags & 7 != 6 and self.m.image_of[t.index] is not self.m.image_of[self.d.declaring]:
+            return 'constrained', (t, k, (k, tuple(cls), tuple(own)))
         return 'method', (got, (got, tuple(args), ()))
 
     def generic_virtual(self, target):
@@ -3817,7 +3863,7 @@ class Lifter:
                 todo += [real(w) for _, w in x.a['args']]
         return v
 
-    def invoke(self, k, cls, own, virtual, this=None, before=()):
+    def invoke(self, k, cls, own, virtual, this=None, before=(), on=None):
         owner, ts, back = self.signature(k, cls, own)
         places, hidden = self.conv.arguments([*before, *ts], back)
         places = places[len(before):]
@@ -3828,6 +3874,17 @@ class Lifter:
         for n, (t, at) in enumerate(zip(ts, places)):
             if n == 0 and this is not None:
                 args.append(this)
+                continue
+            if n == 0 and on is not None:
+                v = self.read(at[0][2])
+                if not self.s.reference(on) or v.op == 'sp' or v.t is not None and v.t.byref or v.t is None and not isc(v):
+                    if v.op == 'sp':
+                        x = self.spill(v.a, on)
+                        after.append((v.a, on, x))
+                        v = E('local', (x,), 64, False, on.ref())
+                    args.append(v if v.op == 'undef' else self.pointed(v, on.ref()))
+                else:
+                    args.append(self.left_over(self.argument(t, at), t))
                 continue
             if n == 0 and t.byref and owner.value and owner.kind == 'inst':              # which List<T>.Enumerator it is, the variable knows best
                 v = self.read(at[0][2])
@@ -4352,13 +4409,17 @@ class Lifter:
             b.defs['rax'], b.defs['rdx'] = E('flying', (e,), 64), const(1)
         b.term = ('landing', list(b.next)) if len(b.next) > 1 else ('jump', b.next[0])
 
+    def writes_before_throw(self, b, r):
+        return True
+
     def thrown(self, t, v):
         """What a variable holds when an exception arrives: the same as before the try block, unless something in it was written since."""
         if isinstance(v, tuple):
             if (id(t), v) in self.moved:
                 return E('lost', (v, id(t)) if v[1] in self.counters else v, 32)      # some number: all that matters is that it stays the same one
             self.kept.append((t, v))
-        elif any(v.split('.')[0] in q.writes for q in t.body if not q.part and not (q.kind and q.kind[0] == 'hand')):
+        elif any((r := v.split('.')[0]) in q.writes and (any(n in t.body for n in q.next) or bool(q.end) and q.end[0] == 'tail' or self.writes_before_throw(q, r))
+                 for q in t.body if not q.part and not (q.kind and q.kind[0] == 'hand')):
             return E('lost', v, self.width(v))
         return self.get(v, t.begin)
 
@@ -4517,6 +4578,68 @@ class Lifter:
                             self.b, self.seq = b, at
                             e.a = e.a[0], tuple(self.whole_fields(*e.a))
         self.b, self.seq = here
+        self.drop_copies()
+
+    def drop_copies(self):
+        """Remove local copies of type-parameter arguments that are only read whole and never addressed."""
+        if not any(t.kind == 'var' for t in self.vars):
+            return
+        seen, all_e = set(), []
+        roots = [e for b in self.blocks if b.index in self.reached for e in (*(q for q in b.stmts if q.op != 'load'), *(x for x in b.term[1:2] if isinstance(x, E)))]
+        for r in roots:
+            for e in self.values_in(r, seen):
+                all_e.append(e)
+        stores, used_addr, part_loads = collections.defaultdict(list), set(), set()
+        for e in all_e:
+            if e.op == 'local':
+                used_addr.add(e.a[0])
+            elif e.op == 'addr' and e.a[0] == 'local':
+                used_addr.add(e.a[1])
+            elif e.op == 'store' and e.a[0] == 'local':
+                stores[e.a[1]].append(e)
+            elif e.op == 'load' and e.a[0] == 'local' and e.a[3]:
+                part_loads.add(e.a[1])
+        first = set(id(q) for q in self.blocks[0].stmts)
+        drop = {}
+        for n, t in enumerate(self.vars):
+            if t.kind != 'var' or n == self.result or n in used_addr or n in part_loads or len(stores[n]) != 1:
+                continue
+            st = stores[n][0]
+            if id(st) in first and not st.a[3] and real(st.a[4]).op == 'param':
+                drop[n] = st
+        if not drop:
+            return
+        gone = set(id(st) for st in drop.values())
+        self.blocks[0].stmts[:] = [q for q in self.blocks[0].stmts if id(q) not in gone]
+        for e in all_e:
+            if e.op == 'load' and e.a[0] == 'local' and e.a[1] in drop:
+                e.op, e.a = 'same', real(drop[e.a[1]].a[4])
+        remap, new_vars = {}, []
+        for n, t in enumerate(self.vars):
+            if n not in drop:
+                remap[n] = len(new_vars)
+                new_vars.append(t)
+        self.vars = new_vars
+        if self.result is not None:
+            self.result = remap[self.result]
+        for e in all_e:
+            if id(e) in gone:
+                continue
+            if e.op == 'local':
+                e.a = (remap[e.a[0]],)
+            elif e.op in ('load', 'store', 'addr') and e.a[0] == 'local':
+                e.a = ('local', remap[e.a[1]], *e.a[2:])
+        for b in self.blocks:
+            if b.index not in self.reached:
+                continue
+            kept = []
+            for q in b.stmts:
+                if q.op == 'load' and q.a[0] == 'local' and id(q) not in seen:
+                    if q.a[1] in drop:
+                        continue
+                    q.a = ('local', remap[q.a[1]], *q.a[2:])
+                kept.append(q)
+            b.stmts[:] = kept
 
     def values_in(self, e, seen):
         """A value and what it is made of, the parts first."""

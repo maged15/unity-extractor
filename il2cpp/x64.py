@@ -1280,35 +1280,53 @@ class X64(Lifter):
         blocks['ahead', b.at] = b
         return a
 
+    def written_of(self, c):
+        _, _, op, args = c
+        a = operands(args)
+        if op == 'call':
+            return set(self.volatile)
+        if op in ('push', 'pop', 'leave', 'ret', 'dive', 'rise'):
+            out = {'rsp'}
+            if op == 'pop':
+                out.add(PART[a[0]][0])
+            if op == 'leave':
+                out.add('rbp')
+            return out
+        if op in ('cdq', 'cqo'):
+            return {'rdx'}
+        if op in ('cdqe', 'cwde'):
+            return {'rax'}
+        if op in ('mul', 'div', 'idiv') or op == 'imul' and len(a) == 1:
+            return {'rax', 'rdx'}
+        if op.startswith('rep'):
+            return {'rcx', 'rsi', 'rdi', 'rax'}
+        if a and op not in READS and op not in JUMPS:
+            out = set()
+            for r in a if op in ('xchg', 'xadd') else a[:1]:
+                if r in PART:
+                    out.add(PART[r][0])
+                elif r in HIGH:
+                    out.add(HIGH[r])
+                elif vector(r):
+                    out.add(r)
+            return out
+        return set()
+
     def written(self, b):
         out = set()
-        for _, _, op, args in b.code:
-            a = operands(args)
-            if op == 'call':
-                out |= set(self.volatile)
-            elif op in ('push', 'pop', 'leave', 'ret', 'dive', 'rise'):
-                out.add('rsp')
-                if op == 'pop':
-                    out.add(PART[a[0]][0])
-                if op == 'leave':
-                    out.add('rbp')
-            elif op in ('cdq', 'cqo'):
-                out.add('rdx')
-            elif op in ('cdqe', 'cwde'):
-                out.add('rax')
-            elif op in ('mul', 'div', 'idiv') or op == 'imul' and len(a) == 1:
-                out |= {'rax', 'rdx'}
-            elif op.startswith('rep'):
-                out |= {'rcx', 'rsi', 'rdi', 'rax'}
-            elif a and op not in READS and op not in JUMPS:
-                for r in a if op in ('xchg', 'xadd') else a[:1]:
-                    if r in PART:
-                        out.add(PART[r][0])
-                    elif r in HIGH:
-                        out.add(HIGH[r])
-                    elif vector(r):
-                        out.add(r)
+        for c in b.code:
+            out |= self.written_of(c)
         return out
+
+    def writes_before_throw(self, b, r):
+        """Whether a block that leaves a try block writes register r before an instruction that could still raise."""
+        seen = False
+        for c in b.code:
+            if r in self.written_of(c):
+                seen = True
+            if seen and (c[2] in ('call', 'div', 'idiv', 'ud2', 'int', 'int3', 'hlt') or c[2].startswith('rep') or '[' in c[3] and c[2] != 'lea'):
+                return True
+        return False
 
     def stack_stores(self, b):
         for _, _, op, args in b.code:

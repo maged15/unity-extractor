@@ -289,4 +289,21 @@ public static class T
         catch (Exception e) { log += "e" + e.GetType().Name; return 3; }
     }
     public static int M0028(int k) { log = ""; meter = (k & 1) == 0 ? (IMeter)new Meter() : new Loud(); int n = Ask(k) + Ask(k * 5 + 1); meter = new Meter(); return n * 3 + Ask(41) + Ask(77) + Ask(-k - 1); }
+
+    // two catch blocks of the same exception type in one method: Linux builds share their rethrow tail
+    [MethodImpl(MethodImplOptions.NoInlining)] static int TwoCatches(int k)
+    {
+        int r = 0;
+        try { r += May(k, 1); } catch (Bad e) { log += "a" + e.code; r += 10; }
+        try { r += May(k, 2); } catch (Bad e) { log += "b" + e.code; r += 20; }
+        return r;
+    }
+    public static int M0029(int k)
+    {
+        log = ""; k = K(k);
+        int r = -1;
+        try { r = TwoCatches(k); }
+        catch (Exception e) { log += e.GetType().Name + e.Message; }
+        return r;
+    }
 }

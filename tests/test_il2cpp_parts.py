@@ -189,6 +189,198 @@ class DroppedInterfaces(unittest.TestCase):
         self.assertEqual(corlib_a.dropped(2), [])
 
 
+class ConstrainedCalls(unittest.TestCase):
+    def make_lifter(self, types, methods, image_of, vtable=(), interface_offsets=(), type_refs=(), specs=()):
+        p = SimpleNamespace(
+            m=SimpleNamespace(
+                types=list(types), methods=list(methods), image_of=dict(image_of),
+                vtable=list(vtable), interface_offsets=list(interface_offsets),
+                string=lambda s: s,
+            ),
+            find={f'{t.namespace}.{t.name}' if t.namespace else t.name: i for i, t in enumerate(types)},
+            type=lambda i: type_refs[i],
+            usage=lambda e: ('method', (e - 1, None)) if e else None,
+            spec=lambda s: specs[s],
+        )
+        p.enum_type = lambda i: None
+        p.w = 8
+        x = object.__new__(lift.Lifter)
+        x.p, x.m, x.s = p, p.m, Shapes(p)
+        x.d = methods[0]
+        return x
+
+    def test_constrained_returns_usage_for_type_parameter_and_open_generic_struct(self):
+        img_a, img_b = SimpleNamespace(i=0), SimpleNamespace(i=1)
+        iface = fake_type('IFace', flags=0x20, methods=(0, 1))
+        box = fake_type('Box`1', flags=0x01, bits=1, methods=(1, 1), container=0)
+        box_priv = fake_type('HiddenBox`1', flags=0x01, bits=1, methods=(2, 1), container=0)
+        cls_t = fake_type('RefThing', methods=(3, 1))
+        types = [iface, box, box_priv, cls_t]
+        methods = [
+            fake_method('Act', flags=0x46, declaring=0),
+            fake_method('Act', flags=0x46, declaring=1),
+            fake_method('IFace.Act', flags=0x41, declaring=2),
+            fake_method('Act', flags=0x46, declaring=3),
+        ]
+        methods[0].slot = 0
+        box.offsetsStart = box.offsetsCount = 0
+        box.vtableStart, box.vtableCount = 0, 1
+        box_priv.offsetsStart = box_priv.offsetsCount = 0
+        box_priv.vtableStart, box_priv.vtableCount = 1, 1
+        iface_t = Type('def', 'IFace', 0)
+        box.offsetsStart, box.offsetsCount = 0, 1
+        box_priv.offsetsStart, box_priv.offsetsCount = 0, 1
+        box_t = Type('inst', 'Box`1', 1, (Type('var', 'T', 0),), value=True)
+        box_priv_t = Type('inst', 'HiddenBox`1', 2, (Type('var', 'T', 0),), value=True)
+        ref_t = Type('def', 'RefThing', 3)
+        tvar = Type('var', 'T', 0)
+        tvar_u = Type('var', 'U', 1)
+        tvar_struct = Type('var', 'S', 0, of=Type('def', 'Item', 1, value=True))
+        x = self.make_lifter(
+            types, methods, {0: img_a, 1: img_a, 2: img_b, 3: img_a},
+            vtable=[2, 3], interface_offsets=[(0, 0)], type_refs=[iface_t],
+        )
+
+        # Open and concrete-bound type parameters become constrained usages carrying their type parameter.
+        for tv in (tvar, tvar_struct):
+            got = x.constrained(tv, 0, (), ())
+            self.assertEqual(got, ('constrained', (tv, 0, (0, (), ()))))
+            u = x.reference(got)
+            self.assertEqual((u.op, u.a, u.t), ('usage', ('method', (0, (0, (), ()))), tv))
+
+        # Generic struct with a public override in the same assembly resolves directly.
+        self.assertEqual(x.constrained(box_t, 0, (), ()), ('method', (1, (1, (tvar,), ()))))
+        # Generic struct with a non-public override in another assembly stays constrained.
+        self.assertEqual(x.constrained(box_priv_t, 0, (), ()), ('constrained', (box_priv_t, 0, (0, (), ()))))
+        # Reference type is still refused.
+        with self.assertRaises(Unknown):
+            x.constrained(ref_t, 0, (), ())
+        # Distinct constrained type parameters are not treated as alike.
+        u1 = x.reference(x.constrained(tvar, 0, (), ()))
+        u2 = x.reference(x.constrained(tvar_u, 0, (), ()))
+        self.assertFalse(lift.same(u1, u2))
+        self.assertTrue(lift.same(u1, x.reference(x.constrained(tvar, 0, (), ()))))
+
+    def test_push_receiver_and_call_emit_constrained_callvirt_for_byref_and_struct_tvar(self):
+        tvar = Type('var', 'T', 0)
+        tvar_struct = Type('var', 'S', 0, of=Type('def', 'Item', 1, value=True))
+        iface = fake_type('IFace', flags=0x20, methods=(0, 1))
+        m_act = fake_method('Act', flags=0x46, declaring=0)
+        m_act.slot = 0
+        p = SimpleNamespace(
+            enum_type=lambda i: None, w=8, full=['IFace'], outer={},
+            m=SimpleNamespace(types=[iface], methods=[m_act], image_of={0: SimpleNamespace(i=0)}, string=lambda s: s),
+            type=lambda i: prim('void'),
+        )
+        w = object.__new__(il.Writer)
+        w.s, w.p, w.m = Shapes(p), p, p.m
+        w.items, w.locals, w.home, w.numbers = [], [], {}, set()
+        w.need, w.uses, w.near = {}, {}, lambda t: None
+        w.asm = SimpleNamespace(
+            banned=(), token=lambda t: ('TypeSpec', 1), method_token=lambda k, owner=None, own=(): ('MemberRef', 2),
+            number=lambda ref: 0x0a000001 if ref[0] == 'MemberRef' else 0x1b000001,
+        )
+        w.x = SimpleNamespace(
+            d=m_act, static=True, me=Type('def', 'IFace', 0), torn=False,
+            signature=lambda k, cls=(), own=(): (Type('def', 'IFace', 0), [tvar], prim('void')),
+        )
+        w.callable = lambda k: None
+
+        # byref T emits ldarg.0 and returns T token
+        tok = w.push_receiver(E('param', 0, 64, False, tvar.ref()), 0)
+        self.assertEqual(tok, ('TypeSpec', 1))
+        self.assertEqual([it[1] for it in w.items], [b'\x02'])
+
+        # value struct-bound type parameter emits ldarga.s 0
+        w.items = []
+        tok = w.push_receiver(E('param', 0, 64, False, tvar_struct), 0)
+        self.assertEqual(tok, ('TypeSpec', 1))
+        self.assertEqual([(it[1], it[2]) for it in w.items], [(b'\x0f', b'\x00')])
+
+        self.assertFalse(w.x.torn)
+
+        # a value read through ref T: called on a copy, and marked, since only the code for a struct shows whether it was one
+        w.items, w.push = [], lambda e, boxed=True: w.op(0x14)
+        loaded = E('load', ('ref', E('param', 0, 64, False, tvar.ref()), tvar, ()), 64, False, tvar)
+        self.assertEqual(w.push_receiver(loaded, 0), ('TypeSpec', 1))
+        self.assertEqual([it[1] for it in w.items], [b'\x14', b'\x0a', b'\x12'])
+        self.assertTrue(w.x.torn)
+        del w.push
+
+        # so is an argument that is used once more elsewhere
+        w.x.torn = False
+        again = E('param', 0, 64, False, tvar_struct)
+        w.need, w.uses = {id(again): again}, {id(again): 2}
+        w.push_receiver(again, 0)
+        self.assertTrue(w.x.torn)
+
+        # statement() emits constrained. followed by callvirt for a byref T receiver
+        w.items = []
+        call = E('call', (0, Type('def', 'IFace', 0), (), (E('param', 0, 64, False, tvar.ref()),), True), 0, False, prim('void'))
+        w.statement(call)
+        self.assertEqual([it[1] for it in w.items], [b'\x02', b'\xfe\x16', b'\x6f'])
+
+
+class SharedRethrow(unittest.TestCase):
+    def test_spread_and_store_separate_exceptions_from_multiple_try_blocks(self):
+        x = object.__new__(lift.Lifter)
+        x.b = Block(3)
+        b1, b2 = Block(1), Block(2)
+        c1, c2 = E('caught', ('t1',), 64), E('caught', ('t2',), 64)
+        w1, w2 = E('wrapper', (c1,), 64), E('wrapper', (c2,), 64)
+        phi_w = E('phi', {'at': (3, 'rbx'), 'of': (), 'kind': 'whole', 'args': [(b1, w1), (b2, w2)]}, 64)
+        phi_w.block = x.b
+        with self.assertRaises(lift.Ways) as cm:
+            x.spread(phi_w, 0, 8)
+        self.assertEqual(cm.exception.block, x.b)
+        self.assertEqual(cm.exception.groups, [[b1], [b2]])
+
+        phi_c = E('phi', {'at': (3, 'rcx'), 'of': (), 'kind': 'whole', 'args': [(b1, c1), (b2, c2)]}, 64)
+        phi_c.block = x.b
+        with self.assertRaises(lift.Ways) as cm:
+            x.store(E('thrown', (), 64), phi_c, 8)
+        self.assertEqual(cm.exception.block, x.b)
+        self.assertEqual(cm.exception.groups, [[b1], [b2]])
+
+        self.assertIsNone(x.store(E('thrown', (), 64), c1, 8))
+
+    def test_writes_before_throw_and_thrown_keep_late_exit_register_writes(self):
+        x = object.__new__(x64.X64)
+        x.volatile = ('rax', 'rcx', 'rdx', 'rsi', 'rdi', 'r8', 'r9', 'r10', 'r11')
+        x.width = lambda v: 64
+        begin, inside, exit_ok, exit_mem, exit_call, exit_div, exit_tail = (Block(i) for i in range(7))
+        out = Block(7)
+        val = E('param', 0, 64)
+        begin.defs = {'r15': val}
+        for b in (inside, exit_ok, exit_mem, exit_call, exit_div, exit_tail):
+            b.part, b.kind, b.end = None, None, ('jump', out.at)
+            b.next = [out]
+        exit_ok.code = [(1, 4, 'mov', 'dword ptr [rbx + r12*4 + 0x20], eax'), (5, 4, 'add', 'r15d, 1')]
+        exit_mem.code = [(1, 4, 'add', 'r15d, 1'), (5, 4, 'mov', 'dword ptr [rbx], eax')]
+        exit_call.code = [(1, 4, 'add', 'r15d, 1'), (5, 5, 'call', '0x1000')]
+        exit_div.code = [(1, 4, 'add', 'r15d, 1'), (5, 2, 'idiv', 'ecx')]
+        exit_tail.code = [(1, 4, 'add', 'r15d, 1')]
+        exit_tail.end = ('tail', 0x2000)
+        inside.code = [(1, 4, 'add', 'r15d, 1')]
+        inside.next = [exit_ok]
+        for b in (inside, exit_ok, exit_mem, exit_call, exit_div, exit_tail):
+            b.writes = x.written(b)
+        x.get = lambda v, b: b.defs[v]
+
+        self.assertFalse(x.writes_before_throw(exit_ok, 'r15'))
+        self.assertTrue(x.writes_before_throw(exit_mem, 'r15'))
+        self.assertTrue(x.writes_before_throw(exit_call, 'r15'))
+        self.assertTrue(x.writes_before_throw(exit_div, 'r15'))
+
+        t_ok = SimpleNamespace(begin=begin, body={exit_ok})
+        self.assertIs(x.thrown(t_ok, 'r15'), val)
+        for bad in (exit_mem, exit_call, exit_div, exit_tail):
+            t_bad = SimpleNamespace(begin=begin, body={bad})
+            self.assertEqual(x.thrown(t_bad, 'r15').op, 'lost')
+        t_in = SimpleNamespace(begin=begin, body={inside, exit_ok})
+        self.assertEqual(x.thrown(t_in, 'r15').op, 'lost')
+
+
 class ObjectsAndNumbers(unittest.TestCase):
     def writer(self):
         w = object.__new__(il.Writer)

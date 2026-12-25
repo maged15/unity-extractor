@@ -24,6 +24,26 @@ public struct Plain : IStep
     public int Count { get { return left; } }
 }
 
+public class RefStep : IStep
+{
+    public int at;
+    public bool Next(ref int n) { n += at * 2; at++; return at < 4; }
+    public int Count { get { return at; } }
+}
+
+public struct Wide : IStep
+{
+    public long a, b, c, d;
+    public bool Next(ref int n) { a += b; c++; n += (int)a; return c < 4; }
+    public int Count { get { return (int)(a + c); } }
+}
+
+public struct Big : System.IComparable<Big>
+{
+    public long a, b, c;
+    public int CompareTo(Big other) { int r = a.CompareTo(other.a); if (r != 0) return r; r = b.CompareTo(other.b); return r != 0 ? r : c.CompareTo(other.c); }
+}
+
 public static class T
 {
     public static int i, j;
@@ -35,6 +55,60 @@ public static class T
         int n = tag == null ? 100 : 0;
         for (int k = 0; k < 9 && step.Next(ref n); k++) ;
         return n * 10 + step.Count;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void Advance<TStep>(ref TStep step, ref int n) where TStep : IStep
+    {
+        step.Next(ref n);
+    }
+
+    // the saved value is called after the variable it came from was given another one
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int Swapped<TStep>(ref TStep a, TStep b, ref int n) where TStep : IStep
+    {
+        TStep old = a; a = b;
+        old.Next(ref n);
+        return n * 100 + old.Count * 10 + a.Count;
+    }
+
+    // the saved value is read after the argument itself was changed, and the other way round
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int Before<TStep>(TStep a, ref int n) where TStep : IStep
+    {
+        TStep old = a;
+        a.Next(ref n); a.Next(ref n);
+        return n * 100 + old.Count * 10 + a.Count;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int After<TStep>(TStep a, ref int n, List<TStep> kept) where TStep : IStep
+    {
+        TStep old = a;
+        old.Next(ref n); kept.Add(a); kept.Add(old); a.Next(ref n);
+        return n * 100 + old.Count * 10 + a.Count + kept[0].Count * 1000 + kept[1].Count * 10000;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int Twice<TStep>(ref TStep a, ref TStep b, ref int n) where TStep : IStep
+    {
+        TStep x = a, y = b; a = y; b = x;
+        x.Next(ref n); a.Next(ref n); y.Next(ref n);
+        return n * 1000 + a.Count * 100 + b.Count * 10 + x.Count + y.Count;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static bool Between<TVal>(TVal v, TVal lo, TVal hi) where TVal : System.IComparable<TVal>
+    {
+        return v.CompareTo(lo) >= 0 && v.CompareTo(hi) < 0;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int SumList<TVal>(List<TVal> items)
+    {
+        int n = 0;
+        foreach (var item in items) n += item == null ? 0 : item.GetHashCode();
+        return n;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -60,4 +134,11 @@ public static class T
     public static void M0003(int k) { s = Say(new Up { at = k, end = 6 }, "a"); }
     public static void M0004(int k) { i = Ask(new Up { at = k }, 4); s = Ask(new Up { at = k }, "v"); }
     public static void M0005(int k) { var t = Later(k); j = t.IsFaulted ? -1 : t.Result; }
+    public static void M0006(int k) { int n = k; var u = new Up { at = k, end = 6 }; Advance(ref u, ref n); IStep r = new RefStep { at = k }; Advance(ref r, ref n); i = n + u.at; j = r.Count; }
+    public static void M0007(int k) { i = Between(new Big { a = k, b = 2, c = 1 }, new Big { a = 1, b = 0, c = 0 }, new Big { a = 5, b = 0, c = 0 }) ? 1 : 0; j = Between(k, 1, 5) ? 1 : 0; }
+    public static void M0008(int k) { i = SumList(new List<int> { k, k + 1, k + 2 }); j = SumList(new List<string> { "a", null, "b" }); }
+    public static void M0009(int k) { int n = k; IStep a = new RefStep { at = k }, b = new RefStep { at = k + 5 }; i = Swapped(ref a, b, ref n); var u = new Up { at = k, end = 9 }; j = Swapped(ref u, new Up { at = 7, end = 8 }, ref n); }
+    public static void M0010(int k) { int n = k; i = Before(new Up { at = k, end = 9 }, ref n); j = Before(new RefStep { at = k }, ref n); s = "" + Before(new Wide { a = k, b = 3 }, ref n); }
+    public static void M0011(int k) { int n = k; i = After(new Up { at = k, end = 9 }, ref n, new List<Up>()); j = After(new RefStep { at = k }, ref n, new List<RefStep>()); s = "" + After(new Wide { a = k, b = 3 }, ref n, new List<Wide>()); }
+    public static void M0012(int k) { int n = k; var a = new RefStep { at = k }; var b = new RefStep { at = k + 9 }; i = Twice(ref a, ref b, ref n) + a.at; var c = new Wide { a = k, b = 2 }; var d = new Wide { a = k + 4, b = 5 }; j = Twice(ref c, ref d, ref n); }
 }

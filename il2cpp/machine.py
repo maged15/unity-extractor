@@ -282,8 +282,10 @@ def alike(x, y, depth=0):
         return True
     if x.op != y.op or x.w != y.w or x.f != y.f or depth > 12:
         return False
-    if x.op in ('const', 'sp', 'param', 'klass', 'usage', 'undef', 'text', 'local'):
+    if x.op in ('const', 'sp', 'param', 'klass', 'undef', 'text', 'local'):
         return x.a == y.a
+    if x.op == 'usage':
+        return x.a == y.a and x.t == y.t
     if x.op == 'fconst':
         return bits_of(x.a, x.w) == bits_of(y.a, y.w)
     if x.op in ('phi', 'load', 'call', 'new', 'newobj', 'newarr', 'len', 'box', 'boxed', 'as', 'cast', 'helper', 'helped', 'store', 'throw', 'begin', 'make'):

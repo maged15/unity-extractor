@@ -94,8 +94,11 @@ class Writer:
     def push_receiver(self, e, k):
         """The address of a value of a type parameter: what is called may change it, which it could not do to a boxed copy."""
         t = e.t.plain()
-        if t.of is not None and not self.s.reference(t):
-            raise Unknown('a type parameter used as what it stands for')
+        if e.t.byref:
+            self.push(e)
+            return self.asm.token(t)
+        if e.op == 'load' and e.a[0] != 'local' or e.op == 'phi' or self.uses_of(e) > 1:
+            self.x.torn = True                                            # for a class, the variable and a copy of it are the same: only code for a struct tells them apart
         if e.op == 'param' and id(e) not in self.home:
             self.ldarga(e.a)
         else:
@@ -104,6 +107,10 @@ class Writer:
             self.stloc(n)
             self.ldloca(n)
         return self.asm.token(t)
+
+    def uses_of(self, e):
+        """How often a value is used; that of an argument may be there more than once."""
+        return sum(self.uses[id(q)] for q in self.need.values() if q is e or q.op == e.op == 'param' and q.a == e.a)
 
     # ---- which values are needed ---------------------------------------------------------------
     def awaited(self):
@@ -1778,7 +1785,7 @@ class Writer:
             self.callable(k)
             within = None
             for i, (v, t) in enumerate(zip(args, ts)):
-                if not i and not d.flags & 0x10 and self.open(real(v)) and not owner.value:
+                if not i and not d.flags & 0x10 and (self.open(real(v)) or real(v).t is not None and real(v).t.byref and (real(v).t.kind == 'var' or real(v).t.value)) and not owner.value:
                     within = self.push_receiver(real(v), k)
                 elif real(v).op == 'undef':                                   # the compiler saw that the method does not look at it
                     self.unused(k, i, t, d)
@@ -1786,7 +1793,7 @@ class Writer:
                     self.push_as(v, t)
             static, name = d.flags & 0x10, self.m.string(d.name)
             me = real(args[0]) if args and not static else None
-            base = me is not None and me.op == 'param' and me.a == 0 and not self.x.static and d.flags & 0x40 and not virtual and owner.index != self.x.me.index
+            base = within is None and me is not None and me.op == 'param' and me.a == 0 and not self.x.static and d.flags & 0x40 and not virtual and owner.index != self.x.me.index
             if within is not None:
                 self.token(0xfe16, within)
             self.token(0x28 if static or owner.value or name == '.ctor' or base else 0x6f, self.asm.method_token(k, owner, own))
@@ -2637,22 +2644,27 @@ class Recovery:
                 return self.version(asm, k, 0)
             finally:
                 asm.near = None
-        first, seen, rows = None, {}, self.p.shared[k]
+        first, seen, rows, shared = None, {}, self.p.shared[k], None
+        structs = sum(any(self.s.struct(t) for t in (*r[1], *r[2])) for r in rows)
         for i in range(min(len(rows), 8)):                              # generic code: one version may be clearer than another
             try:
                 got = self.version(asm, k, i)
-                solid = self.last.solid
+                solid, torn = self.last.solid, self.last.torn
             except Unknown as e:
                 first = first or e
                 continue
             finally:
                 asm.banned, asm.near = (), None
-            if not solid or got in seen:                                # made for all types at once, or the same from two types: nothing of these types is left in it
+            if not solid and torn and structs:                          # what was copied is seen in the code for a struct only
+                shared = got
+                if got not in seen:
+                    continue
+            if not solid or got in seen or got == shared:               # made for all types at once, or the same from two types: nothing of these types is left in it
                 return got
             seen[got] = {self.s.measure(t)[0] for v in (*rows[i][1], *rows[i][2]) for t in [v] if self.s.struct(t)}
         if not seen:
-            raise first
-        if len(rows) == 1:
+            raise first if shared is None else Unknown('a copy that only the code for a struct shows')
+        if len(rows) == 1 or shared is not None and structs == 1:
             (got, sizes), = seen.items()
             if not sizes & self.last.numbers:                           # the only thing such code can hide is how large the type is
                 return got
