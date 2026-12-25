@@ -103,6 +103,10 @@ def later(table, new):
             if a not in t['assemblies']:
                 t.setdefault('since', {})[a] = v['version']
             t['assemblies'][a] = {**classes, **t['assemblies'].get(a, {})}
+        for d, g in v.get('libraries', {}).items():
+            if d not in t.get('libraries', {}):
+                t.setdefault('since', {})[d.removesuffix('.dll')] = v['version']
+            t.setdefault('libraries', {}).setdefault(d, g)
     return table
 
 

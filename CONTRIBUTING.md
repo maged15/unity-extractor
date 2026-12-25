@@ -11,7 +11,7 @@ Open an issue with the form "A game does not recover" or "Wrong result". It asks
 
 - **The output of the run**: the lines the command prints, or the "Details" box of the window. The last lines and any
   traceback matter most.
-- **`recovery-report.json`** from the project folder, if the run got that far. It has the tool's version (`tool`), the
+- **`recovery-report.json`** from the project folder, if the run got that far. It has the tool's version (`version`), the
   Unity version, counts, `problems` and what happened to each assembly.
 
 Before you send them, open them in a text editor and remove:
@@ -42,7 +42,7 @@ The other programs that a recovery needs (.NET SDK or Unity, `ilspycmd`, `ffmpeg
 
     python -m unittest discover -s tests -v
 
-They need no Unity and no game. GitHub runs them on every push and pull request, on Linux and Windows, with Python 3.11
+They need no Unity and no game. GitHub runs them on every push and pull request, on Linux, Windows and macOS, with Python 3.11
 and 3.13.
 
 ### Il2Cpp behaviour test

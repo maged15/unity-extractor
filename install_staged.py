@@ -109,7 +109,8 @@ def main():
             sys.exit(3)                                                 # update.py passes it on
         return
     if blocking and '--anyway' not in sys.argv:
-        sys.exit('not installed: ' + ', '.join(blocking))
+        print('not installed: ' + ', '.join(blocking), file=sys.stderr)
+        sys.exit(3)
     if backup.exists() and any(backup.iterdir()):
         sys.exit(f'{backup} is not empty')
     if sum(p.stat().st_size for p in files) * 2 > shutil.disk_usage(project).free:

@@ -266,7 +266,7 @@ class Writer:
 
         def plain(i):
             i = real(i)
-            while i.op in ('zx', 'sx', 'tr'):
+            while i.op in ('zx', 'sx', 'tr') and min(i.w, real(i.a[0]).w) >= 32:          # not (byte)k, which is another place than k
                 i = real(i.a[0])
             return i
 

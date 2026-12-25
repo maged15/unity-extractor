@@ -13,7 +13,6 @@ and [not there yet](README.md#not-there-yet).
 - Build the large released game again with the fixes made since it was compared, and play the result.
 - Open and build the small Il2Cpp game in the Unity version it was made with (2020.3), and play it.
 - Open the Unity 2023.2 and 6000.6 recoveries in Unity.
-- Find out why Unity's import drops one terrain tree.
 - Recover all scenes of the Unity 6000.6 build.
 
 ## Open, not planned for a date

@@ -173,7 +173,7 @@ def pieces(text):
     out, deep, start, quote = [], 0, 0, None
     for k, c in enumerate(text):
         if quote:
-            quote = None if c == quote and (text[k - 1] != '\\' or text[k - 2:k] == '\\\\') else quote
+            quote = None if c == quote and (k - len(text[:k].rstrip('\\'))) % 2 == 0 else quote
         elif c in '"\'':
             quote = c
         elif c in '([{' or c == '<' and re.match(r'[\w<>\[\],.?:() ]*>(?=[\w (>,?\[.)]|$)', text[k + 1:]) and text[k - 1:k] != ' ':
@@ -199,6 +199,8 @@ def before_base(text):
         count += 1
         name = f'BeforeConstructor{count}'
         names = [re.sub(r'\s*=.*', '', p).split(' ')[-1] for p in params]
+        if any(re.search(rf'(?<![\w.]){re.escape(n)}\s*(?:\+\+|--|[+\-*/%&|^]?=(?!=))|(?:\+\+|--)\s*{re.escape(n)}\b', m['before']) for n in names):
+            return m[0]
         clean = [re.sub(r'^(?:\[[^\]]*\] )*(?:params |this )?(.*?)(?: = .*)?$', r'\1', p) for p in params]
         local = dict((n, t) for t, n in re.findall(rf'(?m)^{i}\t((?!return |throw |await |goto )[\w(][\w<>\[\],.?:() ]*?) (\w+)(?:;| =(?!=)[^\n]*|)$', m['before']))
         used = lambda t: [n for n in local if re.search(rf'(?<![\w.]){n}\b', t)]
@@ -284,8 +286,9 @@ class Scripts:
             if f == 'package' and (p := owner.get(a)) in self.packages:
                 known = {c for v in self.table[p]['assemblies'].values() for c in v}
                 for ns, n, public, inner in dll_types.types((self.managed / f'{a}.dll').read_bytes(), 0x20):
-                    if public and not inner and '`' not in n and f'{ns}.{n}' not in known:
-                        newer.setdefault(p, f'{ns}.{n}')
+                    full = f'{ns}.{n}' if ns else n
+                    if public and not inner and '`' not in n and full not in known:
+                        newer.setdefault(p, full)
         recommended = {}
         if self.editor:
             f = self.editor / 'Resources/PackageManager/Editor/manifest.json'
@@ -476,7 +479,8 @@ class Scripts:
         name = last(m[1])
         if not hasattr(self, 'every'):
             self.every = [('/' if inner else ns + '.' if ns else '') + n for p in self.managed.glob('*.dll') for ns, n, _, inner in dll_types.types(p.read_bytes())]
-        return bool(name) and all(t in self.inert for t in self.every if last(t) == name)
+        found = [t for t in self.every if last(t) == name]
+        return bool(found) and all(t in self.inert for t in found)
 
     def engine_type(self, name):
         if not hasattr(self, 'engine_names'):
@@ -578,6 +582,8 @@ class Scripts:
         notes = self.tidy(a, folder)
         tries = {}
         for kind in self.kinds():
+            if kind != 'game' and not self.references(kind):
+                continue
             for _ in range(6):
                 bad = self.compile(a, folder, kind)
                 if not bad or not self.repair(bad):
@@ -699,7 +705,7 @@ class Scripts:
                 bad = self.compile(a, folder, kind)
                 if not bad or not self.repair(bad):
                     break
-            want = {Path(b[0]).resolve().relative_to(folder.resolve()) for b in bad if b[0]}
+            want = {Path(b[0]).resolve().relative_to(folder.resolve()) for b in bad if b[0] and Path(b[0]).resolve().is_relative_to(folder.resolve())}
             for _, _, code, message in bad:                              # a class of the compiler's inside another file
                 for x in re.findall(r"in the type '([\w.]+)|^'([\w.]+)\.\w+' is inaccessible", message) if code in ('CS0426', 'CS0122', 'CS0117') else ():
                     want |= where[(x[0] or x[1]).split('.')[-1]]

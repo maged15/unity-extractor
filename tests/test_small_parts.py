@@ -2,8 +2,10 @@
 
 Everything here is made up on the spot, needs no UnityPy, no network, and writes only inside
 temporary folders."""
-import math, shutil, sys, tempfile, unittest, zlib
+import io, json, math, pickle, shutil, struct, sys, tempfile, unittest, zlib
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -68,6 +70,22 @@ class YamlParsing(unittest.TestCase):
         self.assertEqual(project_text.parse('m_Path: "C:\\\\\\\n  next"\n'), {'m_Path': 'C:\\next'})
         self.assertEqual(project_text.parse('m_Path: "a\\\n  b"\n'), {'m_Path': 'ab'})
 
+    def test_unquote_escaped_backslashes_and_unicode(self):
+        """An escaped backslash before 0, x, e, space, quote, or U must stay literal text."""
+        self.assertEqual(project_text.unquote(r'"C:\\0"'), 'C:\\0')
+        self.assertEqual(project_text.unquote(r'"C:\\x41"'), 'C:\\x41')
+        self.assertEqual(project_text.unquote(r'"C:\\e"'), 'C:\\e')
+        self.assertEqual(project_text.unquote(r'"C:\\ "'), 'C:\\ ')
+        self.assertEqual(project_text.unquote(r'"C:\\' + "'" + '"'), "C:\\'")
+        self.assertEqual(project_text.unquote(r'"\U00000022"'), '"')
+        self.assertEqual(project_text.unquote(r'"\0"'), '\0')
+        self.assertEqual(project_text.unquote(r'"\x41"'), 'A')
+
+    def test_parse_flow_map_with_brackets_in_quotes(self):
+        """Brackets inside quoted flow values must not alter flow collection depth."""
+        self.assertEqual(project_text.parse('m_Map: {a: "{hello", b: 1}\nm_Next: 2\n'), {'m_Map': {'a': '{hello', 'b': '1'}, 'm_Next': '2'})
+        self.assertEqual(project_text.parse('m_Map: {a: "}",\n  b: 1}\n'), {'m_Map': {'a': '}', 'b': '1'}})
+
     def test_fields_preserves_order_blocks_and_empty_body(self):
         """Top-level object fields stay in order and rebuild the document byte for byte."""
         self.assertEqual(project_text.fields(b'--- !u!1 &1\nGameObject:\n'), (['--- !u!1 &1', 'GameObject:'], []))
@@ -104,6 +122,19 @@ class YamlParsing(unittest.TestCase):
         self.assertEqual(
             project_text.fields(doc_after),
             (['--- !u!114 &1', 'MonoBehaviour:'], [['m_First', '  m_First: 0\n'], ['a:b', '  "a:b": 1\n']]),
+        )
+
+    def test_fields_preserves_blank_line_in_single_quoted_folded_string(self):
+        """Blank lines inside single-quoted folded strings must stay, without adding one after the last field."""
+        doc = b"--- !u!1 &5\nGameObject:\n  m_Name: 'alpha\n  beta\n\n  gamma'\n"
+        self.assertEqual(
+            project_text.fields(doc),
+            (['--- !u!1 &5', 'GameObject:'], [['m_Name', "  m_Name: 'alpha\n  beta\n\n  gamma'\n"]]),
+        )
+        last = b"--- !u!1 &5\nGameObject:\n  m_Name: 'Hero: 1'\n"
+        self.assertEqual(
+            project_text.fields(last),
+            (['--- !u!1 &5', 'GameObject:'], [['m_Name', "  m_Name: 'Hero: 1'\n"]]),
         )
 
 
@@ -284,6 +315,28 @@ class ProjectNamingAndVersions(unittest.TestCase):
         got = install_staged.with_scenes(base, [('Assets/A.unity', guid), ('Assets/A.unity', guid)])
         self.assertEqual(got.count(guid), 1)
 
+    def test_install_staged_apply_broken_link_exits_3(self):
+        """Applying staged files with a broken link must exit with code 3 and leave the project untouched."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            staged, project, run, backup = (root / n for n in ('staged', 'project', 'run', 'backup'))
+            for p in (staged / 'Assets', project / 'Assets', run):
+                p.mkdir(parents=True)
+            for name in ('project-index', 'merge'):
+                (run / f'{name}.pkl').write_bytes(pickle.dumps({}))
+            target = project / 'Assets/Main.unity'
+            target.write_text('original', encoding='utf-8')
+            (project / 'Assets/Main.unity.meta').write_text('guid: ' + 'c' * 32 + '\n', encoding='utf-8')
+            (staged / 'Assets/Main.unity').write_text('%YAML 1.1\n--- !u!1 &1\nGameObject:\n  o: {fileID: 5}\n', encoding='utf-8')
+            (staged / 'Assets/Main.unity.meta').write_text('guid: ' + 'c' * 32 + '\n', encoding='utf-8')
+            argv = ['install_staged.py', str(staged), str(project), str(run), '--apply', str(backup)]
+            with patch.object(sys, 'argv', argv), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as e:
+                    install_staged.main()
+            self.assertEqual(e.exception.code, 3)
+            self.assertEqual(target.read_text(encoding='utf-8'), 'original')
+            self.assertFalse(backup.exists())
+
 
 class CurveSampling(unittest.TestCase):
     def test_sample_clamping_negatives_linear_cubic_nan_and_stepped_interior(self):
@@ -326,6 +379,14 @@ class NewerPackages(unittest.TestCase):
         self.assertEqual((got['version'], got['since'], got['needs']), ('1.0', {'P.More': '2.0'}, {'a': '1', 'b': '1'}))
         self.assertEqual(got['assemblies'], {'P': {'P.A': 'g1', 'P.B': 'g2'}, 'P.More': {'P.C': 'g3'}})
 
+    def test_a_table_learns_precompiled_libraries_of_a_newer_version(self):
+        import package_table
+        old = {'p': {'version': '1.0', 'needs': {}, 'assemblies': {}, 'libraries': {'Old.dll': 'g1'}}}
+        new = {'p': {'version': '2.0', 'needs': {}, 'assemblies': {}, 'libraries': {'Old.dll': 'g9', 'New.dll': 'g2'}}}
+        got = package_table.later(old, new)['p']
+        self.assertEqual(got['libraries'], {'Old.dll': 'g1', 'New.dll': 'g2'})
+        self.assertEqual(got['since'], {'New': '2.0'})
+
     def test_the_library_of_a_newer_version_asks_for_that_version(self):
         import json
         import scripts
@@ -339,6 +400,29 @@ class NewerPackages(unittest.TestCase):
                 x.sort_out()
                 shutil.rmtree(x.work)
                 self.assertEqual((name, x.packages), (name, {'com.unity.purchasing': version}))
+
+
+class DllTypes(unittest.TestCase):
+    @staticmethod
+    def _dll(*types):
+        text, at = b'\0', {'': 0}
+        for w in {w for ns, n, _ in types for w in (ns, n)} - {''}:
+            at[w] = len(text)
+            text += w.encode() + b'\0'
+        rows = struct.pack('<IBBBBQQ', 0, 2, 0, 0, 1, 1 << 0 | 1 << 2, 0) + struct.pack('<2I', 1, len(types)) + bytes(10)
+        rows += b''.join(struct.pack('<I5H', flags, at[n], at[ns], 0, 1, 1) for ns, n, flags in types)
+        head = b'BSJB' + struct.pack('<HHI', 1, 1, 0) + struct.pack('<I', 4) + b'v4\0\0' + struct.pack('<HH', 0, 2)
+        start = len(head) + 8 + 4 + 8 + 12
+        head += struct.pack('<II', start, len(rows)) + b'#~\0\0' + struct.pack('<II', start + len(rows), len(text)) + b'#Strings\0\0\0\0'
+        return b'MZ' + head + rows + text
+
+    def test_types_skips_earlier_bsjb_bytes(self):
+        """A DLL containing BSJB bytes before its metadata header must still be parsed."""
+        import dll_types
+        valid = self._dll(('Mine', 'Widget', 1), ('Mine', 'IWidget', 0x21))
+        data = b'MZ...BSJB garbage...' + valid
+        self.assertEqual(dll_types.types(data), [('Mine', 'Widget', True, False), ('Mine', 'IWidget', True, False)])
+        self.assertEqual(dll_types.types(data, 0x20), [('Mine', 'IWidget', True, False)])
 
 
 if __name__ == '__main__':

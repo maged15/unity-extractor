@@ -568,7 +568,7 @@ class SameNames(unittest.TestCase):
     def test_what_a_constructor_does_before_the_other_one(self):
         import scripts
         for t, want in (('a, f(b, c), "x, y", new D<int, F<G>>(1, 2)', ['a', 'f(b, c)', '"x, y"', 'new D<int, F<G>>(1, 2)']), ('a < b, c', ['a < b', 'c']), ('D<int, F> a, (int, int) b', ['D<int, F> a', '(int, int) b']),
-                        ('(C x) => x.y, 2', ['(C x) => x.y', '2']), ('', [])):
+                        ('(C x) => x.y, 2', ['(C x) => x.y', '2']), ('a, "x\\\\\\", b", c', ['a', '"x\\\\\\", b"', 'c']), ('"x\\\\", b', ['"x\\\\"', 'b']), ('', [])):
             self.assertEqual(scripts.pieces(t), want)
         text = '\tpublic A(int x, string s = null)\n\t{\n\t\tList<int> list = new List<int>();\n\t\tlist.Add(x);\n\t\tbase._002Ector(K.A, list);\n\t\tb = 1;\n\t}\n'
         got = scripts.before_base(text)
@@ -578,7 +578,7 @@ class SameNames(unittest.TestCase):
         self.assertIn(': base((BeforeConstructor1(x, s, out List<int> list), K.A).Item2, list)', got)
         self.assertIn('private static bool BeforeConstructor1(int x, string s, out List<int> list_out)', got)
         self.assertIn('\t\tlist_out = list;\n\t\treturn true;\n', got)
-        for other in (text.replace('int x', 'ref int x'), text.replace('K.A, list', '')):
+        for other in (text.replace('int x', 'ref int x'), text.replace('K.A, list', ''), text.replace('list.Add(x);', 'x = x + 1;'), text.replace('list.Add(x);', 'x++;')):
             self.assertEqual(scripts.before_base(other), other)
 
     def test_an_event_the_compiler_wrote(self):
@@ -604,13 +604,25 @@ class SameNames(unittest.TestCase):
             x = scripts.Scripts(Path(d), None, [], None)
             x.inert = {'Mine.Plain', 'Mine.Twice'}
             says = lambda c: f"'{c}' does not contain a definition for '_002Ector'"
-            self.assertEqual([x.harmless(says(c)) for c in ('Plain', 'Plain<int>', 'Twice', 'Busy')], [True, True, False, False])
+            self.assertEqual([x.harmless(says(c)) for c in ('Plain', 'Plain<int>', 'Twice', 'Busy', 'UnknownBase')], [True, True, False, False, False])
             f = Path(d) / 'A.cs'
             f.write_text('a = 1;\nbase._002Ector();\n')
             self.assertTrue(x.repair([(str(f), 2, 'CS0117', says('Plain'))]))
             self.assertEqual(f.read_text(), 'a = 1;\n\n')
             f.write_text('a = 1;\nbase._002Ector();\n')
             self.assertFalse(x.repair([(str(f), 2, 'CS0117', says('Busy'))]))
+
+    def test_global_namespace_interface_does_not_mark_package_newer(self):
+        import scripts
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'Pkg.dll').write_bytes(dll(('', 'IKnown', 0x21)))
+            x = scripts.Scripts(Path(d), None, [], None)
+            x.version = '2022.3.1f1'
+            x.table = {'com.example.pkg': {'version': '1.0.0', 'needs': {}, 'assemblies': {'Pkg': {'IKnown': 'a' * 32}}, 'libraries': {}}}
+            x.listed = {'com.example.pkg': {'2022.3': '2.0.0'}}
+            x.sort_out()
+            shutil.rmtree(x.work)
+            self.assertEqual(x.packages, {'com.example.pkg': '1.0.0'})
 
 
 class Clashes(unittest.TestCase):

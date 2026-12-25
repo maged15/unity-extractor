@@ -8,9 +8,16 @@ KEY = re.compile(r'("(?:[^"\\]|\\.)*"|\'(?:[^\']|\'\')*\'|[^\s"\'{\[#-][^:]*?|-?
 
 def unquote(s):
     if s[:1] == '"':
-        body = re.sub(r'\\x([0-9A-Fa-f]{2})', r'\\u00\1', s[1:-1])
-        body = body.replace("\\'", "'").replace('\\ ', ' ').replace('\\e', '\\u001b').replace('\\0', '\\u0000')
-        body = re.sub(r'\\U([0-9A-Fa-f]{8})', lambda m: chr(int(m[1], 16)), body)
+        def esc(m):
+            c = m[1]
+            if c == '\\':
+                return '\\\\'
+            if c[0] == 'x':
+                return '\\u00' + c[1:]
+            if c[0] == 'U':
+                return json.dumps(chr(int(c[1:], 16)))[1:-1]
+            return {"'": "'", ' ': ' ', 'e': '\\u001b', '0': '\\u0000'}[c]
+        body = re.sub(r'\\(\\|x[0-9A-Fa-f]{2}|U[0-9A-Fa-f]{8}|[\' e0])', esc, s[1:-1])
         try:
             return json.loads('"' + body + '"', strict=False)
         except ValueError:
@@ -34,6 +41,30 @@ def closed(s, q):
             return True
         i += 1
     return False
+
+
+def flow_depth(v):
+    """Bracket depth of a flow collection, ignoring brackets inside quoted strings."""
+    depth, q, i = 0, '', 0
+    while i < len(v):
+        c = v[i]
+        if q:
+            if q == '"' and c == '\\':
+                i += 2
+                continue
+            if c == q:
+                if q == "'" and v[i + 1:i + 2] == "'":
+                    i += 2
+                    continue
+                q = ''
+        elif c in '"\'':
+            q = c
+        elif c in '{[':
+            depth += 1
+        elif c in '}]':
+            depth -= 1
+        i += 1
+    return depth
 
 
 class Parser:
@@ -98,7 +129,7 @@ class Parser:
                 blank = 0
             return unquote(v.rstrip())
         if v[:1] in ('{', '['):
-            while v.count('{') + v.count('[') > v.count('}') + v.count(']') and self.i < len(self.lines):
+            while flow_depth(v) > 0 and self.i < len(self.lines):
                 v += ' ' + self.lines[self.i].strip()
                 self.i += 1
             return self.flow(v)
@@ -187,6 +218,6 @@ def fields(doc):
             out.append([unquote(m[1]), line + '\n'])
         elif out and line != '':
             out[-1][1] += line + '\n'
-        elif out and line == '' and '"' in out[-1][1]:
+        elif out and line == '' and ('"' in out[-1][1] or "'" in out[-1][1]):
             out[-1][1] += '\n'       # blank line inside a folded string
     return head, out

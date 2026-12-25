@@ -6,7 +6,7 @@ Start
 With arguments it is the command line:  unity-extractor.bat recover "<game folder>" "<new project folder>"
 
 Not inside, because they may not be passed on or are too large. Without one the rest still works.
-  A Unity editor, or the .NET SDK (https://dotnet.microsoft.com/download): recovering the game's code as source.
+  Any Unity editor from 2021.2 on, or the .NET SDK (https://dotnet.microsoft.com/download): recovering the game's code as source.
   ffmpeg with libvorbis on your PATH (https://ffmpeg.org): most Vorbis sounds.
   fmod_toolkit, only for Vorbis sounds that ffmpeg cannot make again. It holds FMOD, which has a licence of its own:
       Windows: python\python.exe -m pip install fmod_toolkit==0.1.3

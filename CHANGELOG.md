@@ -18,6 +18,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 - Il2Cpp: `checked` arithmetic, `await` on a plain `Task`, static properties with a hidden setter.
 - Il2Cpp: generic code of Linux builds with exactly eight assemblies was not found.
 - Recovered source is compiled against the full class library of an installed Unity editor, where there is one.
+- 47 more Unity packages are known (input system, 2D animation and sprite shape, Cinemachine, visual scripting, netcode, XR,
+  purchasing 5, authentication 3, remote config and others), so a project gets Unity's own package in place of a recovered copy.
+  A package that the game has in a newer version than the table is noticed by its interfaces, and the newest version for that
+  Unity version is taken.
+- Il2Cpp: methods of .NET's own interfaces that a build left out because nothing called them are written again as methods that
+  throw a clear error; without them .NET refuses to load the class.
 
 ### Fixed
 
@@ -26,6 +32,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 - Il2Cpp, **wrong result**: an error behind a comparison like `x == 24 ? null : y` could leave the `try` block it belongs to,
   so its `catch` did not get it, when the same number was handed to a method right after. 0.2.0 has this fault.
 - Il2Cpp: internal errors that cost a method, and methods with thousands of blocks took longer than they had to.
+- Il2Cpp: a pointer or number and an object could stand in for each other in recovered code, which crashed Unity's Mono at run
+  time. Known null values are written right now; the rest is refused with an error that says so.
+- Small text, curve and file name faults: evaluating a stepped animation curve right on a keyframe returned the previous key's
+  value; quoted keys with colons, escaped quotes or braces in flow maps, nested flow lists, escaped backslashes in quoted
+  strings, blank lines in single-quoted folded strings, and trailing spaces or dots in file names were mishandled; duplicate new
+  scenes could be added twice to build settings; and custom modifiers on array elements of `IntPtr`/`UIntPtr` fields were missed.
+- Managed DLLs that contain the bytes `BSJB` before their metadata were read as empty, an unknown base class could have its late
+  `base._002Ector()` call removed, a constructor that changed a parameter before calling another one could pass the old value
+  on, and in-place `--apply` with broken links exited with code 1 instead of 3.
 
 ## 0.2.0 - 2026-12-25
 

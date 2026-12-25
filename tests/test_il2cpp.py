@@ -681,7 +681,7 @@ class OtherLibraries(unittest.TestCase):
 
     def test_types_that_are_opened(self):
         import assembly
-        self.assertEqual([assembly.reachable(0x100 | f) for f in (0, 1, 2, 3, 4, 5, 7)], [0x100, 0x101, 0x105, 0x105, 0x107, 0x105, 0x105])    # only one inside another has more than two states
+        self.assertEqual([assembly.reachable(0x100 | f) for f in (0, 1, 2, 3, 4, 5, 7)], [0x100, 0x101, 0x105, 0x105, 0x107, 0x105, 0x107])    # only one inside another has more than two states
 
     def test_a_field_without_a_name_in_the_source_stays_shut(self):
         self.assertFalse(self.writer({1}, True, name='<Total>k__BackingField').reach(0))

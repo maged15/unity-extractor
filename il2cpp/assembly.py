@@ -62,7 +62,7 @@ def signed(n):
 
 def reachable(flags):
     """A type's flags once the whole assembly may use it: a type outside every other is that already."""
-    return flags if flags & 7 < 2 else flags & ~7 | (7 if flags & 7 == 4 else 5)
+    return flags if flags & 7 < 2 else flags & ~7 | (7 if flags & 7 in (4, 7) else 5)
 
 
 class Assembly:
@@ -323,6 +323,8 @@ class Assembly:
             out[self.sig(it)] = it.name, args, it
             for text in PARENTS.get(it.name, ()):
                 name, parts = self.taken(text)
+                if name not in self.p.find and name.startswith(('System.ComponentModel.', 'System.Linq.')):
+                    continue                                                      # not of the core library: nothing says where it is
                 out.setdefault(self.spelled(text, args), (name, tuple(self.spelled(q, args) for q in parts), None))
         return out
 
@@ -672,7 +674,7 @@ class Assembly:
         for table, k in [x for x in self.opened if x[0] != 'TypeDef']:  # private becomes internal, protected becomes protected internal: Unity saves the same fields as before
             at, column = (self.my_fields[k], 0) if table == 'Field' else (self.my_methods[k], 2)
             r = list(self.rows[table][at - 1])
-            r[column] = r[column] & ~7 | (5 if r[column] & 7 == 4 else 3)
+            r[column] = r[column] & ~7 | (5 if r[column] & 7 in (4, 5) else 3)
             self.rows[table][at - 1] = tuple(r)
         self.code += bytes(-len(self.code) % 8)
         data_at = base + head + len(self.code)

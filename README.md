@@ -43,7 +43,7 @@ Unpack and start. Python and the shader decompiler are inside; nothing has to be
 
 Some parts need another program, which the download cannot include. Without it the rest still works:
 
-- The game's code as C# source: a Unity editor or the [.NET SDK](https://dotnet.microsoft.com/download).
+- The game's code as C# source: any Unity editor from 2021.2 on, or the [.NET SDK](https://dotnet.microsoft.com/download).
 - Most Vorbis sounds: [ffmpeg](https://ffmpeg.org) with libvorbis on your `PATH`. Those that ffmpeg cannot make again need the
   Python package `fmod_toolkit`, which has a licence of its own; `START-HERE.txt` has the command that adds it.
 
@@ -94,7 +94,7 @@ ignore rule like `*~` leaves these folders out.
 | | Works | Not yet |
 |---|---|---|
 | **Game folders** | Windows and Linux, also builds packed into one `data.unity3d`. Those from macOS are untested | Android, web and console builds |
-| **Unity versions** | 2022.3, which most of the work was done with. 2019.4 and 2020.3 with one game each. 2023.2 with one game, not opened in Unity yet | 6000.6: only some scenes came back. Other versions are untried |
+| **Unity versions** | 2022.3, which most of the work was done with. 2019.4 with two games, 2020.3 with one. 2023.2 with one game, not opened in Unity yet | 6000.3: recovered without its code. 6000.6: only some scenes came back. Other versions are untried |
 | **Code** | Mono. Il2Cpp for 64-bit x86, experimental | Il2Cpp for ARM |
 | **Shaders** | Direct3D 11, Direct3D 12, Vulkan, Metal, OpenGL, OpenGL ES | Some features of shader model 6, listed [below](#not-there-yet). DXIL was tested with shaders made for it, not yet with a game that ships it |
 | **Render pipelines** | Built-in, Universal | The High Definition pipeline is untried |
@@ -301,7 +301,7 @@ a command the window opens. Some options of `recover`; `--help` lists all of the
 | `--paths overrides.json` | Decide [where assets go](docs/recovery.md#choose-where-assets-go). Paths the game itself records are used automatically |
 | `--jobs 2` | How many parts of the work are done at once (4 if not given). On Windows and macOS each opens the game itself, so only as many are started as fit into the free memory |
 
-`python -m unittest discover tests` checks an installation without needing a game.
+`python -m unittest discover -s tests` checks an installation without needing a game.
 
 ## Help and contribute
 
