@@ -25,4 +25,9 @@ The programs of 112 test shaders and of compute shaders were compiled to DXIL, p
 recovered, and drawn beside their originals. On Vulkan they look the same, but for a last digit of reduced precision in one
 and for three where Unity's own Vulkan version was the wrong one. On OpenGL 158 of 235 pictures are the same; 66 of the
 others differ with Direct3D 11 code as well, mostly for its depth direction, and 11 were not looked into. Compute shaders and
-a pixel shader with wave, quad and lane operations gave the same results on Vulkan. What is missing: a game that ships DXIL, and a run on Direct3D 12 itself.
+a pixel shader with wave, quad and lane operations gave the same results on Vulkan. Another 100
+small compute programs (number formats, conversions, wave operations, layouts of constant buffers) were compiled to DXIL,
+recovered and compiled to DXIL again: old and new gave the same numbers bit for bit, both through the same translation to
+Vulkan.
+
+**What is missing:** a game that ships DXIL, and a run of DXIL on Direct3D 12 itself. Unity compiles it only on Windows.

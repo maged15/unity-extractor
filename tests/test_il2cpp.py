@@ -980,23 +980,30 @@ class Raising(unittest.TestCase):
         self.assertFalse(self.checks(0x500))
 
     def test_only_what_does_nothing_but_raise_is_taken_for_its_error(self):
-        call = lambda at, to: (at, 5, 'call', hex(to))
-        write, test, jump = (0x40, 3, 'mov', 'dword ptr [rcx], eax'), (0x40, 3, 'test', 'eax, eax'), (0x43, 2, 'je', '0x90')
-        code = {0x100: [call(0x105, 0x900)],                                       # a null reference, and nothing else
-                0x200: [call(0x205, 0x700), call(0x20a, 0x900)],                    # a finally block: a method of the game, then the error
-                0x300: [write, call(0x305, 0x900)], 0x400: [test, jump, call(0x405, 0x900)],
-                0x500: [call(0x505, 0x800), call(0x50a, 0x900)],                    # a helper nobody knows comes first
-                0x600: [write, test, jump, call(0x605, 0x800), call(0x60a, 0xa00)],  # the runtime's own: it names the error
-                0xb00: [call(0xb05, 0x200)], 0xc00: [call(0xc05, 0x600)], 0xd00: [call(0xd05, 0xe00), call(0xd0a, 0x900)]}
+        call = lambda to: (5, 'call', hex(to))
+        write, test, jump = (3, 'mov', 'dword ptr [rcx], eax'), (3, 'test', 'eax, eax'), (2, 'je', '0x90')
+        code = {0x100: [call(0x900)],                                  # a null reference, and nothing else
+                0x200: [call(0x700), call(0x900)],                     # a finally block: a method of the game, then the error
+                0x300: [write, call(0x900)], 0x400: [test, jump, call(0x900)],
+                0x500: [call(0x800), call(0x900)],                     # a helper nobody knows comes first
+                0x600: [write, test, jump, call(0x800), call(0xa00)],  # the runtime's own: it names the error
+                0xb00: [call(0x200)], 0xc00: [call(0x600)], 0xd00: [call(0xe00), call(0x900)],
+                0xf00: [(5, 'jmp', '0x600'), call(0x700)]}             # what is behind the jump belongs to the next function
+        listing = {}
+        for a, rows in code.items():
+            at, listing[a] = a, []
+            for row in rows:
+                listing[a].append((at, *row))
+                at += row[0]
         r = object.__new__(lift.Runtime)
         r.p = SimpleNamespace(at_code={0x700: [(1, None)]})
         r.what = {0x900: 'null', 0xa00: 'raise', 0xe00: 'init'}.get
-        r.code = lambda a: code.get(a, [])
+        r.code = lambda a: listing.get(a, [])
         r.ends_here = lambda a: False
         r.endings = {0x600}
-        r.names_error = lambda c: 'System.InvalidCastException' if c is code[0x600] else None
-        r.error = lambda a, depth=0: {0x800: None, 0x700: None, 0xe00: None, 0x600: 'System.InvalidCastException', 0xc00: 'System.InvalidCastException'}.get(a, 'System.NullReferenceException')
-        self.assertEqual({a: r.fails(a) for a in code}, {**dict.fromkeys(code), 0x100: 'System.NullReferenceException', 0x600: 'System.InvalidCastException', 0xc00: 'System.InvalidCastException'})
+        r.names_error = lambda c: 'System.InvalidCastException' if c and c[0][0] == 0x600 else None
+        self.assertEqual({a: r.fails(a) for a in code}, {
+            **dict.fromkeys(code), 0x100: 'System.NullReferenceException', **dict.fromkeys((0x600, 0xc00, 0xf00), 'System.InvalidCastException')})
 
     def test_the_check_of_a_new_delegate(self):
         x = x64.X64.__new__(x64.X64)

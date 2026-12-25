@@ -199,7 +199,7 @@ class Runtime:
         if self.what(a) == 'null':
             return NULL
         try:
-            code = self.code(a)[:60]
+            code = self.reached(a)[:60]
         except (KeyError, Unknown):
             return None
         if name := self.names_error(code):
@@ -229,13 +229,31 @@ class Runtime:
         return None
 
     @functools.lru_cache(None)
+    def reached(self, a):
+        """The instructions a function can get to: its listing goes on into the functions behind it."""
+        code = {c[0]: c for c in self.code(a)}
+        todo, seen = [a], set()
+        while todo:
+            at = todo.pop()
+            while at in code and at not in seen:
+                seen.add(at)
+                _, size, op, args = code[at]
+                to = args.split(', ')[-1].lstrip('#')
+                if op not in ('call', 'bl') and to.startswith('0x') and (op[0] == 'j' or op == 'b' or op[:2] in ('b.', 'cb', 'tb')):
+                    todo.append(int(to, 16))
+                if op.split(' ')[-1] in ('ret', 'jmp', 'b', 'br', 'ud2', 'int3', 'brk', 'udf', 'hlt'):
+                    break
+                at += size
+        return [code[at] for at in sorted(seen)]
+
+    @functools.lru_cache(None)
     def fails(self, a, depth=0):
         """The exception of a function that does nothing but raise it. A part of a method that the compiler moved out, such as a
         finally block that throws, ends in an error as well, but does the method's own work before."""
         e = self.error(a)
         if e is None or self.what(a) == 'null':
             return e
-        code = self.code(a)
+        code = self.reached(a)
         if self.names_error(code):
             return e
         inside, piece, plain = {c[0] for c in code}, False, True

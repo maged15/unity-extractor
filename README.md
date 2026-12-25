@@ -140,6 +140,11 @@ short time. The large game has not been built again since the last fixes. In det
   interpolated physics object in the frame it is made in, so what the game drops lands in the wrong place, and the report now
   warns of it. On OpenGL its picture is wrong. Multiplayer, saving and longer play were not tried
 
+**Shaders on Direct3D itself:** test shaders made for this, recovered from Direct3D 11 code and put into a build beside their
+originals, were drawn on a Windows machine with Microsoft's software renderer. On Direct3D 11 all 236 pictures are the same bit
+for bit, on Direct3D 12 231 are. In four of the other five the original reads values that nobody set and changes from run to
+run, and in one the last digits of `min16float` differ. No graphics card and no DXIL was part of that.
+
 The three-way update was tried on a small game made for it, in two versions and with edits of every kind in between; the
 result was opened and built in Unity and compared with the real newer version. Editing in place was used to bring the
 one large game from one release to the next.
