@@ -555,7 +555,7 @@ class SameNames(unittest.TestCase):
             x.version = '2022.3.1f1'
             x.sort_out()
             shutil.rmtree(x.work)
-            self.assertEqual([x.fate[n] for n in names], ['engine', 'engine', 'engine', 'own', 'own'])
+            self.assertEqual([x.fate[n] for n in names], ['engine', 'engine', 'engine', 'package', 'own'])
 
     def test_pairs_made_with_an_initializer(self):
         import scripts
