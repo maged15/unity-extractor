@@ -1119,6 +1119,8 @@ class Lifter:
             o, t = real(c.a[0]), c.t
             if t.value:
                 b.sure.append((o, t))
+                if error == CAST:
+                    b.check = c, error
                 return
             e = self.emit(E('as' if soft else 'cast', (o,), 64, False, t))         # `x as T` without a check of its own: null, and the use of it fails
             b.casts.append((o, e))

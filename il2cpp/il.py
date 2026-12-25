@@ -8,7 +8,7 @@ from assembly import PROPERTIES, packed
 from machine import E, as_int, binary, compare, const, isc, negate, real, tr, zx
 from program import Type, prim
 from native import Border
-from shapes import BYTES, NULL, RANGE, SIGNED, TooLong, Unknown
+from shapes import BYTES, CAST, NULL, RANGE, SIGNED, TooLong, Unknown
 
 RUNTIME = {'kfield', 'rgctx', 'objklass', 'ancestor', 'klass', 'helper', 'helped', 'code', 'statics'}
 FINALLY = 'finally'
@@ -201,7 +201,7 @@ class Writer:
         notes = {}
 
         def touched(b):
-            """[(objects used, arrays read or written, whether anything happens)] of the statements of a block."""
+            """[(objects used, arrays read or written, whether anything happens, objects unboxed)] of the statements of a block."""
             if b.index not in notes:
                 out = notes[b.index] = []
                 for q in b.stmts:
@@ -210,7 +210,7 @@ class Writer:
                     if q.op in ('cast', 'as'):
                         out.append((id(real(q.a[0])), id(q), None))
                         continue
-                    objects, arrays = set(), set()
+                    objects, arrays, opened = set(), set(), set()
                     for w in (q, *(w for v in self.parts(q) for w in self.inside(v) if w.op not in STATEMENTS)):
                         if w.op in ('load', 'store', 'addr') and w.a[0] in ('obj', 'elem', 'unboxed'):
                             objects.add(id(real(w.a[1])))
@@ -218,12 +218,15 @@ class Writer:
                                 arrays.add(id(real(w.a[1])))
                         elif w.op in ('len', 'throw'):
                             objects.add(id(real(w.a[0])))
+                        elif w.op == 'unbox':
+                            objects.add(id(real(w.a[0])))
+                            opened.add(id(real(w.a[0])))
                         elif w.op == 'call' and w.a[3] and not self.m.methods[w.a[0]].flags & 0x10:
                             objects.add(id(real(w.a[3][0])))
                         elif w.op == 'either':
                             objects.add(id(real(w.a[1].a[3][0])))
                     if objects or q.op in HAPPENS:
-                        out.append((objects, arrays, q.op in HAPPENS))
+                        out.append((objects, arrays, q.op in HAPPENS, opened))
             return notes[b.index]
 
         def repeated(b, v, which):
@@ -241,7 +244,7 @@ class Writer:
                                 x = real(x)
                                 if id(x) in same:
                                     more.add(id(e))
-                                met = met or any(w.op == 'addr' and w.a[0] in ('elem', 'obj')[:2 - which] and id(real(w.a[1])) in same for w in self.inside(x))
+                                met = met or any(w.op == 'addr' and w.a[0] in (('elem', 'obj'), ('elem',), (), ())[which] and id(real(w.a[1])) in same for w in self.inside(x))
                     if not met and (n.index, frozenset(more)) not in seen:
                         seen.add((n.index, frozenset(more)))
                         todo.append((n, more))
@@ -272,8 +275,10 @@ class Writer:
         for b in rows:
             c, error = b.check
             c = real(c)
-            v, which = None, int(error == RANGE)
-            if which:                                       # without a length in it, no later use is known to make the same check
+            v, which = None, {RANGE: 1, CAST: 3}.get(error, 0)
+            if which == 3:                                  # what is unboxed only later, elsewhere or not at all still has to be of that type here
+                v = real(c.a[0])
+            elif which:                                       # without a length in it, no later use is known to make the same check
                 v = next((real(w.a[0]) for w in self.inside(c) if w.op == 'len'), None)
             elif c.op == 'cmp' and c.a[0] == 'ne' and any(isc(real(y), 0) for y in c.a[1:]):
                 v = next(real(y) for y in c.a[1:] if not isc(real(y), 0))
@@ -1522,6 +1527,11 @@ class Writer:
             self.mark(yes)
             self.statement(a[1])
             return self.mark(end)
+        if op == 'check' and a[1] == CAST:                                # the instruction that makes the same check, for nothing but its error
+            c = real(a[0])
+            self.push(c.a[0])
+            self.token(0x79, self.asm.token(c.t))
+            return self.op(0x26)
         if op == 'check':
             fine = self.label()
             self.branch(a[0], fine)

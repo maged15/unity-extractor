@@ -124,4 +124,27 @@ public static class T
         catch (Bad) { try { May(k + 1, 2); } catch (Bad e) { log += "i" + e.code; } finally { log += "g"; } }
         finally { try { May(k, 3); } catch (InvalidOperationException) { log += "o"; } }
     }
+
+    [MethodImpl(MethodImplOptions.NoInlining)] static object Boxed(int k) { return k == 2 ? "no" : k == 3 ? null : k == 1 ? (object)2.5f : k; }
+
+    // a cast that fails in a try block, of a value that is used only behind it (one that nobody uses is not made in the build at all)
+    public static void M0010(int k)
+    {
+        log = ""; int n = 1, i = 0;
+        while (i++ < 3)
+        {
+            try { log += "t" + i; n += (int)Boxed(k & 3); }
+            finally { count = n & 7; log += "f" + i; }
+        }
+        log += n;
+    }
+
+    // a handler inside a try block with a finally block, which passes on what it does not take
+    public static void M0011(int k)
+    {
+        log = ""; k = K(k);
+        try { May(k, 3); try { May(k, 2); if ((k & 3) == 1) throw new InvalidOperationException("t"); log += "q"; } catch (Exception e) when (count > 3) { log += "h" + e.Message; } count = 5; }
+        finally { log += "f"; }
+        log += "z";
+    }
 }

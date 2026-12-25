@@ -396,7 +396,9 @@ class X64(Lifter):
                     rows.append((len(got[1]), t))
             if not rows:
                 break
-            for _, t in sorted(rows, key=lambda r: (-depth(r[1]), r[0])):
+            there = guards.dominators(start, blocks)[0]
+            whole = [r for r in rows if all(b in there for b, c in chains.items() if c and r[1] in c)]
+            for _, t in sorted(whole or rows, key=lambda r: (-depth(r[1]), r[0])):
                 left.remove(t)
                 wanted = {b for b, c in chains.items() if c and t in c} | {u.begin for u in self.trys if u.up is t}
                 t.first, t.body = guards.region(t, wanted, start, blocks, chains, self.trys)
@@ -417,6 +419,9 @@ class X64(Lifter):
                 self.trys.append(t)
         if any(c and t in c for t in left for c in chains.values()):
             raise Unknown('a try block that cannot be placed')
+        there = guards.dominators(start, blocks)[0]
+        if any(b in there and any(b not in t.body for t in c) for b, c in chains.items() if c):
+            raise Unknown('a try block without all of its code')
         ways, inside = collections.Counter(n for b in blocks.values() for n in b.next), {}
         for t in self.trys:
             for b in t.body:
