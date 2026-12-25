@@ -889,9 +889,14 @@ class Lifter:
                 self.moved.add((id(t), v))
                 self.changed = True
                 self.settle_down(v[1])
+        one = None
         for b, v, value in self.promises:
             for q in b.preds:
-                if q.done and b.index in q.live and q in b.loop and not self.equal(self.get(v, q), value):
+                if q.done and b.index in q.live and q in b.loop and not self.equal(x := real(self.get(v, q)), value):
+                    if x.op == 'phi':                                        # a loop inside this one that leaves it alone shows only now
+                        one = self.settled() if one is None else one
+                        if one.get(id(x)) is not None and self.equal(one[id(x)], value):
+                            continue
                     self.banned.add((b.index, v, 'through'))
                     self.hints.get((b.index, v), {}).pop('through', None)
                     self.changed = True
@@ -1347,6 +1352,8 @@ class Lifter:
                     x = binary('add', e, const(1, 32))
             elif kind == 'pair':
                 x = join(self.get(e.a['of'][0], q), self.get(e.a['of'][1], q))
+                if x.op == 'cat' and all(real(y).op == 'undef' for y in x.a):          # nothing there this way
+                    x = E('undef', real(x.a[0]).a, 64, e.f)
                 if x.op == 'cat':
                     self.ban(e, 'pair')
             else:
@@ -1424,8 +1431,8 @@ class Lifter:
     def equal(self, x, y):
         return same(x, y)
 
-    def learn(self):
-        """What the finished pass shows about values that merge."""
+    def settled(self):
+        """{id of a merge: the one value it can have, or the merge itself where there are more}."""
         value = {}
         again = True
         while again:                                              # merges of one value with itself, however many there are
@@ -1450,6 +1457,11 @@ class Lifter:
                 if got is not value.get(id(e)) and not (got is not None and value.get(id(e)) is not None and got is not e and self.equal(got, value[id(e)])):
                     value[id(e)] = got
                     again = True
+        return value
+
+    def learn(self):
+        """What the finished pass shows about values that merge."""
+        value = self.settled()
         for e in self.phis:
             v = value.get(id(e))
             if e.op == 'phi' and v is not None and v is not e and e.block.loop is not None and e.a['kind'] == 'whole' and (*e.a['at'], 'through') not in self.banned and not self.hints.setdefault(e.a['at'], {}).get('through'):
@@ -2384,6 +2396,10 @@ class Lifter:
                 left.discard(b)
                 b += 1
             around = [c for c in cells if c[0] <= a and b <= c[0] + c[1]]
+            if not around and (ends := [c[0] + c[1] for c in cells if c[0] <= a < c[0] + c[1]]):      # the end of one field and the start of the next
+                left.update(range(max(ends), b))
+                b = max(ends)
+                around = [c for c in cells if c[0] <= a and b <= c[0] + c[1]]
             number = min((c for c in around if self.s.simple(c[3]) in WHOLE), key=lambda c: c[1], default=None)
             zero = value.op == 'const' and not value.a >> 8 * (a - off) & (1 << 8 * (b - a)) - 1
             real_one = next((c for c in around if self.s.simple(c[3]) in ('float', 'double')), None) if not number else None
@@ -2746,7 +2762,13 @@ class Lifter:
             return self.get(('s', off))
         if n < 4 and off % 4 + n <= 4:
             return tr(binary('shr', as_int(self.get(('s', off // 4 * 4))), const(8 * (off % 4), 8)), 8 * n)
-        raise Unknown('an uneven place on the stack')
+        if n == 8:
+            return join(self.stack_load(off, 4), self.stack_load(off + 4, 4))
+        a, b = (as_int(self.get(('s', off // 4 * 4 + k))) for k in (0, 4))       # over two places
+        if a.op == b.op == 'undef':
+            return E('undef', ('s', off), 8 * n)
+        a, b = (const(0, 32) if x.op == 'undef' else x for x in (a, b))
+        return tr(binary('or', binary('shr', a, const(8 * (off % 4), 8)), binary('shl', b, const(32 - 8 * (off % 4), 8))), 8 * n)
 
     def stack_store(self, off, v, n):
         if not isinstance(off, int):
@@ -2775,8 +2797,18 @@ class Lifter:
                 old = const(0, 32)
             keep = binary('and', old, const(~(mc.MASK[8 * n] << shift), 32))
             d[('s', base)] = binary('or', keep, binary('shl', zx(as_int(v), 32), const(shift, 8)))
-        else:
-            raise Unknown('an uneven place on the stack')
+        elif n == 8:
+            self.stack_store(off, low(v), 4)
+            self.stack_store(off + 4, high(v), 4)
+        else:                                                                   # over two places
+            v, k = as_int(v), 4 - off % 4
+            v = zx(v, 32) if v.w < 32 else v
+            for o, m, x in ((off, k, v), (off + k, n - k, binary('shr', v, const(8 * k, 8)))):
+                base, shift = o // 4 * 4, 8 * (o % 4)
+                some = mc.MASK[8 * m] if 8 * m in mc.MASK else (1 << 8 * m) - 1
+                old = as_int(self.get(('s', base)))
+                keep = binary('and', const(0, 32) if old.op == 'undef' else old, const(~(some << shift) & mc.MASK[32], 32))
+                d[('s', base)] = binary('or', keep, binary('shl', binary('and', x, const(some, 32)), const(shift, 8)))
 
     def spill(self, off, t):
         """A struct on the stack as a local variable with an address; `bring` reads it back. A raising call skips
@@ -3310,6 +3342,9 @@ class Lifter:
                 k = self.named()
                 if k:
                     return self.invoke(*k, False)
+                if self.r.ends_here(target.a) and self.r.error(target.a) in self.p.find:       # nothing was checked: the code just ends in this error
+                    self.b.term = ('fail', self.r.error(target.a))
+                    return None
                 k = self.invoker(target.a)
                 return self.invoke(*k[:3], True, before=k[3]) if k else self.helper(target.a)
             if self.r.empty(target.a) and len(rows) > 1:
@@ -4010,9 +4045,12 @@ class Lifter:
         if t is None:
             if n.a % 4:
                 raise Unknown('a copy of something unknown')
-            rows = [(o, self.load(binary('add', of, const(o)), 4)) for o in range(0, n.a, 4)]
-            for o, v in rows:
-                self.store(binary('add', to, const(o)), v, 4)
+            off = real(to).a if real(to).op == 'sp' else self.split(to)[1]
+            at = [0, *range(off % 8 and 4, n.a, 8)] if off % 4 == 0 else range(0, n.a, 4)       # in pieces that end where 8 byte fields do
+            at = [*dict.fromkeys(at), n.a]
+            rows = [(o, e - o, self.load(binary('add', of, const(o)), e - o)) for o, e in zip(at, at[1:])]
+            for o, size, v in rows:
+                self.store(binary('add', to, const(o)), v, size)
             return
         v = self.struct_at(of, t)
         for o, size, path, x in self.s.leaves(t):

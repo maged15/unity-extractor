@@ -488,7 +488,7 @@ class X64(Lifter):
                 left.remove(t)
                 wanted = {b for b, c in chains.items() if c and t in c} | {u.begin for u in self.trys if u.up is t}
                 t.first, t.body = guards.region(t, wanted, start, blocks, chains, self.trys)
-                ahead = self.ahead_of(t, blocks)
+                ahead = self.ahead_of(t, blocks, t in (first.get(t.first) or ()))
                 if ahead is not None and start is t.first:
                     start = ahead
                 t.begin, t.hand = Block(t.first.at), Block(t.first.at)
@@ -689,22 +689,23 @@ class X64(Lifter):
         if len(self.blocks) > 1500:
             raise Unknown('a method of extraordinary size')
 
-    def ahead_of(self, t, blocks):
+    def ahead_of(self, t, blocks, checked):
         """The start of a try block's first block that cannot raise anything, as a block of its own before it: what it
-        sets is there whatever happens inside."""
+        sets is there whatever happens inside. A read or write of the machine code raises nothing by itself; where it stands for
+        the check right before it (`checked`), and that is inside, it belongs inside as well."""
         b = t.first
         if b.kind or b.part or any(b in q.next for q in t.body):
             return None
         n, fixed = 0, set()                                               # fixed: registers with an address in the library itself
         for n, c in enumerate(b.code):
             rows, m = operands(c[3]), re.search(r'\[([^]]*)\]', c[3])
-            if c[2] in ('call', 'jmp', 'push', 'pop', 'cmp', 'test', 'div', 'idiv', 'ret') or c[2] in JUMPS or m and c[2] != 'lea' and not re.match('rsp|rip', m[1]) and m[1] not in fixed:
+            if c[2] in ('call', 'jmp', 'push', 'pop', 'cmp', 'test', 'div', 'idiv', 'ret') or c[2] in JUMPS or checked and m and c[2] != 'lea' and not re.match('rsp|rip', m[1]) and m[1] not in fixed:
                 break
             if rows and rows[0] in PART:
                 fixed.discard(PART[rows[0]][0])
                 if c[2] == 'lea' and m[1].startswith('rip'):
                     fixed.add(rows[0])
-        if not any('[rsp' in c[3] for c in b.code[:n]):
+        if not n:
             return None
         a = Block(b.at)
         a.code, a.end, a.next = b.code[:n], ('jump', b.code[n][0]), [b]
@@ -951,6 +952,12 @@ class X64(Lifter):
         else:
             self.put(text, v)
 
+    def between(self, a):
+        """True for an address in the middle of 8 bytes that can be one value, such as a reference."""
+        a = real(a)
+        off = a.a if a.op == 'sp' else self.split(a)[1]
+        return isinstance(off, int) and off % 8 == 4
+
     def lanes(self, text, n=16):
         """Four 32-bit parts of a vector operand."""
         if vector(text):
@@ -959,11 +966,15 @@ class X64(Lifter):
         zero = const(0, 32)
         if n == 4:
             return [self.fetch(a, 4), zero, zero, zero]
-        v = self.fetch(a, 8)
         if n == 8:
+            v = self.fetch(a, 8)
             return [low(v), high(v), zero, zero]
         if addr_const(a) and not self.p.l.writable(a.a):
             return [self.fetch(binary('add', a, const(4 * i)), 4) for i in range(4)]
+        if self.between(a):
+            v, w = self.fetch(a, 4), self.fetch(binary('add', a, const(4)), 8)
+            return [v, low(w), high(w), self.fetch(binary('add', a, const(12)), 4)]
+        v = self.fetch(a, 8)
         w = self.fetch(binary('add', a, const(8)), 8)
         return [low(v), high(v), low(w), high(w)]
 
@@ -1011,7 +1022,20 @@ class X64(Lifter):
     def cond(self, cc):
         return self.meaning(self.condition(cc))
 
+    def compared_before(self, b):
+        """The comparison that every way into a loop ends with, word for word the same: made again at its start it says the same."""
+        found = set()
+        for q in b.preds:
+            i = next((i for i in range(len(q.code) - 1, -1, -1) if q.code[i][2] not in JUMPS and q.code[i][2] != 'jmp'), None)
+            if i is None or q.code[i][2] not in ('cmp', 'test'):
+                return None
+            found.add(q.code[i][2:4])
+        return found.pop() if len(found) == 1 else None
+
     def condition(self, cc):
+        b = self.b
+        if b.loop is not None and self.step_no == 0 and 'flags' not in b.defs and not b.kind and len(b.preds) > 1 and (again := self.compared_before(b)):
+            self.step(*self.insn[:2], *again)
         f = self.get('flags')
         if f.op == 'phi' and f.block.waiting.get('flags') is not f and f.a['args'] and all(real(v).op == 'flags' for _, v in f.a['args']):
             rows = [(q, zx(self.meaning(self.came_of(cc, *real(v).a)), 8)) for q, v in f.a['args']]      # each way compared something else: what came of it
@@ -1103,6 +1127,19 @@ class X64(Lifter):
             if got:
                 return got(op[-2:], *a)
         raise Unknown(f'the instruction {op}')
+
+    def do_rep_movsq(self, *a, step=8):
+        """A block copied piece by piece, forwards: a struct, like a copy by the C library."""
+        n, to, of = real(self.get('rcx')), self.get('rdi'), self.get('rsi')
+        if not isc(n):
+            raise Unknown('a copy of unknown size')
+        size = const(n.a * step)
+        self.copied(to, of, size)
+        b = self.b.defs
+        b['rdi'], b['rsi'], b['rcx'] = binary('add', to, size), binary('add', of, size), const(0)
+
+    def do_rep_movsd(self, *a):
+        self.do_rep_movsq(step=4)
 
     def do_ud2(self):
         self.b.term = ('stop',)
@@ -1404,6 +1441,14 @@ class X64(Lifter):
             x, y = self.lanes(d), self.lanes(s)
             rows = []
             for i in (0, 2):
+                up, by = real(x[i + 1]), mc.as_c(join(y[i], y[i + 1]))
+                if op == 'fsub' and (isc(up, 0x43300000) and isc(by, 0x4330000000000000) or isc(up, 0x45300000) and isc(by, 0x4530000000000000)):
+                    v = E('i2f', (zx(as_int(x[i]), 64),), 64, True)               # 2^52 + n - 2^52: how a number without a sign becomes a double
+                    if up.a == 0x45300000:
+                        v = E('fmul', (v, fconst(2.0 ** 32, 64)), 64, True)       # and the upper half of one
+                    self.stamp(v)
+                    rows += [low(v), high(v)]
+                    continue
                 v = E(op, (as_float(join(x[i], x[i + 1])), as_float(join(y[i], y[i + 1]))), 64, True)
                 self.stamp(v)
                 rows += [low(v), high(v)]
@@ -1435,6 +1480,11 @@ class X64(Lifter):
         if '[' in d:
             v = self.lanes(s)
             a = self.address(d)
+            if self.between(a):
+                self.store(a, v[0], 4)
+                self.store(binary('add', a, const(4)), join(v[1], v[2]), 8)
+                self.store(binary('add', a, const(12)), v[3], 4)
+                return
             self.store(a, join(v[0], v[1]), 8)
             self.store(binary('add', a, const(8)), join(v[2], v[3]), 8)
         else:

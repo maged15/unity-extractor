@@ -29,4 +29,11 @@ public static class T
     public static void M0012(int k) { f = MathF.Round((float)D(k)); i = (int)MathF.Round(k * 0.5f); }
     public static void M0013(int k) { d = Math.Round(D(k), 1); e = Math.Round(D(k), MidpointRounding.AwayFromZero); }
     public static void M0014(int k) { double x = D(k); x = x < 1 ? 1 : x; x = x > 90 ? 90 : x; x = x < 3 ? 3 : x; x = x > 70 ? 70 : x; x = x < 5 ? 5 : x; d = x; }
+
+    // numbers without a sign: the compiler has no instruction for them
+    static ulong[] big = { 0, 1, 1UL << 31, uint.MaxValue, 1UL << 52, (1UL << 53) + 1, 1UL << 63, (1UL << 63) + 1025, ulong.MaxValue, 0x8000008000000001, 12345678901234567890 };
+    public static void M0901(int k) { ulong n = big[k % big.Length] + (ulong)k; d = n; e = (double)n * 0.5 - 1; }
+    public static void M0902(int k) { ulong n = big[k % big.Length] ^ (ulong)k; f = (float)(double)n; d = f; }          // `(float)n` itself: Il2Cpp rounds to a double first, .NET does not
+    public static void M0903(int k) { uint n = (uint)big[k % big.Length] - (uint)k; d = n; f = n; }
+    public static void M0904(int k) { double sum = 0; foreach (var n in big) sum += (double)(n >> (k & 31)) / 3; d = sum; }
 }

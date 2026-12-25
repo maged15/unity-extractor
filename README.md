@@ -307,6 +307,7 @@ If it helped you, please give the repository a star.
 [UnityPy](https://github.com/K0lb3/UnityPy) reads Unity's files. [ILSpy](https://github.com/icsharpcode/ILSpy) writes C# from
 assemblies. [d3dasm](https://github.com/coconutbird/d3dasm) and [cfglib](https://github.com/napbat/cfglib) turn Direct3D
 programs into HLSL. [dxil-spirv](https://github.com/HansKristian-Work/dxil-spirv) reads those of shader model 6.
+How [Rewind](https://github.com/ratman-bit/Rewind-IL2CPP-Decompiler) goes about Il2Cpp gave ideas for that part.
 
 ## Licence
 

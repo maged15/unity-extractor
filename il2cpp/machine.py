@@ -257,6 +257,8 @@ def join(lo, hi):
         return const(as_c(hi).a << 32 | as_c(lo).a, 64)
     if isc(as_c(hi), 0) and not lo.f:
         return zx(lo, 64)
+    if lo.op == hi.op == 'select' and alike(lo.a[0], hi.a[0]):
+        return select(lo.a[0], join(lo.a[1], hi.a[1]), join(lo.a[2], hi.a[2]))
     return E('cat', (lo, hi), 64)
 
 
