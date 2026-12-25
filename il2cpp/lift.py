@@ -601,6 +601,10 @@ class Open(Unknown):
         self.block, self.step, self.at, self.tail = block, step, at, tail
 
 
+class Slow(Unknown):
+    """The search for an interface's method stands here with a call of its own behind it, and so does the runtime's function for the same: that one is enough."""
+
+
 class Ways(Unknown):
     """What a block does depends on the way it was reached: the code from one place on is needed once for each."""
     def __init__(self, reason, block, groups, last):
@@ -645,6 +649,7 @@ class Lifter:
     stead = None                      # code to read as if it were the method's own
     doubled = False                     # that was done
     pieces = False                   # structs in fields without a name are read number by number
+    slow = False                      # interface methods are found by the runtime's function alone
     one_door = True                     # copy the start of loops that are entered at more than one place
     insist = False                    # take ways apart even where learning more might have been enough
 
@@ -710,6 +715,11 @@ class Lifter:
                 if copies >= most or not self.separate(e.block, e.groups, e.last):
                     raise Unknown(str(e))
                 copies, again = copies + 1, 0
+                self.homes, self.homeless, self.vacated = {}, {None} if plain else set(), {}
+                self.hints, self.banned, self.moved, self.made = {}, set(), set(), {}
+                continue
+            except Slow:
+                self.slow, again = True, 0
                 self.homes, self.homeless, self.vacated = {}, {None} if plain else set(), {}
                 self.hints, self.banned, self.moved, self.made = {}, set(), set(), {}
                 continue
@@ -1110,6 +1120,12 @@ class Lifter:
         op = c.a[0]
         for x, y, o in ((real(c.a[1]), real(c.a[2]), op), (real(c.a[2]), real(c.a[1]), mc.SWAP[op])):
             got = None
+            if self.slow and (o in ('uge', 'ult') or isc(y, 0) and o in ('eq', 'ne')):              # as if the object's class had no interfaces
+                n = y if o in ('uge', 'ult') else x
+                while n.op in ('zx', 'tr'):
+                    n = real(n.a[0])
+                if n.op == 'kfield' and n.a[1] == self.at['count'] and not any(n.a[2:]) and real(n.a[0]).op == 'objklass':
+                    return const(int(o in ('uge', 'eq')), 1)
             if isc(y, 0) and o in ('eq', 'ne') and (x.op in ('rgctx', 'klass', 'usage', 'caught') and x.a is not None or x.op == 'call' and x.a[0] in self.never_none):
                 return const(int(o == 'ne'), 1)
             if y.op == 'klass' and o in ('eq', 'ne'):
@@ -1148,10 +1164,15 @@ class Lifter:
         """Conditions that hold in a block, and (object, type) of what was checked."""
         b, out = b or self.b, []
         out += b.sure
-        while b.up is not None and b.up is not b:
-            q = b.up
+        seen = {b.index}
+        while True:
+            live = [x for x in b.preds if self.known_reached(b, x)]
+            q = live[0] if len(live) == 1 and live[0].done else b.up         # the only way here says more than what all ways once had in common
+            if q is None or q.index in seen:
+                break
+            seen.add(q.index)
             out += [s for s in q.sure]
-            if q.done and q.term[0] == 'if' and q.term[2] is not q.term[3] and [x for x in b.preds if x.index in self.known_reached(b, x)] == [q]:
+            if q.done and q.term[0] == 'if' and q.term[2] is not q.term[3] and live == [q]:
                 c, todo = real(q.term[1]), []
                 todo = [c if q.term[2] is b else negate(c)]
                 while todo:
@@ -3599,6 +3620,11 @@ class Lifter:
         elif len(terms) == 1 and (y.w == 1 or y.t is not None and self.s.simple(y.t) == 'bool'):
             c, steps = y if y.w == 1 else compare('ne', y, const(0, y.w)), [scale, 0]
         else:
+            v = y                                                           # the place comes from the class's list of interfaces
+            while v.op in ('sx', 'zx', 'tr') or v.op == 'add' and isc(real(v.a[1])):
+                v = real(v.a[0])
+            if not self.slow and v.op == 'kfield' and v.a[1] == self.p.w and real(v.a[0]).op == 'kfield' and real(v.a[0]).a[1] == self.at['interfaces']:
+                raise Slow('a virtual call whose method depends on a number')
             raise Unknown('a virtual call whose method depends on a number')
         if any(n % size for n in steps):
             raise Unknown('a virtual call without a type')
