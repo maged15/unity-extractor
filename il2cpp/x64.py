@@ -756,7 +756,13 @@ class X64(Lifter):
 
         def group(code, i, write):
             """[(position, register, operand anew)] of such a copy's four halves that starts with instruction i."""
-            out, base = [], None
+            out, base, same = [], None, {}
+            for j in range(max(0, i - 6), i):                                      # the same address in a second register
+                rows = operands(code[j][3])
+                if rows and rows[0] in PART:
+                    same = {a: b for a, b in same.items() if PART[rows[0]][0] not in (a, b)}
+                if code[j][2] == 'mov' and len(rows) == 2 and rows[0] in WHOLE and rows[1] in WHOLE:
+                    same[rows[0]] = same.get(rows[1], rows[1])
             for j in range(i, min(i + 14, len(code))):
                 rows = operands(code[j][3])
                 if len(rows) == 2 and len(out) < 4 and code[j][2] in ('mov', 'movsd', 'movzx'):
@@ -766,16 +772,19 @@ class X64(Lifter):
                         size, at, to = parts[len(out)]
                         if base is None and n % 4 == 1 and m[1] == size:
                             base = m[2], n
-                        if base and (m[1], m[2], n) == (size, base[0], base[1] + at):
+                            alike = {m[2], *(a for a, b in same.items() if m[2] in (a, b)), *([same[m[2]]] if m[2] in same else ())}
+                        if base and (m[1], n) == (size, base[1] + at) and m[2] in alike:
                             n = base[1] + to
                             out.append((j, reg(r), f'{size} ptr [{m[2]} {"-" if n < 0 else "+"} {abs(n):#x}]'))
                             if len(out) == 4:
                                 return out
-                            if not write and reg(r) in re.findall(r'\w+', base[0]):
-                                return None
+                            if not write:
+                                alike = {a for a in alike if reg(r) not in re.findall(r'\w+', a)}
                             continue
-                if not out or code[j][2] == 'call' or rows and rows[0] in PART and PART[rows[0]][0] in re.findall(r'\w+', base[0]) and code[j][2] not in ('cmp', 'test'):
+                if not out or code[j][2] == 'call':
                     return None
+                if rows and rows[0] in PART and code[j][2] not in ('cmp', 'test'):
+                    alike = {a for a in alike if PART[rows[0]][0] not in re.findall(r'\w+', a)}
             return None
 
         def reg(r):
@@ -802,6 +811,35 @@ class X64(Lifter):
             fresh = named[0] and reg(rows[0]) == r and (op in ('mov', 'lea', 'movzx', 'movsx', 'movsxd', 'movaps', 'movups', 'movdqa', 'movdqu', 'pop') or op in ('movsd', 'movss', 'movd', 'movq') and '[' in rows[-1]
                                                        or op in ('xor', 'xorps', 'pxor') and len(set(rows)) == 1)
             return not fresh and op != 'pop' or any(named[1:]) and not (fresh and op in ('xor', 'xorps', 'pxor')), fresh
+
+        def changes(c, r):
+            """True when an instruction writes any of register r."""
+            rows = operands(c[3])
+            return not isinstance(r, tuple) and bool(rows) and '[' not in rows[0] and reg(rows[0]) == r and c[2] not in ('cmp', 'test', 'push', 'call', 'comiss', 'comisd', 'ucomiss', 'ucomisd')
+
+        def zero(code, at, r):
+            """True when the instruction there makes all of r zero."""
+            rows, op = operands(code[at][3]), code[at][2]
+            if len(rows) != 2:
+                return False
+            if op in ('xor', 'xorps', 'pxor', 'xorpd') and rows[0] == rows[1]:
+                return reg(rows[0]) == r
+            if op not in ('mov', 'movd', 'movups', 'movaps', 'movdqa', 'movdqu', 'movq', 'movsd') or not (reg(rows[0]) == r or isinstance(r, tuple) and '[' in rows[0]):
+                return False
+            if isinstance(r, tuple):
+                m = place.fullmatch(rows[0])
+                n = int(m[4] or '0', 0) if m and m[2] == 'rsp' and m[3] != '-' else None
+                if n is None or not n <= r[0] or not r[0] + r[1] <= n + SIZES.get(m[1], 0):
+                    return False
+            if rows[1] in ('0', '0x0'):
+                return True
+            for c in reversed(code[:at] if vector(rows[1]) else []):
+                a = operands(c[3])
+                if a and a[0] == rows[1]:
+                    if c[2] in ('psrldq', 'pslldq'):
+                        continue
+                    return c[2] in ('xorps', 'pxor', 'xorpd') and a[0] == a[1]
+            return False
         blocks = {*self.blocks, *(b for t in self.trys for b in t.body)}
         found = {}                                                              # (block, position): (group, which piece, whether it writes)
         groups = []
@@ -863,7 +901,11 @@ class X64(Lifter):
                         if write:
                             break
                         continue
-                    if sets if write else reads:
+                    if write and (sets or changes(q.code[at], r)):
+                        if zero(q.code, at, r):                                 # nothing at all is nothing in any pieces
+                            break
+                        return None
+                    if not write and (reads or changes(q.code[at], r) and not sets):
                         return None
                     if write and there and reads or sets:
                         if write:
@@ -915,6 +957,8 @@ class X64(Lifter):
                     frames = self.frames()
                     break
         for at, stores in self.passed_on(frames):
+            self.own_place(stores, at, frames, False)
+        for at, stores in self.passed_on(frames, True):
             self.own_place(stores, at, frames, False)
 
     changed = False
@@ -976,9 +1020,17 @@ class X64(Lifter):
         at = frame[m[1] == 'rbp'] if m else None
         return None if at is None else at + int(f'{m[2] or "+"}{int(m[3] or "0", 0)}')
 
-    def passed_on(self, frames):
-        """[(place, what writes it)] of the places where a finally block's exception waits until the block is done."""
+    def passed_on(self, frames, caught=False):
+        """[(place, what writes it)] of the places where a finally block's exception waits until the block is done.
+        caught: where a catch block, which is a function of its own, leaves something for the code behind it."""
         found = {}
+        for b, rows in frames.items() if caught else ():
+            for i, c in enumerate(b.code):
+                w = operands(c[3])
+                if c[2] == 'mov' and rows[0][0] is None and w[0].startswith('qword ptr [rbp') and w[1] in PART and (at := self.spot(w[0], rows[i])) is not None and at < 0:
+                    found.setdefault(at, []).append((b, i))
+        if caught:
+            return list(found.items())
         for b, rows in frames.items():
             for (i, c), d in zip(enumerate(b.code), b.code[1:]):
                 m, w = re.fullmatch(r'(\w+), qword ptr \[\w+\]', c[3]) if c[2] == 'mov' else None, operands(d[3])
@@ -990,11 +1042,34 @@ class X64(Lifter):
                     found[self.spot(c[3], rows[i])].append((b, i))
         return list(found.items())
 
+    def never_back(self, a):
+        """True for a function of the runtime that only raises something."""
+        return self.r.what(a) in ('raise', 'null') or a not in self.p.at_code and self.r.ends_here(a)
+
+    @staticmethod
+    def at_once(stores, reads):
+        """True when nothing is called and no other object is written from these stores to the reads."""
+        seen, todo = set(), [(b, i + 1) for b, i in stores]
+        while todo:
+            b, i = todo.pop()
+            if (b, i) in seen:
+                continue
+            seen.add((b, i))
+            for j in range(i, len(b.code)):
+                if (b, j) in reads:
+                    break
+                rows = operands(b.code[j][3])
+                if b.code[j][2] in ('call', 'dive') or rows and re.match(r'(q|xmm)word ptr', rows[0]) and (b, j) not in stores and b.code[j][2] not in ('cmp', 'test'):      # an object is written as a whole
+                    return False
+            else:
+                todo += [(n, 0) for n in b.next]
+        return True
+
     def own_place(self, stores, off, frames, still):
         """Gives what these instructions store a place of its own, for all that reads it. still: whatever took the place's address may use it at any time.
         Behind an exception that waits lie the addresses of the variables its finally block uses: they are stored right after it, and move along."""
         self.changed, size, stores = False, 8, set(stores)
-        for b, i in () if still else list(stores):
+        for b, i in () if still else [(b, i) for b, i in stores if frames[b][0][0] is not None]:
             for j in range(i + 1, len(b.code)):
                 m, n = re.fullmatch(r'qword ptr \[rsp[^\]]*\], (\w+)', b.code[j][3]) if b.code[j][2] == 'mov' else None, self.spot(b.code[j][3], frames[b][j])
                 if m and m[1] in PART and n is not None and 0 < n - off <= 64 and (n - off) % 8 == 0 and all((b, q) in stores for q in range(i + 1, j) if self.spot(b.code[q][3], frames[b][q]) is not None and b.code[q][2] != 'lea'):
@@ -1015,13 +1090,18 @@ class X64(Lifter):
                     continue
                 m, n = re.match(r'(\w+) ptr', a), self.spot(a, frames[b][i])
                 if n is None:                                                       # an index, or a register that is no frame here
-                    if re.search(r'\[rsp', a) and frames[b][i][0] is not None or '[rbp' in a and frames[b][i][1] is not None:
+                    k = re.search(r'\[(rsp|rbp) \+ (?!0x|\d)\w+(?:\*\d)?(?: ([+-]) (0x[0-9a-f]+|\d+))?\]', a)
+                    at = frames[b][i]['[rbp' in a]
+                    if at is None:
+                        continue
+                    n = at + int(f'{k[2] or "+"}{int(k[3] or "0", 0)}') if k else None    # a table on the stack: it lies behind its start, and among the variables
+                    if n is None or n < off + size and (n < 0) == (off < 0):
                         return 'other'
                     continue
                 if c[2] == 'lea':
                     if off < n < off + size:
                         return 'read'
-                    if off - 128 < n < off + size:                                  # a larger variable around it counts as well
+                    if off - 128 < n < off + size and (n < 0) == (off < 0):         # a larger variable around it counts as well
                         return 'other'
                 elif n < off + size and off < n + SIZES.get(m and m[1], 64):
                     return 'read' if n >= off and (n - off) % 8 == 0 and m[1] == 'qword' and j == 1 and c[2] == 'mov' and rows[0] in PART else 'other'
@@ -1043,6 +1123,8 @@ class X64(Lifter):
                     elif kind == 'other' and not through:
                         ends.add((b, j))
                         break
+                    if b.code[j][2] == 'call' and re.fullmatch(r'0x[0-9a-f]+', b.code[j][3]) and self.never_back(int(b.code[j][3], 16)):
+                        break
                 else:
                     todo += [(n, 0) for n in b.next]
             return found, ends
@@ -1050,7 +1132,7 @@ class X64(Lifter):
         others = [(b, i + 1) for b in frames for i in range(len(b.code)) if (b, i) not in stores and touches(b, i) == 'other']
         if not own or not others or own & reached(others, still)[0]:
             return
-        if not still:                                                               # an exception that waits: looked at once, and raised if there is one
+        if not still and not self.at_once(stores, own):                             # an exception that waits: looked at once, and raised if there is one
             for b, i in own:
                 r = operands(b.code[i][3])[0]
                 if self.spot(b.code[i][3], frames[b][i]) != off or b.code[i + 1:i + 2] and b.code[i + 1][2:4] == ('test', f'{r}, {r}'):
