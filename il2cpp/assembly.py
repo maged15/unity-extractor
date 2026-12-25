@@ -5,6 +5,7 @@ in as IL by `bodies`. The result opens in any .NET decompiler and is used exactl
 """
 import collections, struct
 
+from interfaces import MEMBERS, PARENTS
 from program import Type, prim
 
 CODE = {'void': 1, 'bool': 2, 'char': 3, 'sbyte': 4, 'byte': 5, 'short': 6, 'ushort': 7, 'int': 8, 'uint': 9, 'long': 10, 'ulong': 11, 'float': 12, 'double': 13, 'string': 14,
@@ -71,6 +72,7 @@ class Assembly:
         self.strings, self.blobs, self.users = {'': 0}, {b'': 0}, {}
         self.string_heap, self.blob_heap, self.user_heap = bytearray(1), bytearray(1), bytearray(1)
         self.memo, self.code, self.data = {}, bytearray(), bytearray()
+        self.lost = {}                                                  # what dropped() found
         self.notes, self.opened = collections.Counter(), set()          # opened: members other classes reach because their code was folded in
         self.asked, self.friends = set(), ()                            # asked: members of other assemblies this one needs opened; friends: assemblies to let in
         self.known = attributes or getattr(bodies, 'attributes', None) or program.attributes
@@ -238,7 +240,7 @@ class Assembly:
                 self.my_methods[k] = len(self.my_methods) + 1
                 for j in range(m.methods[k].parameterCount):
                     self.my_params[m.methods[k].parameterStart + j] = len(self.my_params) + 1
-            for x in self.trimmed(i):
+            for x in self.trimmed(i) + [(i, x) for x in self.dropped(i)]:
                 self.my_methods[x] = len(self.my_methods) + 1
         n = p.assembly(self.image.assembly)
         self.row('Module', 0, self.s(m.string(self.image.name)), 1, 0, 0)
@@ -249,7 +251,7 @@ class Assembly:
             t = m.types[i]
             parent = p.type(t.parent)
             self.row('TypeDef', t.flags, self.s(m.string(t.name)), self.s(m.string(t.namespace)), self.token(parent) if parent is not None else None, fields, methods)
-            fields, methods = fields + t.fieldCount, methods + t.methodCount + len(self.trimmed(i))
+            fields, methods = fields + t.fieldCount, methods + t.methodCount + len(self.trimmed(i)) + len(self.dropped(i))
             up = p.outer.get(i)
             if up is not None:
                 self.row('NestedClass', self.mine[i], self.mine[up])
@@ -272,6 +274,12 @@ class Assembly:
                     signature = b'\x20\x00' + self.sig(p.type(m.params[m.methods[t.methodStart + q.set].parameterStart].type))
                 self.row('MethodDef', None, 0, 0x886, self.s(f'{what}_' + m.string(q.name)), self.b(signature), params)
                 self.pending.append((what, j))
+            for x in self.dropped(i):
+                _, sort, name, method, parts, args = x
+                self.row('MethodDef', None, 0, 0x1e1, self.s(name + '.' + method), self.b(b'\x20' + packed(len(parts) - 1) + b''.join(self.spelled(q, args) for q in parts)), params)
+                self.row('MethodImpl', self.mine[i], ('MethodDef', self.my_methods[i, x]),                                        # private, final, for the interface alone
+                         self.member(('TypeSpec', self.once('TypeSpec', self.b(sort))) if args else self.named(name), method, b'\x20' + packed(len(parts) - 1) + b''.join(map(self.spelled, parts))))
+                self.pending.append(x)
             self.semantics(i, t)
             self.overrides(i, t)
         self.attributes(order)
@@ -286,6 +294,85 @@ class Assembly:
         if any(q.get < 0 <= q.set for _, q in rows) and self.attribute_class(i):
             out += [('get', j) for j, q in rows if q.get < 0 <= q.set and self.m.methods[t.methodStart + q.set].flags & 0x17 == 6 and self.m.methods[t.methodStart + q.set].parameterCount == 1]
         return out
+
+    def dropped(self, i):
+        """What a class lacks of .NET's own interfaces, because nothing in the game calls it: [('dropped', interface, its name, method, its types, arguments)].
+        The class library a project is built with has these interfaces in full."""
+        if i not in self.lost:
+            self.lost[i] = rows = []
+            t = self.m.types[i]
+            up = self.p.type(t.parent)
+            if not t.flags & 0x20 and self.image.name != self.corlib().name:
+                has = self.wanted(up) if up is not None else {}
+                mine = {(self.m.string(w.name), w.parameterCount) for w in self.m.methods[t.methodStart:t.methodStart + t.methodCount] if w.flags & 0x47 == 0x46}
+                for sort, (name, args, it) in self.wanted(Type('def', self.p.full[i], i)).items():
+                    kept = set()
+                    if it is not None:
+                        d = self.m.types[it.index]
+                        kept = {(self.m.string(self.m.methods[k].name), self.m.methods[k].parameterCount) for k in range(d.methodStart, d.methodStart + d.methodCount)}
+                    for method, parts in MEMBERS.get(name, ()) if sort not in has else ():
+                        if not {(method, len(parts) - 1)} & (kept | mine):
+                            rows.append(('dropped', sort, name, method, tuple(parts), args))
+        return self.lost[i]
+
+    def wanted(self, t):
+        """{signature: (name, arguments, type or None)} of the interfaces the class library sees on a type: the build may have lost that one brings another."""
+        out = {}
+        for it in self.has(t):
+            args = tuple(map(self.sig, it.args))
+            out[self.sig(it)] = it.name, args, it
+            for text in PARENTS.get(it.name, ()):
+                name, parts = self.taken(text)
+                out.setdefault(self.spelled(text, args), (name, tuple(self.spelled(q, args) for q in parts), None))
+        return out
+
+    def has(self, t):
+        """The interfaces of a type, with those its base types and the interfaces themselves bring."""
+        from shapes import Shapes                                       # it reads this module itself
+        out, todo, put = [], [t], Shapes(self.p).put
+        while todo:
+            t = todo.pop()
+            if t.kind not in ('def', 'inst'):
+                continue
+            d = self.m.types[t.index]
+            up = self.p.type(d.parent) if not d.flags & 0x20 else None
+            if up is not None:
+                todo.append(put(up, t.args))
+            for x in range(d.interfacesStart, d.interfacesStart + d.interfacesCount):
+                it = put(self.p.type(self.m.interfaces[x]), t.args)
+                if it not in out:
+                    out.append(it)
+                    todo.append(it)
+        return out
+
+    def spelled(self, text, args=()):
+        """The signature of a type written as in `interfaces`, with the signatures of what stands for its parameters."""
+        if text[0] == '&':
+            return b'\x10' + self.spelled(text[1:], args)
+        if text.endswith('[]'):
+            return b'\x1d' + self.spelled(text[:-2], args)
+        if text[0] == '!':
+            return args[int(text[1:])] if args else b'\x13' + packed(int(text[1:]))
+        name, parts = self.taken(text.lstrip('#'))
+        if name in PRIMITIVE:
+            return bytes([CODE[PRIMITIVE[name]]])
+        if name in CODE:
+            return bytes([CODE[name]])
+        ref = bytes([0x11 if text[0] == '#' else 0x12]) + packed(self.coded('TypeDefOrRef', self.named(name)))
+        return b'\x15' + ref + packed(len(parts)) + b''.join(self.spelled(q, args) for q in parts) if parts else ref
+
+    @staticmethod
+    def taken(text):
+        """The name and the arguments of a type written as in `interfaces`."""
+        name, _, rest = text.partition('<')
+        parts, depth = [''], 0
+        for c in rest[:-1]:
+            depth += (c == '<') - (c == '>')
+            if c == ',' and not depth:
+                parts.append('')
+            else:
+                parts[-1] += c
+        return name, parts if rest else []
 
     def attribute_class(self, i):
         for _ in range(20):
@@ -545,9 +632,13 @@ class Assembly:
         head = 72
         for k in self.pending:
             if isinstance(k, tuple):
+                il = THROW
+                if k[0] == 'dropped':
+                    il = (b'\x72' + struct.pack('<I', self.user('Not in the build: nothing in the game calls this')) +
+                          b'\x73' + struct.pack('<I', self.number(self.member(self.named('System.NotImplementedException'), '.ctor', b'\x20\x01\x01\x0e'))) + b'\x7a')
                 self.code += bytes(-len(self.code) % 4)
                 starts.append(base + head + len(self.code))
-                self.code += bytes([len(THROW) << 2 | 2]) + THROW
+                self.code += bytes([len(il) << 2 | 2]) + il
                 continue
             d = self.m.methods[k]
             if d.flags & 0x400 or self.runtime(d) or k in self.natives:          # abstract, or supplied by the runtime or by another library

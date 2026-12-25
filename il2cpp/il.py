@@ -1111,8 +1111,16 @@ class Writer:
         if self.s.reference(t):
             if e.op == 'cat':
                 raise Unknown('an object in two halves')
+            if e.t is not None and not e.t.byref and not isc(e) and (self.s.pointer(e.t) or self.s.simple(e.t)):
+                if not self.found_null(e):
+                    raise Unknown('a number where an object is expected')
+                return self.op(0x14)
             return self.op(0x14) if isc(e, 0) else self.push(e)
         if self.s.pointer(t):
+            if self.object(e):
+                if not self.found_null(e):
+                    raise Unknown('an object where a number is expected')
+                e = const(0, 64)
             if isc(e):
                 self.number(0) if not e.a else self.op(0x21, struct.pack('<Q', e.a))
                 return self.op(0xd3 if not t.byref else 0xe0)
@@ -1133,13 +1141,14 @@ class Writer:
                     return self.token(0xfe07, self.asm.method_token(k, owner, own))
             if not t.byref and self.moved_pointer(e):
                 return self.native(e)
-            return self.push(e)
+            self.push(e)
+            return self.op(0xd3) if e.op == 'bits' and not t.byref else None      # 64 bits of a float: a long until then
         w, f = self.x.natural(t)
         s = self.s.simple(t)
         whole = real(e.a[0]) if e.op == 'tr' and e.t is None else None
-        if s and not f and whole is not None and whole.w == 64 and whole.op not in ('const', 'usage') and whole.t is not None and whole.t.kind != 'var' and not whole.t.byref and self.s.reference(whole.t):
+        if s and not f and whole is not None and whole.w == 64 and whole.op not in ('const', 'usage') and self.object(whole):
             e = whole                                                       # half of an object's address
-        if s and (e.op == 'text' or (w == 64 or e is whole) and not f and e.t is not None and e.t.kind != 'var' and not e.t.byref and self.s.reference(e.t)):
+        if s and (e.op == 'text' or (w == 64 or e is whole) and not f and self.object(e)):
             if self.found_null(e):                                          # a register that was just found to be zero stands for the number
                 e = const(0, w)
             else:
@@ -1173,6 +1182,10 @@ class Writer:
         if e.op in ('load', 'param', 'call', 'phi') and s and BYTES[s] * 8 == e.w and (s in SIGNED) == signed:
             return
         self.op({(8, True): 0x67, (16, True): 0x68, (8, False): 0xd2, (16, False): 0xd1}[(e.w, signed)])
+
+    def object(self, e):
+        """True for a reference to an object, which is no number to IL."""
+        return e.t is not None and not e.t.byref and e.op not in ('const', 'klass', 'usage', 'objklass') and self.s.reference(e.t)
 
     def open(self, e):
         """True for values of a type parameter: objects only once they are boxed."""
