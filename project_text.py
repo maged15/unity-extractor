@@ -91,7 +91,7 @@ class Parser:
                 if line == '':
                     blank += 1
                     continue
-                if q == '"' and v.endswith('\\') and not blank:
+                if q == '"' and (len(v) - len(v.rstrip('\\'))) % 2 and not blank:
                     v = v[:-1] + line
                 else:
                     v = v.rstrip() + ('\\n' * blank if q == '"' and blank else '\n' * blank if blank else ' ') + line
@@ -111,10 +111,20 @@ class Parser:
     def flow(v):
         v = v.strip()
         inner = v[1:-1].strip()
-        parts, depth, cur, q = [], 0, '', ''
-        for c in inner:
+        parts, depth, cur, q, i = [], 0, '', '', 0
+        while i < len(inner):
+            c = inner[i]
             if q:
-                q = '' if c == q else q
+                if q == '"' and c == '\\':
+                    cur += inner[i:i + 2]
+                    i += 2
+                    continue
+                if c == q:
+                    if q == "'" and inner[i + 1:i + 2] == "'":
+                        cur += "''"
+                        i += 2
+                        continue
+                    q = ''
             elif c in '"\'':
                 q = c
             elif c in '{[':
@@ -126,15 +136,18 @@ class Parser:
                 cur = ''
             else:
                 cur += c
+            i += 1
         if cur.strip():
             parts.append(cur)
+        item = lambda s: Parser.flow(s) if s[:1] in ('{', '[') else unquote(s)
         if v[0] == '[':
-            return [unquote(x.strip()) for x in parts]
+            return [item(x.strip()) for x in parts]
         out = {}
         for x in parts:
-            k, _, y = x.strip().partition(':')
-            y = y.strip()
-            out[unquote(k)] = Parser.flow(y) if y[:1] in ('{', '[') else unquote(y)
+            s = x.strip()
+            m = re.match(r'("(?:[^"\\]|\\.)*"|\'(?:[^\']|\'\')*\')\s*:(.*)', s, re.S)
+            k, y = (m[1], m[2]) if m else s.partition(':')[::2]
+            out[unquote(k.strip())] = item(y.strip())
         return out
 
 
@@ -166,12 +179,12 @@ class Asset:
 
 def fields(doc):
     """[(name, text block)] of an object's top-level fields, plus its two header lines."""
-    lines = doc.decode('utf-8', 'surrogateescape').split('\n')
+    lines = doc.decode('utf-8', 'surrogateescape').removesuffix('\n').split('\n')
     head, out = lines[:2], []
     for line in lines[2:]:
-        m = re.match(r'  ([^\s\-#{][^:]*):( |$)', line)
+        m = line.startswith('  ') and KEY.fullmatch(line[2:].rstrip('\r'))
         if m:
-            out.append([m[1].strip('"'), line + '\n'])
+            out.append([unquote(m[1]), line + '\n'])
         elif out and line != '':
             out[-1][1] += line + '\n'
         elif out and line == '' and '"' in out[-1][1]:

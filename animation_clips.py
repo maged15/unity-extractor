@@ -110,8 +110,8 @@ def sample(keys, t):
     if t <= keys[0][0]:
         return keys[0][1]
     for (t0, v0, _, o0), (t1, v1, i1, _) in zip(keys, keys[1:]):
-        if t <= t1:
-            if math.isinf(o0) or math.isinf(i1):
+        if t < t1:
+            if t == t0 or math.isinf(o0) or math.isinf(i1):
                 return v0
             d = t1 - t0
             u = (t - t0) / d

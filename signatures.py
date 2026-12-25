@@ -75,6 +75,8 @@ def pointer_sized(sig):
     at = 1
     while at < len(sig) and sig[at] in (0x1F, 0x20):
         at = number(sig, at + 1)[1]
+    if at >= len(sig):
+        return False
     if sig[at] == SZARRAY:
         at += 1
     elif sig[at] == 0x15:                                       # Name<one argument>
@@ -82,7 +84,9 @@ def pointer_sized(sig):
         count, at = number(sig, at)
         if count != 1:
             return False
-    return sig[at] in POINTER_SIZED
+    while at < len(sig) and sig[at] in (0x1F, 0x20):
+        at = number(sig, at + 1)[1]
+    return at < len(sig) and sig[at] in POINTER_SIZED
 
 
 def never_saved(sig, flags, names):

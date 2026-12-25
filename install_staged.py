@@ -20,7 +20,12 @@ BUILTIN = {b'0' * 32, b'0000000000000000e000000000000000', b'0000000000000000f00
 
 def with_scenes(text, new):
     """The build settings with [(path, guid)] added to the list of scenes."""
-    add = ''.join(f'  - enabled: 1\n    path: {s}\n    guid: {g}\n' for s, g in new if g not in text)
+    seen, rows = set(), []
+    for s, g in new:
+        if g not in text and g not in seen:
+            seen.add(g)
+            rows.append(f'  - enabled: 1\n    path: {s}\n    guid: {g}\n')
+    add = ''.join(rows)
     m = re.search(r'(?m)^  m_Scenes:(?: \[\])?\n((?:  - .*\n(?:    .*\n)*)*)', text)
     if not m:
         raise SystemExit('ProjectSettings/EditorBuildSettings.asset has no list of scenes, so the new ones cannot be added')

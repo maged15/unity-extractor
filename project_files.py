@@ -12,10 +12,10 @@ def guid_for(rel):
 
 
 def file_name(text, limit=120):
-    text = re.sub(r'[\\/:*?"<>|\x00-\x1f]', '_', text).strip().rstrip('.')
+    text = re.sub(r'[\s.]+$', '', re.sub(r'[\\/:*?"<>|\x00-\x1f]', '_', text).lstrip())
     while len(text.encode('utf-8', 'replace')) > limit:
         text = text[:-1]
-    return text
+    return re.sub(r'[\s.]+$', '', text)
 
 
 def _split(rel):
