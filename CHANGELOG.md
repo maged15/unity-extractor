@@ -55,6 +55,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 - **Update mode:** code that both sides added at one place could be put in twice and not compile, an explicit `null` in a JSON
   file was dropped, and a comparison that found broken links was shown as ready.
 - Vulkan shaders: a loop that is left from inside a `switch` went on, without a warning.
+- One kernel that cannot be read no longer costs the whole compute shader: it is left empty and named in the report.
+- OpenGL shaders that promise which way their depth goes (`layout(depth_less)`) got an output that Unity refuses.
 - Il2Cpp: a number that a loop with a `finally` block counts kept its first value, a cast that fails could leave the `try`
   block it was made in, a `finally` block could miss code that belongs to it, a field of a struct could get lost where the
   machine code uses one place for two variables, and merging a string with a variable that was only ever null gave a method

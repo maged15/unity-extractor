@@ -1352,6 +1352,10 @@ class OpenGL(Writer):
             self.resources[name] = Resource(name, 'uniform', f'{text};')
             self.scope[0][name] = self.value(short, name, t)
         elif place in ('in', 'attribute', 'out', 'varying'):
+            if name in SYSTEM or name == 'gl_FragCoord':                    # declared again, to promise which way it goes: still the same one
+                if 'origin_upper_left' in lay or 'pixel_center_integer' in lay:
+                    raise Unsupported('gl_FragCoord counted from another corner')
+                return
             out = place == 'out' or place == 'varying' and self.stage == 'vertex'
             order = int(str(lay.get('location', len(self.outputs))))
             if self.stage in ('hull', 'domain'):

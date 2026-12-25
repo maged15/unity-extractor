@@ -120,7 +120,7 @@ def rebuild_compute(tree: dict, target: Path, assets: Path, stamp: str | None) -
     name = tree['m_Name']
     folder_name = f'{target.stem}_kernels'
     folder = target.parent / folder_name
-    files, lines, report, widened, needs = {}, [], {'name': name, 'kernels': []}, [], set()
+    files, lines, report, widened, needs, refused = {}, [], {'name': name, 'kernels': []}, [], set(), []
     keywords = sorted({k for kernel in variant['kernels'] for k in kernel['globalKeywords'] + kernel['localKeywords']})
     local = sorted({k for kernel in variant['kernels'] for k in kernel['localKeywords']})
     lines += [f'// {name}: rebuilt from the shipped game. Every kernel is the shipped {"DXIL" if usable[0] in newer else language}',
@@ -141,36 +141,47 @@ def rebuild_compute(tree: dict, target: Path, assets: Path, stamp: str | None) -
         lines.append(f'#{"if" if i == 0 else "elif"} defined(KERNEL_{kernel["name"]})')
         universe = sorted(set(kernel['globalKeywords']) | set(kernel['localKeywords']))
         chosen = []
-        for combo, index in kernel['variantIndices']:
-            unique = kernel['uniqueVariants'][index]
-            code = bytes(unique['code'])
-            if language == 'DXBC' and dxil.is_dxil(code):
-                program = dxil.Dxil(code, params_for(variant, unique))
-                needs.update(program.needs)
-                widened.append(program.widened)
-                named = program.finish()
-            elif language == 'DXBC':
-                hlsl = rebuild.decompile(code, stamp)
-                named, _ = naming.name_program(hlsl, params_for(variant, unique))
-            else:
-                named = translate(variant, unique, language, widened)
-            header = (f'// {name}, kernel {kernel["name"]} for keywords [{combo}]\n'
-                      f'// shipped {"DXIL" if dxil.is_dxil(code) else language} sha256 {hashlib.sha256(code).hexdigest()}; names from Unity\n')
-            text = header + named.replace('// ===== shader #0 =====\n// Decompiled by d3dasm-decompiler.\n', '')
-            text, count = re.subn(r'\bvoid (main|comp)\(', f'void {kernel["name"]}(', text)
-            if count != 1:
-                raise rebuild.RebuildError(f'{kernel["name"]}: {count} entry points')
-            key = hashlib.sha256(text.split('\n', 2)[2].encode()).hexdigest()[:16]
-            fname = f'{kernel["name"]}_{key}.hlsl'
-            files.setdefault(fname, text)
-            chosen.append((combo, fname))
+        made, wants, wide = {}, set(), []
+        try:
+            for combo, index in kernel['variantIndices']:
+                unique = kernel['uniqueVariants'][index]
+                code = bytes(unique['code'])
+                if language == 'DXBC' and dxil.is_dxil(code):
+                    program = dxil.Dxil(code, params_for(variant, unique))
+                    wants.update(program.needs)
+                    wide.append(program.widened)
+                    named = program.finish()
+                elif language == 'DXBC':
+                    hlsl = rebuild.decompile(code, stamp)
+                    named, _ = naming.name_program(hlsl, params_for(variant, unique))
+                else:
+                    named = translate(variant, unique, language, wide)
+                header = (f'// {name}, kernel {kernel["name"]} for keywords [{combo}]\n'
+                          f'// shipped {"DXIL" if dxil.is_dxil(code) else language} sha256 {hashlib.sha256(code).hexdigest()}; names from Unity\n')
+                text = header + named.replace('// ===== shader #0 =====\n// Decompiled by d3dasm-decompiler.\n', '')
+                text, count = re.subn(r'\bvoid (main|comp)\(', f'void {kernel["name"]}(', text)
+                if count != 1:
+                    raise rebuild.RebuildError(f'{kernel["name"]}: {count} entry points')
+                key = hashlib.sha256(text.split('\n', 2)[2].encode()).hexdigest()[:16]
+                fname = f'{kernel["name"]}_{key}.hlsl'
+                made.setdefault(fname, text)
+                chosen.append((combo, fname))
+        except Exception as e:  # noqa: BLE001     one program that cannot be read costs its kernel, not the others
+            refused.append((kernel['name'], f'{type(e).__name__} {e}'))
+            lines += ['\t// This kernel was not recovered: it does nothing.', '\t[numthreads(1, 1, 1)]', f'\tvoid {kernel["name"]}() {{}}']
+            continue
+        files.update((k, v) for k, v in made.items() if k not in files)
+        needs.update(wants)
+        widened += wide
         for j, (combo, fname) in enumerate(chosen):
             lines.append(f'\t#{"if" if j == 0 else "elif"} {keyword_condition(combo, universe)}')
             lines.append(f'\t\t#include "{folder_name}/{fname}"')
         lines += ['\t#else', f'\t\t#include "{folder_name}/{chosen[0][1]}"', '\t#endif']
         report['kernels'].append({'name': kernel['name'], 'variants': len(chosen)})
     lines.append('#endif')
-
+    if len(refused) == len(variant['kernels']):
+        raise rebuild.RebuildError('; '.join(f'{n}: {why}' for n, why in refused[:3]) or 'no kernels')
+    report['refused'] = refused
     if needs:
         at = lines.index('') + 1
         lines[at:at] = ['#pragma use_dxc', '#pragma require ' + ' '.join(sorted(needs))]

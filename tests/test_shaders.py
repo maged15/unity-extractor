@@ -1,6 +1,7 @@
 """Checks of the shader rebuild on programs made up on the spot: python -m unittest discover tests"""
 import base64, collections, re, struct, sys, tempfile, types, unittest, zlib
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / 'shader_rebuild'), str(ROOT / 'tests')]
@@ -443,6 +444,56 @@ class ComputeLayouts(unittest.TestCase):
         unique = {**self.PROGRAM, 'cbVariantIndices': [0]}
         kernel = {'name': 'Run', 'uniqueVariants': [unique], 'variantIndices': [('', 0)], 'globalKeywords': [], 'localKeywords': []}
         self.assertEqual(self.kernels(kernel), kernel)
+
+
+class DeclaredAgain(unittest.TestCase):
+    """A shader may declare one of OpenGL's own variables once more, to promise which way the depth goes."""
+    def fragment(self, declared, body):
+        return cross.opengl('#ifdef FRAGMENT\n#version 420\n' + declared + '\nlayout(location = 0) in vec2 vs_TEXCOORD0;\nlayout(location = 0) out vec4 SV_Target0;\n'
+                            'void main()\n{\n    SV_Target0 = vs_TEXCOORD0.xyxy;\n    ' + body + '\n    return;\n}\n#endif\n')['fragment'].finish()
+
+    def test_the_depth_is_still_the_depth(self):
+        plain = self.fragment('', 'gl_FragDepth = vs_TEXCOORD0.x;')
+        self.assertIn(': SV_Depth;', plain)
+        for way in ('layout(depth_less) ', 'layout(depth_greater) ', ''):
+            self.assertEqual(self.fragment(way + 'out float gl_FragDepth;', 'gl_FragDepth = vs_TEXCOORD0.x;').strip(), plain.strip())
+
+    def test_another_corner_is_refused(self):
+        with self.assertRaisesRegex(cross.Unsupported, 'another corner'):
+            self.fragment('layout(origin_upper_left) in vec4 gl_FragCoord;', 'SV_Target0.x = gl_FragCoord.y;')
+
+
+class RefusedKernel(unittest.TestCase):
+    """A kernel that cannot be read costs neither the others nor its own name."""
+    def shader(self, *bad):
+        one = lambda i: {**ComputeLayouts.PROGRAM, 'code': [i], 'cbVariantIndices': [0]}
+        kernels = [{'name': n, 'uniqueVariants': [one(i)], 'variantIndices': [('', 0)], 'globalKeywords': [], 'localKeywords': []} for i, n in enumerate(('First', 'Second', 'Third'))]
+        renderer = next(k for k, v in rebuild_compute.RENDERERS.items() if v == 'SPIR-V')
+
+        def translate(variant, unique, language, widened):
+            if unique['code'][0] in bad:
+                raise rebuild.RebuildError('something new')
+            return f'[numthreads(8, 1, 1)]\nvoid main() {{ /* {unique["code"][0]} */ }}\n'
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(rebuild_compute, 'translate', translate):
+            target = Path(d) / 'Assets/Run.compute'
+            target.parent.mkdir()
+            got = rebuild_compute.rebuild_compute({'m_Name': 'Run', 'variants': [{'targetRenderer': renderer, **ComputeLayouts.VARIANT, 'kernels': kernels}]}, target, target.parent, None)
+            return got, target.read_text(), sorted(p.name.split('_')[0] for p in target.parent.glob('Run_kernels/*.hlsl'))
+
+    def test_the_others_come_back(self):
+        got, text, files = self.shader(1)
+        self.assertEqual(files, ['First', 'Third'])
+        self.assertEqual(got['refused'], [('Second', 'RebuildError something new')])
+        self.assertEqual([k['name'] for k in got['kernels']], ['First', 'Third'])
+        self.assertEqual(re.findall(r'#pragma kernel (\w+)', text), ['First', 'Second', 'Third'])            # their numbers stay the same
+        self.assertRegex(text, r'KERNEL_Second\)\n\t// This kernel was not recovered: it does nothing.\n\t\[numthreads\(1, 1, 1\)\]\n\tvoid Second\(\) \{\}\n#elif defined\(KERNEL_Third')
+
+    def test_none_is_refused(self):
+        self.assertEqual(self.shader()[0]['refused'], [])
+
+    def test_all_are_refused(self):
+        with self.assertRaisesRegex(rebuild.RebuildError, 'First: .*something new'):
+            self.shader(0, 1, 2)
 
 
 class PackedSpirv(unittest.TestCase):

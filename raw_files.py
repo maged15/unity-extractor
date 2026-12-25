@@ -306,6 +306,8 @@ def compute(r, sf, pid, f):
             r.stats['compute programs decompiled'] += got['programs']
             if got.get('precision_widened'):
                 r.notes[WIDENED].append(tree['m_Name'])
+            for name, why in got['refused']:
+                r.notes['compute kernel not recovered and left empty'].append(f"{tree['m_Name']}: {name}: {why[:160]}")
             return
         except Exception as e:  # noqa: BLE001
             r.notes['compute shader not decompiled'].append(f"{tree['m_Name']}: {type(e).__name__} {str(e)[:160]}")
