@@ -212,7 +212,9 @@ Work in progress. This list is meant to be complete; the [issues](https://github
   - *Universal Render Pipeline:* its own shaders come from the installed package. A game's own shaders written for version 10 or
     older of it can lose their shadows in newer versions, which pass them on differently
   - *How it was tested:* recovered shaders were drawn beside their originals on Vulkan and OpenGL, with small test shaders on
-    one NVIDIA card. Nothing was drawn on Direct3D itself, where only the instructions were compared, nor on Metal or OpenGL ES
+    one NVIDIA card. Those from Direct3D 11 were also drawn on Direct3D 11 and 12, but only
+    with Microsoft's software renderer ([results](#what-has-been-tested)). No DXIL shader was drawn on Direct3D 12, and
+    nothing on Metal or OpenGL ES
 
 ## How it works
 
