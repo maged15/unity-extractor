@@ -322,6 +322,13 @@ class Program:
         if kind == 3 and v < len(self.specs):
             d, c, o = self.spec(v)
             return 'method', (d, (d, tuple(put(x, cls, own) for x in c), tuple(put(x, cls, own) for x in o)))
+        if kind == 5 and new:                                              # what a type has in place of a method of an interface or a base class
+            at = l.ptr(a + self.w)
+            got = self.usage(l.u32(at + 4))
+            if got and got[0] == 'method':
+                d, spec = got[1]
+                d, c, o = self.spec(spec) if spec is not None else (d, (), ())
+                return 'constrained', (put(self.type(l.u32(at)), cls, own), d, tuple(put(x, cls, own) for x in c), tuple(put(x, cls, own) for x in o))
         return None
 
     def unbound(self, c):
@@ -437,11 +444,18 @@ class Program:
             self.seen[i] = out
         return self.seen[i]
 
+    values = None                    # reads the attributes of builds that keep their values as code only
+
     def friends(self, image):
         """The names of the assemblies that an assembly lets at its internal names."""
         if image.i not in self.friendly:
-            rows = self.attributes(image).get(0x20000001, ())
-            self.friendly[image.i] = {str(v[0]).split(',')[0].strip() for k, v, *_ in rows if v and self.full[self.m.methods[k].declaring].endswith('InternalsVisibleToAttribute')}
+            self.friendly[image.i] = set()                                 # while they are read
+            rows = (self.values or self.attributes_of)(image).get(0x20000001, ())
+            for k, v, *_ in rows:
+                if v and self.full[self.m.methods[k].declaring].endswith('InternalsVisibleToAttribute'):
+                    name = v[0][1] if isinstance(v[0], tuple) else v[0]
+                    if isinstance(name, str):
+                        self.friendly[image.i].add(name.split(',')[0].strip())
         return self.friendly[image.i]
 
     def assembly_row(self, n, k):

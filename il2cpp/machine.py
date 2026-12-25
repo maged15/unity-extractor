@@ -58,7 +58,7 @@ def real(e):
         e = e.a
     if e.op == 'cat':                                             # halves that turned out to be of one value
         lo, hi = real(e.a[0]), real(e.a[1])
-        if hi.op == 'hi' and lo.op in ('lo', 'tr') and real(lo.a[0]) is real(hi.a[0]):
+        if hi.op == 'hi' and lo.op in ('lo', 'tr') and (real(lo.a[0]) is real(hi.a[0]) or alike(lo.a[0], hi.a[0])):
             e.op, e.a = 'same', real(hi.a[0])
             return e.a
     return e

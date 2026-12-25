@@ -889,6 +889,22 @@ void main()
         self.assertIn('while (true)', text)
         self.assertNotIn('if (true)', text)
 
+    def test_a_loop_left_from_inside_two_switches_ends(self):
+        # HLSL's `break` in a switch only leaves the switch
+        module = assembled(
+            (15, 4, 1, *string('main'), 2, 3), (16, 1, 7), (71, 2, 14), (71, 2, 30, 0), (71, 3, 30, 0), (19, 4), (33, 5, 4), (21, 6, 32, 1), (20, 7), (32, 8, 1, 6),
+            (32, 9, 3, 6), (32, 10, 7, 6), (59, 8, 2, 1), (59, 9, 3, 3), (43, 6, 11, 0), (43, 6, 12, 1), (43, 6, 13, 9), (54, 4, 1, 0, 5), (248, 14), (59, 10, 15, 7),
+            (59, 10, 16, 7), (62, 15, 11), (62, 16, 11), (249, 17), (248, 17), (246, 18, 19, 0), (249, 20), (248, 20), (61, 6, 21, 16), (177, 7, 22, 21, 13),
+            (250, 22, 23, 18), (248, 23), (61, 6, 24, 2), (247, 25, 0), (251, 24, 25, 1, 26, 2, 27), (248, 26), (62, 15, 13), (249, 18), (248, 27),
+            (128, 6, 28, 24, 21), (247, 29, 0), (251, 28, 29, 5, 30), (248, 30), (62, 15, 12), (249, 18), (248, 29), (61, 6, 31, 15), (128, 6, 32, 31, 12),
+            (62, 15, 32), (249, 25), (248, 25), (249, 19), (248, 19), (128, 6, 33, 21, 12), (62, 16, 33), (249, 17), (248, 18), (61, 6, 34, 15), (62, 3, 34), (253,),
+            (56,))
+        lines = [x.strip() for x in spirv.Vulkan(module, types.SimpleNamespace()).finish().split('\n')]
+        at = lines.index('leave2 = true;')
+        self.assertEqual([x for x in lines[at:] if x not in '{}'][:7], ['leave2 = true;', 'break;', 'if (leave2)', 'leave1 = true;', 'break;', 'i1 = i1 + 1;', 'break;'])
+        self.assertEqual(lines[lines.index('if (leave1)') + 2], 'break;')
+        self.assertLess(lines.index('leave1 = false;'), lines.index('switch (in_TEXCOORD10)'))
+
 
 class SampledPrecision(unittest.TestCase):
     def test_a_texture_is_reduced_only_where_what_it_returns_is(self):

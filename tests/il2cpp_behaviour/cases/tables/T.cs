@@ -29,4 +29,15 @@ public static class T
     public static void M0008(int k) { int n = 0; for (int q = 0; q < 6; q++) switch ((k + q) & 3) { case 0: n += q; break; case 1: n *= 3; break; case 2: n ^= k; break; case 3: n -= 7; break; } i = n; }
     public static void M0009(int k) { bool a = F(k) > 0f, b = (k & 5) == 1; f = (a ? 1.25f : 2.5f) + (b ? 10.1f : 20.2f) + (a && b ? 0.001f : 0.002f); d = a ^ b ? 3.3 : 4.4; }
     public static void M0010(int k) { byte b = (byte)k; i = b > 100 ? 250 : 11; l = b == 3 ? 1L << 33 : 5; s = k > 4 ? "more" : "less"; }
+
+    // strings picked by number: a table of the places they are kept in
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static string Name(int k) { switch (k) { case 0: return "zero"; case 1: return "one"; case 2: return "two"; case 3: return "three"; case 4: return "zero"; case 6: return "six"; default: return "many"; } }
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static string Short(int k) { return (k & 3) switch { 0 => "n", 1 => "e", 2 => "s", _ => "w" }; }
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static string Pick(int k) { return k > 3 ? "high" : "low"; }
+    public static void M0020(int k) { s = Name(k); }
+    public static void M0021(int k) { s = Short(k) + Short(k + 1); }
+    public static void M0022(int k) { s = Pick(k) + (k % 2 == 0 ? "even" : "odd"); }
 }

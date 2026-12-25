@@ -8,7 +8,7 @@ from assembly import PROPERTIES, packed
 from machine import E, as_int, binary, compare, const, isc, known_bits, negate, real, tr, zx
 from program import Type, prim
 from native import Border
-from shapes import BYTES, CAST, NULL, RANGE, SIGNED, TooLong, Unknown
+from shapes import BYTES, CAST, NULL, NoWay, RANGE, SIGNED, TooLong, Unknown
 
 RUNTIME = {'kfield', 'rgctx', 'objklass', 'ancestor', 'klass', 'helper', 'helped', 'code', 'statics'}
 FINALLY = 'finally'
@@ -883,7 +883,7 @@ class Writer:
 
     def write_load(self, e):
         kind, x, y, path = e.a
-        if path and kind != 'statics' and not self.reach(path[-1][0]):
+        if path and (kind != 'statics' or len(path) > 1) and not self.reach(path[-1][0]):
             rows = self.cover(*path[-1])
             hole = None if rows else self.hole(path)
             if hole:
@@ -938,7 +938,7 @@ class Writer:
             self.write_number(t)
             return None if n is x else self.write_store(E('store', (kind, x, y, up, self.struct_in(n, owner)), 0, False, owner))
         hidden = path and not self.reach(path[-1][0])
-        rows = self.cover(*path[-1]) if hidden and kind != 'statics' else None
+        rows = self.cover(*path[-1]) if hidden and (kind != 'statics' or len(path) > 1) else None
         if rows:
             for g, o, n in rows:
                 t = self.x.type_of_path(path[-1][1], ((g, path[-1][1]),))
@@ -1026,6 +1026,11 @@ class Writer:
             return self.push(e)
         w, f = self.x.natural(t)
         s = self.s.simple(t)
+        if s and (e.op == 'text' or w == 64 and not f and e.t is not None and e.t.kind != 'var' and not e.t.byref and self.s.reference(e.t)):
+            if self.found_null(e):                                          # a register that was just found to be zero stands for the number
+                e = const(0, w)
+            else:
+                raise Unknown('an object where a number is expected')        # what it is merged with only ever was null
         if f:
             e = mc.as_float(e)
             if e.w != w:
@@ -1629,30 +1634,36 @@ class Writer:
     def unused(self, k, i, t, d):
         if i == 0 and not d.flags & 0x10 and not self.x.static and self.descends(t.index):
             return self.ldarg(0)
+        if t.byref and not (i == 0 and not d.flags & 0x10) and self.rec.ignores(k, i):
+            n = self.local(t.plain())
+            return self.ldloca(n)
         if self.s.struct(t) or t.byref or i == 0 and not d.flags & 0x10 or not self.rec.ignores(k, i):
             raise Unknown('a value nobody set')
         self.push_as(const(0, 64 if self.s.reference(t) else self.x.natural(t)[0]), t)
 
     def table(self, e, n):
         """A lookup in constant data, written out."""
-        index, start, scale = e.a
+        index, start, scale = e.a[:3]
         i = real(index)
         i = real(i.a[0]) if i.op in ('zx', 'sx') and i.a[0].w == 32 else tr(i, 32)
         size = self.length(e.block, i)
         end, by = self.label(), {}
         rows = []
         for k in range(size):
-            v = int.from_bytes(self.p.l.bytes(start + k * scale, e.w // 8), 'little')
+            v = int.from_bytes(self.p.l.bytes(start + k * scale, e.w // 8), 'little') if len(e.a) == 3 else self.p.usage(self.p.usages.get(self.p.l.fixed.get(start + k * scale), 0))
+            if len(e.a) > 3 and (not v or v[0] != 'string'):
+                raise Unknown('a table of strings that holds something else')
             rows.append(by.setdefault(v, self.label()))
         self.push(i)
         self.items.append(('switch', b'\x45', rows))
         done = list(by.items())
-        self.push(const(done[0][0], e.w))
+        made = lambda v: const(v, e.w) if len(e.a) == 3 else E('text', v[1], 64, False, e.t)
+        self.push(made(done[0][0]))
         self.stloc(n)
         self.jump(0x38, end)
         for v, l in done:
             self.mark(l)
-            self.push(const(v, e.w))
+            self.push(made(v))
             self.stloc(n)
             self.jump(0x38, end)
         self.mark(end)
@@ -1834,11 +1845,32 @@ class Writer:
             if v.op == 'klass' and v.a is None:
                 raise Unknown('a value from the runtime\'s own data')
             rows.append((e, v))
+        self.way = b, n
         for e, v in rows:
             self.push_as(v, self.type_for(e))
+        self.way = None, None
         for e, _ in rows[::-1]:
             self.stloc(self.home[id(e)])
         return bool(rows)
+
+    way = None, None                                                     # the block whose end is written, and the one it goes on to
+
+    def found_null(self, e):
+        """True where the only way to the place that is written comes from a test that found this object to be null."""
+        b, n = self.way
+        for _ in range(40):
+            if b is None:
+                return False
+            t = b.term
+            if n is not None and t[0] == 'if' and t[2] is not t[3] and real(t[1]).op == 'cmp':
+                kind, x, y = real(t[1]).a
+                if real(x) is e and isc(real(y), 0) and (kind == 'eq' and n is t[2] or kind == 'ne' and n is t[3]):
+                    return True
+            ups = [q for q in self.blocks if b in self.x.targets(q)]
+            if len(ups) != 1 or ups[0] is b:
+                return False
+            b, n = ups[0], b
+        return False
 
     # ---- try blocks ----------------------------------------------------------------------------
     def enclose(self):
@@ -2060,7 +2092,9 @@ class Writer:
                     self.go(b, n, marks)
         elif t[0] == 'return':
             if t[1] is not None:
+                self.way = b, None
                 self.push_as(t[1], self.x.back)
+                self.way = None, None
             if self.place(b):
                 self.over = self.over or self.label()
                 if t[1] is not None:
@@ -2129,6 +2163,9 @@ class Recovery:
         else:
             Machine = None                                  # declarations only
         self.machine, self.lifted, self.makers, self.fields, self.heirs = Machine, {}, {}, {}, None
+        if Machine:
+            from attributes import Values
+            program.values = lambda image: Values(self).of(image, 0x20000001)
         self.good, self.bad, self.reasons = 0, {}, collections.Counter()
         self.border, self.unclear = Border(self), {}
 
@@ -2244,7 +2281,13 @@ class Recovery:
         for seek in (True, False):                                      # a finally block that cannot be written is a handler as before
             x = self.last = self.machine(self.p, self.s, self.r)
             x.insist = again
-            x.lift(k, i, plain, opening)                                # plain: a place on the stack is only sometimes a struct; opening: helpers without a name are read in place
+            try:
+                x.lift(k, i, plain, opening)
+            except NoWay:
+                x = self.last = self.machine(self.p, self.s, self.r)
+                x.insist, x.apart = again, True
+                x.lift(k, i, plain, opening)
+            # plain: a place on the stack is only sometimes a struct; opening: helpers without a name are read in place
             asm.banned = {t.name for t in x.solid}
             w = Writer(asm, x, self)
             w.seek_finals = seek

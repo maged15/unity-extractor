@@ -54,6 +54,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   Windows and with a project that has no scenes in its build settings yet, where it stopped halfway.
 - **Update mode:** code that both sides added at one place could be put in twice and not compile, an explicit `null` in a JSON
   file was dropped, and a comparison that found broken links was shown as ready.
+- Vulkan shaders: a loop that is left from inside a `switch` went on, without a warning.
+- Il2Cpp: a number that a loop with a `finally` block counts kept its first value, a cast that fails could leave the `try`
+  block it was made in, a `finally` block could miss code that belongs to it, a field of a struct could get lost where the
+  machine code uses one place for two variables, and merging a string with a variable that was only ever null gave a method
+  that does not run. An error on a missing object inside a `try` could skip its `finally`, a `ref` into a static struct could
+  name the field of its neighbour, and of several methods that share one piece of machine code one with the wrong argument
+  types could be called (`==` of `TimeSpan` in place of `==` of `Type`).
+- Il2Cpp in Windows builds: delegates that share their constructor's code, and `finally` blocks that pass an exception on the
+  way newer Unity versions do it, no longer cost the whole method. Loops that are entered at more than one place are read
+  whatever their form.
+- Il2Cpp: virtual calls of generic methods, tables of numbers and strings, `async` state machines that are started from
+  shared code, and helpers of C++ libraries come back in many more methods.
 - Il2Cpp: a clean-up loop without an end made the tool hang, `0.0` and `-0.0` counted as the same when copies of code were
   compared, and a helper could be taken for another one where two ways through a method meet.
 - A few large methods took minutes to read, and now take seconds.

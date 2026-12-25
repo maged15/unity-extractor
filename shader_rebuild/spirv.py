@@ -532,9 +532,16 @@ class Vulkan(Writer):
     def flow(self, at, around):
         """Statements from block `at` on. `around`: what the blocks outside mean, innermost last."""
         while True:
-            for what, target in reversed(around):
+            for k in range(len(around) - 1, -1, -1):
+                what, target, *more = around[k]
                 if at == target:
                     if what == 'end':
+                        return
+                    inner = next((x for x in reversed(around[k:]) if x[0] == 'case'), None) if what == 'loop' else None
+                    if inner:                                       # HLSL's `break` in a switch is the switch's own
+                        inner[2].append(True)
+                        self.out(f'{inner[3]} = true;')
+                        self.out('break;')
                         return
                     if what == 'loop' or what == 'case':
                         self.out('break;')
@@ -589,6 +596,9 @@ class Vulkan(Writer):
                     return
                 at = merge
             elif op == 251:
+                begun, left = len(self.lines), []
+                self.leaves = getattr(self, 'leaves', 0) + 1
+                case = ('case', merge, left, f'leave{self.leaves}')
                 self.out(f'switch ({cond.text})')
                 self.out('{')
                 cases = {}
@@ -600,10 +610,23 @@ class Vulkan(Writer):
                         self.out('default:' if v is None else f'case {v - (v >> 31 << 32) if cond.t.base == "int" else v}:')
                     self.out('{')
                     self.depth += 1
-                    self.flow(target, [*around, ('case', merge), *(('fall', x) for x in cases if x != target)])
+                    self.flow(target, [*around, case, *(('fall', x) for x in cases if x != target)])
                     self.depth -= 1
                     self.out('}')
                 self.out('}')
+                if left:                                            # the loop around it was left from inside
+                    self.local.append((case[3], num('bool')))
+                    self.lines.insert(begun, '\t' * self.depth + f'{case[3]} = false;')
+                    outer = next(x for x in reversed(around) if x[0] in ('case', 'loop'))
+                    self.out(f'if ({case[3]})')
+                    self.out('{')
+                    self.depth += 1
+                    if outer[0] == 'case':
+                        outer[2].append(True)
+                        self.out(f'{outer[3]} = true;')
+                    self.out('break;')
+                    self.depth -= 1
+                    self.out('}')
                 at = merge
             elif op == 252:
                 self.out('discard;')

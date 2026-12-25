@@ -15,12 +15,14 @@ class Values:
         self.rec, self.p, self.m, self.s = recovery, recovery.p, recovery.p.m, recovery.s
         self.setters = {}
 
-    def of(self, image):
+    def of(self, image, only=None):
         """{token: [(constructor, values, named values)]}, as Program.attributes gives it for newer builds."""
         rows, code = self.p.attributes_of(image), self.p.attribute_code(image)
         k = next((k for t in range(image.typeStart, image.typeStart + image.typeCount) for k in range(self.m.types[t].methodStart, self.m.types[t].methodStart + self.m.types[t].methodCount)), None)
         out = {}
         for token, found in rows.items():
+            if only is not None and token != only:
+                continue
             out[token] = found
             if k is not None and token in code and any(fixed is None and self.m.methods[c].parameterCount or self.named(c) for c, fixed, _ in found):
                 try:

@@ -147,4 +147,42 @@ public static class T
         finally { log += "f"; }
         log += "z";
     }
+
+    [MethodImpl(MethodImplOptions.NoInlining)] static void Say(string s) { log += s + ";"; }
+    [MethodImpl(MethodImplOptions.NoInlining)] static void Boom(int k, int at) { Say("b" + at); if (k == at) throw new Bad(k); }
+    [MethodImpl(MethodImplOptions.NoInlining)] static int Mix(int n) { return (n * 7 + 3) & 255; }
+    public sealed class Res : IDisposable { readonly string s; public Res(string s) { this.s = s; Say("+" + s); } public void Dispose() { Say("-" + s); } }
+    public struct Seat : IDisposable { public int n; public Seat(int n) { this.n = n; Say("+" + n); } public void Dispose() { Say("-" + n); } }
+
+    // a finally block at the end of a loop, whose way on leads back to where the loop's numbers are merged
+    public static void M0012(int k)
+    {
+        log = ""; long n = 2; int[] seen = { k, 1, 2, 3 };
+        try { Boom(k, 2); foreach (var y in new HashSet<int> { 1, k & 3, 9 }) { seen[0]++; try { Boom(k, 1); n++; } finally { Say("f"); } } } finally { Say("g" + count); }
+        Boom(k, 1);
+        Say("n" + n);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)] static int Rows(int k)
+    {
+        int n = k & 3; int[] seen = { 7, 8, 9, 10 }; string s = "x";
+        { using var r = new Seat(1); foreach (var x in new List<int> { 5, 9, 0, 0 }) { seen[n & 3] = n; n = Mix(n); using (var q = new Res("q")) { s = s + "f"; } } }
+        Say("n" + n);
+        return n;
+    }
+
+    public static void M0013(int k) { log = ""; Say("r" + Rows(k)); }
+
+    // null at the end of a way through a try block: nothing after it raises the error again
+    public class Base { public int n; public virtual int V(int x) { n += x; return n; } }
+    public sealed class More : Base { public override int V(int x) { return base.V(x + 1); } }
+    [MethodImpl(MethodImplOptions.NoInlining)] static string Late(int k)
+    {
+        int sum = 1; string s0 = "s"; Base[] all = { new More(), null }; Base own = all[k >> 4 & 1];
+        try { sum += May(k, 9); { Base b = (k & 7) == 2 ? null : new More(); own.n += b.V(k); } } finally { sum++; Say("C" + sum); }
+        Say("L" + sum);
+        return s0;
+    }
+
+    public static void M0014(int k) { log = ""; try { Say("v" + Late(k)); } finally { Say("z"); } }
 }

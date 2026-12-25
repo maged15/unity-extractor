@@ -15,6 +15,10 @@ class Unknown(Exception):
     """Something the reconstruction does not understand: the method keeps no body rather than a wrong one."""
 
 
+class NoWay(Unknown):
+    """A loop that is entered at more than one place."""
+
+
 class TooLong(Unknown):
     pass
 
@@ -188,6 +192,21 @@ class Shapes:
         _, order, starts, most = known
         found = order[bisect.bisect_right(starts, off - most):bisect.bisect_left(starts, off + n)]
         return [rows[i] for i in sorted(found) if off < rows[i][0] + rows[i][1]]
+
+    @functools.lru_cache(None)
+    def padding(self, t, off, n, value=True):
+        """True for bytes that no field uses, between the fields of a struct or class or at a struct's end. A gap as large
+        as the alignment is none: that is room that code reaches by address, as in a fixed size buffer."""
+        rows = self.fields(t)
+        for o, _, x in rows:
+            if self.struct(x) and o <= off and off + n <= o + self.measure(x)[0]:
+                return self.padding(x, off - o, n)
+        spans = [(o, o + self.measure(x)[0]) for o, _, x in rows]
+        if any(a < off + n and off < b for a, b in spans):
+            return False
+        size, align = self.measure(t) if value else (0, self.w)
+        before, after = max((b for _, b in spans if b <= off), default=None), min((a for a, _ in spans if a >= off + n), default=size if value and off + n <= size else None)
+        return before is not None and after is not None and after - before < align
 
     @functools.lru_cache(None)
     def inside(self, t):

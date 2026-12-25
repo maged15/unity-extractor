@@ -471,7 +471,7 @@ class Dxil(Vulkan):
                         self.out('break;')
                     return
                 if what in ('loop', 'again'):
-                    inner = next((x for x in around[k:] if x[0] == 'case'), None)
+                    inner = next((x for x in reversed(around[k:]) if x[0] == 'case'), None)
                     if inner:                                        # HLSL's `break` and `continue` in a switch are the switch's own
                         inner[2][what] = True
                         self.out(f'{inner[3]}{what} = true;')

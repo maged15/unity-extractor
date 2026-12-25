@@ -15,6 +15,7 @@ for n, (d, w, b) in {'rax': ('eax', 'ax', 'al'), 'rbx': ('ebx', 'bx', 'bl'), 'rc
         PART[r] = n, bits
 HIGH = {'ah': 'rax', 'bh': 'rbx', 'ch': 'rcx', 'dh': 'rdx'}
 SIZE = {'byte': 1, 'word': 2, 'dword': 4, 'qword': 8, 'xmmword': 16, 'ymmword': 32, 'tbyte': 10}
+KEEPS = {'mov', 'movabs', 'movzx', 'movsx', 'movsxd', 'lea', 'movss', 'movsd', 'movaps', 'movups', 'movd', 'movq', 'nop'}
 JUMPS = {'je', 'jne', 'jl', 'jle', 'jg', 'jge', 'jb', 'jbe', 'ja', 'jae', 'js', 'jns', 'jp', 'jnp', 'jo', 'jno'}
 IDLE = {'nop', 'int3', 'endbr64', 'ud2', 'hlt', 'data16'}
 OWN = {NULL, RANGE, CAST, 'System.ArrayTypeMismatchException'}              # the errors that instructions of IL raise themselves
@@ -30,6 +31,40 @@ def vector(text):
 
 def operands(text):
     return text.split(', ') if text else []
+
+
+def rings(area):
+    """The parts of a graph in which every block leads to every other one."""
+    number, low, stack, on, out = {}, {}, [], set(), []
+    for root in sorted(area, key=lambda b: b.at):
+        if root in number:
+            continue
+        work = [(root, iter(root.next))]
+        number[root] = low[root] = len(number)
+        stack.append(root)
+        on.add(root)
+        while work:
+            b, it = work[-1]
+            n = next((n for n in it if n in area), None)
+            if n is None:
+                work.pop()
+                if work:
+                    low[work[-1][0]] = min(low[work[-1][0]], low[b])
+                if low[b] == number[b]:
+                    ring = set()
+                    while b not in ring:
+                        ring.add(stack.pop())
+                    on -= ring
+                    if len(ring) > 1:
+                        out.append(ring)
+            elif n not in number:
+                number[n] = low[n] = len(number)
+                stack.append(n)
+                on.add(n)
+                work.append((n, iter(n.next)))
+            elif n in on:
+                low[b] = min(low[b], number[n])
+    return out
 
 
 class X64(Lifter):
@@ -378,6 +413,18 @@ class X64(Lifter):
                 chains[b] = guard.chain(b.code[rows[0]][0])
             elif b in first and any('[' in c[3] and '[rsp' not in c[3] and '[rip' not in c[3] for c in b.code):
                 chains[b] = first[b]
+        def raised(b):
+            """The try blocks around the error that a block is certain to end in, however it gets there."""
+            for _ in range(8):
+                if b.end[0] != 'jump' or calls(b):
+                    break
+                b = b.next[0]
+            return guard.chain(b.code[calls(b)[-1]][0]) if b in checks and calls(b) else None
+        for b in blocks.values():
+            if b not in checks and b not in chains and b.next and b.end[0] in ('if', 'jump') and not calls(b):
+                ends = [raised(n) for n in b.next]
+                if all(ends) and all(c == ends[0] for c in ends):          # no read or call comes after it that would raise the error instead
+                    chains[b] = ends[0]
         for b in [b for b in blocks.values() if b.end[0] == 'back']:       # the end of a handler, once for each way to it: which one it was says where to go on
             for q in [q for q in blocks.values() if b in q.next][1:]:
                 n = Block(b.at)
@@ -419,6 +466,17 @@ class X64(Lifter):
                 self.trys.append(t)
         if any(c and t in c for t in left for c in chains.values()):
             raise Unknown('a try block that cannot be placed')
+        ups, more = {}, True
+        for b in blocks.values():
+            for n in b.next:
+                ups.setdefault(n, []).append(b)
+        while more:                                                        # an error that nothing raises again is written as it is: where the tables have it
+            more = False
+            for b in checks:
+                for t in guard.chain(b.code[calls(b)[-1]][0]) or () if calls(b) else ():
+                    if b not in t.body and ups.get(b) and all(q in t.body for q in ups[b]):
+                        t.body.add(b)
+                        more = True
         there = guards.dominators(start, blocks)[0]
         if any(b in there and any(b not in t.body and b.at not in (t.back or ()) for t in c) for b, c in chains.items() if c):
             raise Unknown('a try block without all of its code')
@@ -481,8 +539,55 @@ class X64(Lifter):
     def filler(c):
         return c[2] in ('nop', 'xchg', 'lea') or c[2] in ('mov',) and len(set(operands(c[3]))) == 1
 
+    def one_way_in(self, first):
+        """A loop that is entered at several places gets copies of the few blocks up to where all ways meet.
+        Compilers make such loops when they turn them round and move a check of a class in front."""
+        special = {b for t in self.trys for b in (t.begin, t.hand, t.first)}
+        for _ in range(24):
+            seen, todo = {first}, [first]
+            while todo:
+                for n in todo.pop().next:
+                    if n not in seen:
+                        seen.add(n)
+                        todo.append(n)
+            areas, found = [seen], None
+            while areas and not found:
+                for ring in rings(areas.pop()):
+                    ways = {b: [q for q in seen if q not in ring and b in q.next] for b in ring}
+                    entries = [b for b in ring if ways[b]]
+                    if len(entries) < 2:
+                        areas.append(ring - set(entries))
+                        continue
+                    best = None
+                    for h in sorted(ring, key=lambda b: b.at):
+                        copies, todo = set(), [e for e in entries if e is not h]
+                        while todo and len(copies) <= 24:
+                            b = todo.pop()
+                            if b not in copies:
+                                copies.add(b)
+                                todo += [n for n in b.next if n in ring and n is not h]
+                        size = sum(len(b.code) for b in copies)
+                        if len(copies) <= 24 and size <= 300 and not any(b in special or b.kind or b.part for b in copies) and (best is None or size < best[0]):
+                            best = size, copies
+                    if best:
+                        found = best[1], [(q, b) for b in best[1] for q in ways[b]]
+                        break
+                    areas.append(ring - set(entries))
+            if not found:
+                return
+            new = {b: Block(b.at) for b in found[0]}
+            for b, n in new.items():
+                n.code, n.end, n.next = b.code, b.end, [new.get(x, x) for x in b.next]
+                for t in self.trys:
+                    if b in t.body:
+                        t.body.add(n)
+            for q, b in found[1]:
+                q.next = [new[b] if x is b else x for x in q.next]
+
     def arrange(self, first):
         """Blocks in an order where only loops lead back; loops and what they write."""
+        if self.apart:
+            self.one_way_in(first)
         order, seen, stack = [], set(), [(first, iter(first.next))]
         seen.add(first)
         while stack:
@@ -597,8 +702,11 @@ class X64(Lifter):
                 m = re.search(r'\[rip ([+-]) (0x[0-9a-f]+)\]', a[1])
                 base = code[j][0] + code[j][1] + (1 if m[1] == '+' else -1) * int(m[2], 16)
             elif limit is None and op in ('ja', 'jae') and j:
-                q = operands(code[j - 1][3])
-                if code[j - 1][2] == 'cmp' and re.fullmatch(r'(0x)?[0-9a-f]+', q[1]):
+                h = j - 1
+                while h and code[h][2] in KEEPS:                           # moves in between leave the flags alone
+                    h -= 1
+                q = operands(code[h][3])
+                if code[h][2] == 'cmp' and re.fullmatch(r'(0x)?[0-9a-f]+', q[1]):
                     limit = int(q[1], 0) + (op == 'ja')
             if index and a and a[0] in PART and PART[a[0]][0] == index and op not in READS:
                 if limit is None and op == 'and' and re.fullmatch(r'(0x)?[0-9a-f]+', a[1]) and PART[a[0]][1] >= 32:
@@ -752,7 +860,7 @@ class X64(Lifter):
         """Memory, or a table in the library's constant data."""
         terms, off = self.split(addr) if addr.op not in ('sp',) else ([], 0)
         off &= mc.MASK[64]
-        if len(terms) == 1 and terms[0][0].t is None and terms[0][0].op not in ('klass', 'statics', 'sp', 'usage', 'method', 'objklass', 'kfield', 'helper', 'local', 'unbox') and terms[0][1] in (1, 2, 4, 8) and off > 0xfff and self.p.l.inside(off) and not self.p.l.writable(off):
+        if len(terms) == 1 and terms[0][0].t is None and terms[0][0].op not in ('klass', 'statics', 'sp', 'usage', 'method', 'objklass', 'kfield', 'helper', 'local', 'unbox') and terms[0][1] in (1, 2, 4, 8) and off > 0xfff and self.p.l.inside(off) and (not self.p.l.writable(off) or n == 8 == terms[0][1] and off in self.p.l.fixed):
             e = E('table', (terms[0][0], off, terms[0][1]), 8 * n)
             e.block = self.b                                              # what is known about the number is known here
             return e

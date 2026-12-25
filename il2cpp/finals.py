@@ -351,9 +351,7 @@ class Finally:
         if not ends:
             raise No
 
-        ends = [jumps(a) for a in ends]
-        if len({(a.b, a.i) for a in ends}) != 1:
-            raise No
+        ends = self.meeting(ends)
         end = ends[0]
         if any(not self.agree(end.b, a.came.get(end.b), end.came.get(end.b)) for a in ends):
             raise No
@@ -368,6 +366,23 @@ class Finally:
         if self.acts:
             raise No
         return None, [], ends
+
+    def meeting(self, ends):
+        """Where all ways go on: at the first block they share that merges values, for what it merges is lost to a way that jumps past it."""
+        rows = []
+        for a in ends:
+            row = [a]
+            last = jumps(a, row)
+            rows.append(row if last is row[-1] else [*row, last])
+        merging = lambda a: a.i == 0 and a.b not in self.body and bool(self.w.merges.get(a.b))
+        shared = set.intersection(*({(a.b, a.i) for a in row} for row in rows))
+        first = [next((k for k, a in enumerate(row) if (a.b, a.i) in shared and merging(a)), len(row) - 1) for row in rows]
+        out = [row[k] for row, k in zip(rows, first)]
+        if len({(a.b, a.i) for a in out}) != 1:
+            raise No
+        if any(merging(a) for row, k in zip(rows, first) for a in row[:k]):
+            raise Unknown('a value that a finally block leaves behind')
+        return out
 
     def alike(self, s, t, e, o, made):
         return s.op == t.op and s.w == t.w and s.t == t.t and self.same(s.a, t.a, e.came, o.came, made)

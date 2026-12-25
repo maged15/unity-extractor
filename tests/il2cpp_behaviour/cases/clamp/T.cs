@@ -22,6 +22,7 @@ public static class T
     public static void M0007(int k) { l = (long)Math.Clamp((ulong)k, (ulong)B(k), (ulong)(k & 15)); }
     public static void M0008(int k) { i = (int)Math.Clamp((uint)k, (uint)B(k), (uint)A(k)); }
     public static void M0009(int k) { f = k; try { f = Math.Clamp(k * 1f, B(k), A(k)); } finally { i = k; } }
-    public static void M0010(int k) { f = Math.Clamp(k % 3 == 0 ? float.NaN : k, k % 4 == 0 ? float.NaN : 1, k % 5 == 0 ? float.NaN : 9); }
+    // whether it is NaN, not which: Il2Cpp writes the literal with another sign than C# does
+    public static void M0010(int k) { f = Math.Clamp(k % 3 == 0 ? float.NaN : k, k % 4 == 0 ? float.NaN : 1, k % 5 == 0 ? float.NaN : 9); i = float.IsNaN(f) ? 1 : 0; if (i == 1) f = 0; }
     public static void M0011(int k) { i = 0; for (int n = 0; n < 4; n++) i += Math.Clamp(n * k, 0, k); }
 }
