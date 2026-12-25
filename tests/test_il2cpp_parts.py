@@ -803,6 +803,24 @@ class PackageTables(unittest.TestCase):
 
 
 class IndexAndHomeStoreTests(unittest.TestCase):
+    def test_choice_of_complete_offsets_keeps_the_coordinates_together(self):
+        x = object.__new__(lift.Lifter)
+        x.phis = []
+        a = E('param', 0, 64, False, Type('array', '', of=prim('int'), rank=2))
+        width = zx(E('len', (a, 1), 32), 64)
+        def place(i, j):
+            return E('add', (E('mul', (width, const(i)), 64), const(j)), 64)
+        left, right, join = Block(0), Block(1), Block(2)
+        join.index, join.loop = 2, None
+        args = [(left, place(2, 3)), (right, place(4, 1))]
+        offset = E('phi', {'kind': 'whole', 'at': (2, 'rax'), 'args': args}, 64)
+        offset.block = join
+        indices = x.indices(a, [(offset, 4)], 0, 4)
+        self.assertEqual(indices.a, tuple(x.phis))
+        self.assertEqual([[(q, v.a) for q, v in i.a['args']] for i in indices.a],
+                         [[(left, 2), (right, 4)], [(left, 3), (right, 1)]])
+        self.assertTrue(all(i.block is join and i.w == 32 for i in indices.a))
+
     def test_one_index_refuses_wrapped_dimension_length(self):
         arr = E('param', 0, 64, False, Type('array', '', of=prim('int'), rank=2))
         ln = zx(E('len', (arr, 1), 32), 64)
@@ -829,6 +847,21 @@ class IndexAndHomeStoreTests(unittest.TestCase):
             x.indices(arr, [(phi, 4)], 1, 4)
         self.assertEqual(len(called), 1)
         self.assertIs(called[0][0][0][0], phi)
+
+    def test_running_offset_is_not_a_choice_of_coordinates(self):
+        x = object.__new__(lift.Lifter)
+        x.phis = []
+        a = E('param', 0, 64, False, Type('array', '', of=prim('int'), rank=2))
+        width = zx(E('len', (a, 1), 32), 64)
+        start, head = Block(0), Block(1)
+        head.index, head.loop = 1, {head}
+        offset = E('phi', {'kind': 'whole', 'at': (1, 'rax')}, 64)
+        offset.block = head
+        offset.a['args'] = [(start, const(0)), (head, E('add', (offset, width), 64))]
+        x.b = head
+        with self.assertRaisesRegex(lift.Ways, 'several dimensions'):
+            x.indices(a, [(offset, 4)], 0, 4)
+        self.assertFalse(x.phis)
 
     def test_home_store_vacates_on_half_undef_cat(self):
         st = Type('def', 'Pair', 0, value=True)
@@ -869,6 +902,76 @@ class VarStructTests(unittest.TestCase):
         x.at_place = lambda q, kind, a, b: q.a[0] == kind and q.a[1] is a and q.a[2] is b
         x.emit = lambda e: (setattr(x, 'seq', x.seq + 1), setattr(e, 'seq', x.seq), setattr(e, 'block', x.b), x.b.stmts.append(e), e)[-1]
         return x, tv, rep
+
+    def test_wide_field_is_read_in_words_with_padding_in_the_last_word(self):
+        x, tv, _ = self._lifter(24, ((0, 8), (8, 8), (16, 4)))
+        def read(off, n):
+            self.assertEqual(n, 8)
+            v = E('pparam', (1, off - 8, n, tv), 64, False, tv)
+            return zx(tr(v, 32), 64) if off == 24 else v
+        got = x.read_leaf(read, 8, 24, tv)
+        self.assertEqual((got.op, got.a, got.t), ('param', 1, tv))
+        with self.assertRaisesRegex(Unknown, 'part of a type parameter'):
+            x.read_leaf(lambda o, n: const(0) if o == 16 else read(o, n), 8, 24, tv)
+
+    def test_interleaved_accesses_must_be_disjoint(self):
+        for op, offset in (('store', 8), ('store', 16), ('load', 8), ('load', 16)):
+            x, tv, _ = self._lifter()
+            obj = E('param', 0, 64, False, Type('def', 'Holder', 2))
+            path, other = ((10, obj.t),), ((11, obj.t),)
+            x.cells = lambda *args: [(0, 16, path, tv), (offset, 4, other, prim('int'))]
+            x.emit(E('pstore', ('obj', obj, None, path, 8, 4, const(0, 32)), 0, False, tv))
+            args = ('obj', obj, None, other)
+            x.emit(E(op, args if op == 'load' else (*args, const(4, 32)), 32 if op == 'load' else 0, False, prim('int')))
+            x.emit(E('pstore', ('obj', obj, None, path, 0, 8, const(0)), 0, False, tv))
+            x.join_var('obj', obj, None, path, tv, 16)
+            self.assertEqual([q.op for q in x.b.stmts], [op, 'store'] if offset == 16 else ['pstore', op, 'pstore'])
+
+    def test_unknown_bits_cannot_fill_a_field(self):
+        x, tv, _ = self._lifter()
+        lo = E('pparam', (1, 0, 8, tv), 64, False, tv)
+        hi = E('pparam', (1, 8, 4, tv), 32, False, tv)
+        mixed = E('or', (lo, E('undef', 'missing', 64)), 64)
+        self.assertIsNone(x.assemble_var_parts([(0, 8, mixed), (8, 4, hi)], tv, 16))
+
+    def test_join_load_stays_at_the_source_and_cannot_span_a_call(self):
+        for changed in (False, True):
+            x, tv, _ = self._lifter()
+            src = E('param', 0, 64, False, Type('def', 'Holder', 2))
+            place = ('obj', src, None, ((10, src.t),))
+            first = x.emit(E('pload', (*place, 0, 8, 16), 64, False, tv))
+            if changed:
+                x.emit(E('call', (), 0))
+            last = x.emit(E('pload', (*place, 8, 4, 16), 32, False, tv))
+            before, x.b = x.b, Block(1)
+            v = x.assemble_var_parts([(0, 8, first), (8, 4, last)], tv, 16)
+            if changed:
+                self.assertIsNone(v)
+            else:
+                self.assertIs(v.block, before)
+                self.assertIs(before.stmts[0], v)
+                self.assertEqual(v.a, place)
+
+    def test_interleaved_copy_between_local_and_heap_in_both_directions(self):
+        x, tv, _ = self._lifter()
+        obj = E('param', 0, 64, False, Type('def', 'Holder', 2))
+        field = ('obj', obj, None, ((10, obj.t),))
+        local = ('local', 0, tv, ())
+        ref = ('ref', E('param', 1, 64, False, tv.ref()), tv, ())
+        for src, dst in ((local, field), (field, local), (ref, local), (local, ref)):
+            x.b.stmts.clear()
+            lo = x.emit(E('pload', (*src, 0, 8, 16), 64, False, tv))
+            x.emit(E('pstore', (*dst, 0, 8, lo), 0, False, tv))
+            hi = x.emit(E('pload', (*src, 8, 4, 16), 32, False, tv))
+            x.emit(E('pstore', (*dst, 8, 4, hi), 0, False, tv))
+            x.join_var(*dst, tv, 16)
+            stores = [s for s in x.b.stmts if s.op in ('store', 'pstore')]
+            if ref in (src, dst):
+                self.assertEqual([s.op for s in stores], ['pstore', 'pstore'])
+            else:
+                self.assertEqual([s.op for s in stores], ['store'])
+                self.assertEqual(stores[0].a[:4], dst)
+                self.assertEqual(stores[0].a[4].a, src)
 
     def test_join_var_joins_full_copy_and_clear_with_padding(self):
         x, tv, _ = self._lifter()
@@ -943,6 +1046,35 @@ class SplitRegionTests(unittest.TestCase):
         b = Block(idx)
         b.next = list(nexts)
         return b
+
+    def test_split_handlers_have_private_landing_paths_and_one_continuation(self):
+        # Two landing pads feed a common catch, with both a loop and a way to rethrow.
+        ways = {0: [1], 1: [2], 2: [3], 3: [], 4: [6], 5: [6], 6: [7, 8], 7: [6, 3], 8: []}
+        blocks = {i: Block(i) for i in ways}
+        for i, targets in ways.items():
+            b = blocks[i]
+            b.next = [blocks[j] for j in targets]
+            b.end = ('ret',) if not targets else ('jump', *targets) if len(targets) == 1 else ('if', *targets)
+            b.code = [(i, 1, 'call', 'rax')] if i < 3 or i == 6 else [(i, 1, 'jmp' if targets else 'ret', '')]
+        t = guards.Try([4, 5], low=6)
+        x = object.__new__(x64.X64)
+        x.trys = []
+        x.guard = SimpleNamespace(tries=[t], parts={}, chain=lambda pc: {0: (t,), 1: (), 2: (t,)}.get(pc),
+                                  begins=lambda c, a, i: i, entries_of=lambda pcs, entries: [4] if 0 in pcs else [5])
+        x.only_throws = lambda b: False
+        x.enclose(lambda: blocks, blocks, set(blocks), 0)
+        left, right = x.trys
+        self.assertIs(t.at_check(blocks[0], blocks[8]), left)
+        self.assertIs(t.at_check(blocks[2], blocks[8]), right)
+        self.assertEqual([u.hand.next[0].at for u in x.trys], [4, 5])
+        a, b = [u.hand.next[0].next[0] for u in x.trys]
+        self.assertIsNot(a, b)
+        self.assertIsNot(a.next[1], b.next[1])
+        for catch in (a, b):
+            self.assertEqual(catch.code, blocks[6].code)
+            self.assertEqual(catch.next[0].next, [catch, blocks[3]])
+        self.assertEqual(blocks[0].next, [blocks[1]])
+        self.assertEqual(blocks[1].next, [right.begin])
 
     def test_splits_two_regions_separated_by_non_try_code(self):
         b6 = self._block(6)
@@ -1027,14 +1159,13 @@ class EmptyStructTests(unittest.TestCase):
         w.s = s
         with self.assertRaisesRegex(Unknown, 'an empty struct used as a number'):
             w.whole(p, False)
-
-    def test_a_part_without_a_path_is_the_value(self):
-        unit = self._shapes()[1]
-        w, got = object.__new__(il.Writer), []
-        w.push = got.append
-        p = E('param', 0, 8, False, unit)
+        pushed = []
+        w.push = pushed.append
         w.build(E('part', (p, ()), 8, False, unit))
-        self.assertEqual(got, [p])
+        self.assertEqual(pushed, [p])
+        test = E('is', (E('param', 1, 64, False, prim('object')),), 1, False, unit)
+        w.whole(test, False)
+        self.assertIs(pushed[-1], test)
 
 
 class PinnedArrayTests(unittest.TestCase):
@@ -1133,6 +1264,24 @@ class ForkAndChooseTests(unittest.TestCase):
 
 
 class MergedShiftedTests(unittest.TestCase):
+    def test_trying_a_merge_does_not_force_two_halves_to_be_a_double(self):
+        t = Type('def', 'Sample', 0, value=True)
+        q, b = Block(0), Block(1)
+        q.index, b.index = 0, 1
+        q.done, q.live, b.preds = True, {1}, [q]
+        pair = E('cat', (E('param', 0, 32), E('param', 1, 32)), 64)
+        phi = E('phi', {'kind': 'whole', 'args': [(q, pair)]}, 64)
+        phi.block = b
+        value = E('float', (phi,), 64, True)
+        made = E('make', (t, ((((0, t),), value),)), 0, False, t)
+        b.term = ('return', made)
+        x = object.__new__(lift.Lifter)
+        x.b, x.blocks, x.reached = b, [b], {1}
+        x.s, x.late, x.seq = SimpleNamespace(regular=lambda u: u), float('inf'), 0
+        x.merged()
+        self.assertEqual(made.op, 'make')
+        self.assertEqual(q.stmts, [])
+
     def test_merged_joins_byte_slices_of_phi_into_local(self):
         st = Type('def', 'Bytes4', 0, value=True)
         byte_t = prim('byte')
@@ -1250,6 +1399,134 @@ class SpillVarTests(unittest.TestCase):
         x.leave_home = lambda o: x.homes.pop(o, None)
         x.spill(0x20, inst)
         self.assertEqual(x.homes.get(0x20), inst)
+
+
+class ProvenRaiseTests(unittest.TestCase):
+    def _lifter(self):
+        exc = Type('def', 'System.Exception', 0, value=False)
+        op_exc = Type('def', 'System.OperationCanceledException', 1, value=False)
+        arg_exc = Type('def', 'System.ArgumentException', 2, value=False)
+        other = Type('def', 'Holder', 3, value=False)
+        shapes = object.__new__(Shapes)
+        shapes.reference = lambda t: True
+        def derives(a, b):
+            if a == b:
+                return True
+            return a in (op_exc, arg_exc) and b == exc
+        shapes.derives = derives
+        shapes.common = lambda a, b: a if a == b else (exc if derives(a, exc) and derives(b, exc) else prim('object'))
+        x = object.__new__(lift.Lifter)
+        x.s = shapes
+        x.equal = lambda a, b: a is b or a == b
+        x.known_reached = lambda dst, q: (q.index,)
+        return x, exc, op_exc, arg_exc, other
+
+    def test_proven_type_single_and_multi_way_and_refuses_unproven(self):
+        x, exc, op_exc, arg_exc, other = self._lifter()
+        err = E('load', ('obj', E('param', 0, 64, False, other), None, ((0, other),)), 64, False, prim('object'))
+        b0, b1, b_throw = Block(0), Block(1), Block(2)
+        for i, bl in enumerate((b0, b1, b_throw)):
+            bl.index = i
+            bl.done = True
+            bl.sure = []
+            bl.preds = []
+        b0.term = ('if', E('is', (err,), 1, False, op_exc), b_throw, Block(3))
+        b1.term = ('if', E('is', (err,), 1, False, arg_exc), b_throw, Block(4))
+        b_throw.term = ('stop',)
+        b_throw.preds = [b0]
+        x.b = b_throw
+        x.facts = lambda b: []
+        self.assertEqual(x.proven_type(err, exc), op_exc)
+        b_throw.preds = [b0, b1]
+        self.assertEqual(x.proven_type(err, exc), exc)
+        # Negated check does not prove System.Exception.
+        b0.term = ('if', E('is', (err,), 1, False, op_exc), Block(5), b_throw)
+        b_throw.preds = [b0]
+        self.assertIsNone(x.proven_type(err, exc))
+        # A phi combining an is-proven load and a newobj Exception proves common Exception.
+        inv_exc = E('newobj', (0, arg_exc, ()), 64, False, arg_exc)
+        b_phi = Block(7)
+        b_phi.index = 7
+        b_phi.done = True
+        b_phi.sure = []
+        b_phi.preds = [b0, b1]
+        b0.term = ('if', E('is', (err,), 1, False, op_exc), b_phi, Block(6))
+        b1.term = ('jump', b_phi)
+        phi = E('phi', {'kind': 'whole', 'args': [(b0, err), (b1, inv_exc)]}, 64)
+        phi.block = b_phi
+        self.assertEqual(x.proven_type(phi, exc, b_phi), exc)
+        bad_phi = E('phi', {'kind': 'whole', 'args': [(b0, err), (b1, E('param', 1, 64, False, prim('object')))]}, 64)
+        bad_phi.block = b_phi
+        self.assertIsNone(x.proven_type(bad_phi, exc, b_phi))
+
+
+class ArrangeLoopTests(unittest.TestCase):
+    def test_irreducible_loop_excludes_unreachable_preheader(self):
+        b0, pre, b1, b2, end = (Block(i) for i in range(5))
+        b0.next = [pre, b2]
+        pre.next = [b1]
+        b1.next = [b2, end]
+        b2.next = [b1]
+        end.next = []
+        for bl in (b0, pre, b1, b2, end):
+            bl.code = []
+            bl.end = ('ret',) if not bl.next else ('jump', bl.next[0].at)
+            bl.kind = None
+            bl.part = None
+        x = object.__new__(x64.X64)
+        x.one_door = False
+        x.trys = []
+        x.quiet = set()
+        x.written = lambda b: set()
+        x.whole_numbers = lambda: None
+        x.whole_again = lambda: None
+        x.this_aside = lambda: None
+        x.read_at_once = lambda: None
+        x.arrange(b0)
+        # Walk from b2 back to b1 must stay inside blocks reachable from b1/b2.
+        loop = b1.loop or b2.loop
+        self.assertIsNotNone(loop)
+        self.assertNotIn(b0, loop)
+        self.assertNotIn(pre, loop)
+
+    def test_single_entry_distinguishes_live_and_dead_second_entry(self):
+        b_out, b1, b2 = Block(0), Block(1), Block(2)
+        b_out.index, b1.index, b2.index = 0, 1, 2
+        b1.loop = {b1, b2}
+        b1.preds = [b_out, b2]
+        b2.preds = [b_out, b1]
+        b_out.done = True
+        b_out.live = {1, 2}
+        x = object.__new__(lift.Lifter)
+        self.assertFalse(x.single_entry(b1))
+        b_out.live = {1}
+        self.assertTrue(x.single_entry(b1))
+
+    def test_inner_irreducible_loop_excludes_outer_header(self):
+        outer, pre, inner, other, end = (Block(i) for i in range(5))
+        outer.next = [pre, other]
+        pre.next = [inner]
+        inner.next = [other, end]
+        other.next = [inner, outer]
+        end.next = []
+        for bl in (outer, pre, inner, other, end):
+            bl.code = []
+            bl.end = ('ret',) if not bl.next else ('jump', bl.next[0].at)
+            bl.kind = None
+            bl.part = None
+        x = object.__new__(x64.X64)
+        x.one_door = False
+        x.trys = []
+        x.quiet = set()
+        x.written = lambda b: set()
+        x.whole_numbers = lambda: None
+        x.whole_again = lambda: None
+        x.this_aside = lambda: None
+        x.read_at_once = lambda: None
+        x.arrange(outer)
+        self.assertIsNotNone(inner.loop)
+        self.assertNotIn(outer, inner.loop)
+        self.assertNotIn(pre, inner.loop)
 
 
 if __name__ == '__main__':

@@ -17,6 +17,15 @@ class Try(Numbered):
         self.up = None                                                  # the try block around it, where the tables tell
         self.begin = self.hand = self.first = None                      # blocks: before it, where exceptions arrive, its first
         self.body = set()
+        self.pieces = ()                                                # disjoint tries made from this table entry
+
+    def at_check(self, block, error):
+        """Which copy of the handler a check uses, even if several checks jump to one raise."""
+        for t in self.pieces:
+            if block in t.body or error in t.body:
+                return t
+        entering = [t for t in self.pieces if t.begin in block.next]
+        return entering[0] if len(entering) == 1 else self
 
 
 class Data:

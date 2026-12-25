@@ -477,13 +477,47 @@ class X64(Lifter):
                 n.code, n.end, n.next, n.part = b.code, b.end, list(b.next), b.part
                 q.next = [n if x is b else x for x in q.next]
                 blocks[b.at, q.at] = n
-        start, left, alias = blocks[a], list(guard.tries), {}
+        start, left = blocks[a], list(guard.tries)
         for t in left:
             t.entries_at = [blocks[e] for e in dict.fromkeys(t.entries)]
 
-        def place(ti):
+        def separate_handlers(pieces):
+            """Keep each caught value on its own path until it meets ordinary code. The C++ end_catch
+            call can precede the managed handler itself, so it does not mark the end of that path."""
+            outside = {ti.hand for ti in pieces}
+            todo = [start, *(blocks[e] for u in left for e in u.entries)]
+            while todo:
+                b = todo.pop()
+                if b not in outside:
+                    outside.add(b)
+                    todo.extend(b.next)
+            if any(outside.intersection(ti.hand.next) for ti in pieces):
+                raise Unknown('a jump into a handler')
+            for ti in pieces[1:]:
+                copies, todo = {}, list(ti.hand.next)
+                while todo:
+                    b = todo.pop()
+                    if b in copies or b in outside:
+                        continue
+                    if b.kind or len(blocks) >= 5000:
+                        raise Unknown('a handler that cannot be split')
+                    n = copies[b] = Block(b.at)
+                    n.code, n.end, n.part = b.code, b.end, b.part
+                    blocks[ti, b] = n
+                    if b in chains:
+                        chains[n] = chains[b]
+                    if b in checks:
+                        checks.add(n)
+                    if b in first:
+                        first[n] = first[b]
+                    todo.extend(b.next)
+                for b, n in copies.items():
+                    n.next = [copies.get(q, q) for q in b.next]
+                ti.entries_at = ti.hand.next = [copies[b] for b in ti.hand.next]
+
+        def place(ti, original):
             nonlocal start
-            ahead = self.ahead_of(ti, blocks, ti in (first.get(ti.first) or ()))
+            ahead = self.ahead_of(ti, blocks, original in (first.get(ti.first) or ()))
             if ahead is not None and start is ti.first:
                 start = ahead
             ti.begin, ti.hand = Block(ti.first.at), Block(ti.first.at)
@@ -522,7 +556,7 @@ class X64(Lifter):
                     parts = guards.split_region(t, wanted, start, blocks, chains, self.trys)
                 if len(parts) == 1:
                     t.first, t.body = parts[0][1], parts[0][2]
-                    place(t)
+                    place(t, t)
                     continue
                 pieces = []
                 for w_i, d_i, body_i in parts:
@@ -538,20 +572,33 @@ class X64(Lifter):
                     for u in self.trys:
                         if u.up is t and u.begin in body_i:
                             u.up = ti
-                    place(ti)
+                    place(ti, t)
                     pieces.append(ti)
-                alias[t] = pieces
+                separate_handlers(pieces)
+                t.pieces = pieces
         if any(c and t in c for t in left for c in chains.values()):
             raise Unknown('a try block that cannot be placed')
         ups, more = {}, True
         for b in blocks.values():
             for n in b.next:
                 ups.setdefault(n, []).append(b)
+        errors = {}
+        for b in checks:
+            if not (rows := calls(b)):
+                continue
+            errors[b] = chain = guard.chain(b.code[rows[-1]][0])
+            if chain and any(t.pieces for t in chain):
+                # The successful path may meet unprotected code before the read. Keep the
+                # register test with its protected predecessors if it has just one error edge.
+                for q in ups.get(b, ()):
+                    if (q.end[0] == 'if' and len(q.code) == 2 and q.code[0][2] in ('test', 'cmp')
+                            and '[' not in q.code[0][3] and sum(n in checks for n in q.next) == 1):
+                        errors[q] = chain
         while more:                                                        # an error that nothing raises again is written as it is: where the tables have it
             more = False
-            for b in checks:
-                for orig_t in guard.chain(b.code[calls(b)[-1]][0]) or () if calls(b) else ():
-                    for t in alias.get(orig_t, (orig_t,)):
+            for b, chain in errors.items():
+                for orig_t in chain or ():
+                    for t in orig_t.pieces or (orig_t,):
                         if b not in t.body and ups.get(b) and all(q in t.body for q in ups[b]):
                             for u in self.trys:                                # and all those around it
                                 if u is t or t.begin in u.body:
@@ -694,11 +741,20 @@ class X64(Lifter):
                 n.preds.append(b)
         for b in self.blocks:
             for n in b.next:
-                if n.index <= b.index:                                    # a way back: everything that reaches it without passing n
+                if n.index <= b.index:                                    # a way back: only blocks reachable from n and reaching b
+                    reach, todo = {n}, [n]
+                    while todo:
+                        q = todo.pop()
+                        for m in q.next:
+                            if m not in reach:
+                                reach.add(m)
+                                todo.append(m)
+                    if b not in reach:
+                        continue
                     body, todo = {n}, [b]
                     while todo:
                         q = todo.pop()
-                        if q not in body:
+                        if q not in body and q.index >= n.index and q in reach:
                             body.add(q)
                             todo += q.preds
                     n.loop = (n.loop or set()) | body

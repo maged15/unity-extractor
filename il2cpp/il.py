@@ -1165,7 +1165,7 @@ class Writer:
                 e = const(0, w)
             else:
                 raise Unknown('an object where a number is expected')        # what it is merged with only ever was null
-        if s and e.t is not None and self.s.empty(e.t):
+        if s and e.op != 'is' and e.t is not None and self.s.empty(e.t):
             raise Unknown('an empty struct used as a number')
         if f:
             e = mc.as_float(e)
@@ -1185,7 +1185,7 @@ class Writer:
     def whole(self, e, signed):
         """Push a small number so that all 32 bits count."""
         e = real(e)
-        if e.t is not None and self.s.empty(e.t):
+        if e.op != 'is' and e.t is not None and self.s.empty(e.t):
             raise Unknown('an empty struct used as a number')
         if e.w >= 32 or e.w == 1:
             return self.push(e)
@@ -1241,9 +1241,9 @@ class Writer:
             self.ldarg(a)
         elif op == 'text':
             self.op(0x72, struct.pack('<I', self.asm.user(a)))
-        elif op == 'part' and not a[1]:                                     # an empty struct has no parts: the value itself
-            self.push(a[0])
         elif op == 'part':
+            if not a[1]:
+                return self.push(a[0])
             rows = None if self.reach(a[1][-1][0]) else self.cover(*a[1][-1])
             if rows:                                                       # a hidden number made of open ones
                 f, owner = a[1][-1]
