@@ -448,7 +448,7 @@ class App:
                 if text:
                     ttk.Label(self.chips, text=text, style='Chip.TLabel').pack(side='left', padx=(0, px(7)))
             self.chips.pack(anchor='w', pady=(px(10), 0))
-            notes = ['Its files are packed in one archive. It is unpacked into the project folder while the work runs, which needs room for a while.'] * g['archive'] + ['IL2CPP support is experimental: methods that cannot be recovered are marked in the code.'] * g['il2cpp']
+            notes = ['Its files are packed in one archive. It is unpacked into the project folder while the work runs, which needs room for a while.'] * g['archive'] + ['IL2CPP: the code is read back from machine code. Methods that cannot be recovered throw an error that says why, and others can still be wrong.'] * g['il2cpp']
             self.say(self.game_note, '\n'.join(notes), 'Warn' if g['il2cpp'] else 'Soft')
             if not self.vars['out'].get().strip():
                 self.vars['out'].set(str(Path.home() / f"{g['name']} project"))

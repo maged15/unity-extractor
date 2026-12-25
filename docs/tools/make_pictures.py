@@ -141,7 +141,7 @@ def preview():
     for i, line in enumerate(('Turns a built Unity game back', 'into a project you can open', 'and edit')):
         d.text((66, 334 + i * 46), line, font=font(36), fill='#c4cee2')
     d.text((66, 500), 'Scenes, prefabs, assets, shaders, C# code', font=font(25), fill=ACCENT)
-    d.text((66, 540), 'Free and open source. Il2Cpp is experimental.', font=font(25), fill=SOFT)
+    d.text((66, 540), 'Free and open source. Mono and Il2Cpp.', font=font(25), fill=SOFT)
     window = Image.open(out / 'app-done-dark.png').convert('RGB')
     window = rounded(window.resize((window.width * 560 // window.height, 560), Image.LANCZOS), 14)
     d.rounded_rectangle((674, 39, 674 + window.width + 1, 40 + window.height), 15, fill=LINE)

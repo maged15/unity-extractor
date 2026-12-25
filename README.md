@@ -95,7 +95,7 @@ ignore rule like `*~` leaves these folders out.
 |---|---|---|
 | **Game folders** | Windows and Linux, also builds packed into one `data.unity3d`. Those from macOS are untested | Android, web and console builds |
 | **Unity versions** | 2022.3, which most of the work was done with. 2019.4 with two games, 2020.3 with one. 2023.2 with one game, not opened in Unity yet | 6000.3: recovered without its code. 6000.6: only some scenes came back. Other versions are untried |
-| **Code** | Mono. Il2Cpp for 64-bit x86, experimental | Il2Cpp for ARM |
+| **Code** | Mono. Il2Cpp for 64-bit x86, with [limits](#not-there-yet): not every method comes back, and some can be wrong | Il2Cpp for ARM |
 | **Shaders** | Direct3D 11, Direct3D 12, Vulkan, Metal, OpenGL, OpenGL ES | Some features of shader model 6, listed [below](#not-there-yet). DXIL was tested with shaders made for it, not yet with a game that ships it |
 | **Render pipelines** | Built-in, Universal | The High Definition pipeline is untried |
 
@@ -161,7 +161,7 @@ Android and web packages are not supported.
 
 Work in progress. This list is meant to be complete; the [issues](https://github.com/maged15/unity-extractor/issues) follow each point.
 
-- **Il2Cpp** games are experimental. Their C# was turned into machine code; it is read back from there and from
+- **Il2Cpp** code does not come back completely. The C# was turned into machine code; it is read back from there and from
   `global-metadata.dat`, for 64-bit x86 built by Clang or by Microsoft's compiler.
   - *How much comes back:* 98 % of the methods of the main assembly in a game converted for this test (Clang, Unity 2022.3). In
     the small released game (Microsoft, Unity 2020.3), 6,346 of the 6,534 methods the project needs; the 188 others are all in

@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 
 ## Unreleased
 
+### Changed
+
+- Il2Cpp support is no longer called experimental. A small released Il2Cpp game, recovered and built again, plays like the
+  original for as long as it was played. Its limits stay in the README: some methods do not come back, some can be wrong, and
+  two larger games do not get past their start yet.
+
 ### Added
 
 - Il2Cpp: most async methods, also with `try` and `catch` inside each other; fields that each thread has for itself
@@ -17,6 +23,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   what a `finally` block holds back. Values with a flag (`DateTime?`) that are copied in pieces of odd sizes.
 - Il2Cpp: calls on a value whose type is a type parameter (`T item; item.Step()`); interface calls whose search for the method
   the compiler built into the caller; `catch` blocks that share their end in Linux builds.
+- Il2Cpp: `try` blocks that the compiler split into several parts; structs without fields; arrays pinned with `fixed`; handles
+  (`SafeHandle`) passed to native functions; elements of arrays with several dimensions whose place is worked out in more
+  than one way; loops that are entered at one place only by way of a check before them.
 - Il2Cpp: `checked` arithmetic, `await` on a plain `Task`, static properties with a hidden setter.
 - Il2Cpp: generic code of Linux builds with exactly eight assemblies was not found.
 - Recovered source is compiled against the full class library of an installed Unity editor, where there is one.
@@ -38,6 +47,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   and where that cannot be read the method is refused. 0.2.0 has this fault.
 - Il2Cpp, **wrong result**: in a loop around `try` and `finally`, a variable that the `finally` block works out anew for the next
   round could be worked out twice. 0.2.0 has this fault.
+- Il2Cpp: a place on the stack that first held an object and is then used for a number, by another variable, no longer costs the
+  method.
+- Games with Burst code: the machine code library that Unity makes at build time (`lib_burst_generated`) was copied into the
+  project as a plugin for Linux and macOS games, and the project's next Linux build failed over it. For Windows games it was
+  already left out.
 - Il2Cpp: internal errors that cost a method, and methods with thousands of blocks took longer than they had to.
 - Il2Cpp: a pointer or number and an object could stand in for each other in recovered code, which crashed Unity's Mono at run
   time. Known null values are written right now; the rest is refused with an error that says so.

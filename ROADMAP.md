@@ -6,7 +6,7 @@ and [not there yet](README.md#not-there-yet).
 
 ## Being worked on
 
-- Il2Cpp (experimental): more methods come back.
+- Il2Cpp: getting the two larger test games past their start, so that they can be played.
 
 ## Next
 
