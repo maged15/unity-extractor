@@ -23,7 +23,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 
 - Il2Cpp, **wrong result**: the check of an array's range was left out when the same array was used again later, even at
   another place, so an `IndexOutOfRangeException` could get lost. 0.2.0 has this fault.
-- Il2Cpp: internal errors that cost a method.
+- Il2Cpp, **wrong result**: an error behind a comparison like `x == 24 ? null : y` could leave the `try` block it belongs to,
+  so its `catch` did not get it, when the same number was handed to a method right after. 0.2.0 has this fault.
+- Il2Cpp: internal errors that cost a method, and methods with thousands of blocks took longer than they had to.
 
 ## 0.2.0 - 2026-12-25
 
