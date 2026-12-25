@@ -276,7 +276,7 @@ def alike(x, y, depth=0):
     if x.op in ('const', 'sp', 'param', 'klass', 'usage', 'undef', 'text', 'local'):
         return x.a == y.a
     if x.op == 'fconst':
-        return repr(x.a) == repr(y.a)
+        return bits_of(x.a, x.w) == bits_of(y.a, y.w)
     if x.op in ('phi', 'load', 'call', 'new', 'newobj', 'newarr', 'len', 'box', 'boxed', 'as', 'cast', 'helper', 'helped', 'store', 'throw', 'begin', 'make'):
         return False
     return isinstance(x.a, tuple) and len(x.a) == len(y.a) and all(alike(p, q, depth + 1) if isinstance(p, E) and isinstance(q, E) else p == q for p, q in zip(x.a, y.a))

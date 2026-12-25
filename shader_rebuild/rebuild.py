@@ -78,7 +78,7 @@ STAGE_BUFFERS = '''#elif defined(UNITY_COMPILER_DXC)
 #else
 #define BUFFER(name, slot) cbuffer name##_program : register(slot) {
 #endif
-#define AT(place)
+#define AT(place) : packoffset(place)
 #define END_BUFFER };
 '''
 BUFFER_BLOCK = re.compile(r'^cbuffer (?!UnityInstancing)(\w+) : register\((b\d+)\)\n\{\n((?:    (?!struct\b)[^\n]* : packoffset\([\w.]+\);\n)+)\};$', re.M)

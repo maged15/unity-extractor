@@ -2,7 +2,7 @@
 block and passes the exception on; the ways out of the try block run the same code, shared with the handler or copied.
 A catch block that was written by hand always asks for the type first, so the two cannot be mistaken."""
 import guards
-from machine import E, isc, real
+from machine import E, bits_of, isc, real
 from shapes import Unknown
 
 # statements that are not there to make a value: every way through a finally block makes the same ones
@@ -24,6 +24,19 @@ class At:
 
     def to(self, n):
         return At(n, 0, {**self.came, n: self.b})
+
+
+def jumps(at, path=None, stop=()):
+    """Where jumps that nothing is done between lead to, noting the way in `path`; at the latest at one of the blocks in `stop`."""
+    seen = set()
+    while at.i >= len(at.b.stmts) and at.b.term[0] == 'jump' and at.b not in stop:
+        if at.b in seen:
+            raise No                                                        # round and round: it never gets anywhere
+        seen.add(at.b)
+        at = at.to(at.b.term[1])
+        if path is not None:
+            path.append(at)
+    return at
 
 
 def value(v, came):
@@ -229,6 +242,8 @@ class Finally:
             return made[a] is b
         if a.op != b.op or a.w != b.w or a.f != b.f or a.op in DONE or a.op in ('phi', 'caught'):
             return False
+        if a.op == 'fconst':
+            return bits_of(a.a, a.w) == bits_of(b.a, b.w)                   # -0.0 == 0.0, and a NaN is not even equal to itself
         return a.t == b.t and self.same(a.a, b.a, ca, cb, made, seen)
 
     def certain(self, v, at):
@@ -268,10 +283,7 @@ class Finally:
             what, e = self.step(e)
             if what is self.ends.get(e.b):
                 for _ in range(8):                                          # the test of the exception, where the way still has it
-                    q = o
-                    while q.i >= len(q.b.stmts) and q.b.term[0] == 'jump' and q.b not in self.tests:
-                        q = q.to(q.b.term[1])
-                        path.append(q)
+                    q = jumps(o, path, self.tests)
                     if q.b not in self.tests or any(s.op in DONE for s in q.b.stmts[q.i:]) or self.constant(q.b.term[1], q.came) is None:
                         break
                     o = q.to(q.b.term[2 if self.constant(q.b.term[1], q.came) else 3])
@@ -279,10 +291,7 @@ class Finally:
                 ends.append(o)
                 return
             if what == 'if' and e.b in self.tests:
-                q = o
-                while q.i >= len(q.b.stmts) and q.b.term[0] == 'jump' and q.b is not e.b:
-                    q = q.to(q.b.term[1])
-                    path.append(q)
+                q = jumps(o, path, (e.b,))
                 if q.b is e.b and self.constant(q.b.term[1], q.came) is not None:
                     o = q.to(q.b.term[2 if self.constant(q.b.term[1], q.came) else 3])
                     path.append(o)
@@ -342,13 +351,7 @@ class Finally:
         if not ends:
             raise No
 
-        def onward(a):
-            for _ in range(100):
-                if a.i < len(a.b.stmts) or a.b.term[0] != 'jump':
-                    break
-                a = a.to(a.b.term[1])
-            return a
-        ends = [onward(a) for a in ends]
+        ends = [jumps(a) for a in ends]
         if len({(a.b, a.i) for a in ends}) != 1:
             raise No
         end = ends[0]

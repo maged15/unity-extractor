@@ -1,5 +1,5 @@
 """Checks of the shader rebuild on programs made up on the spot: python -m unittest discover tests"""
-import base64, collections, struct, sys, tempfile, types, unittest, zlib
+import base64, collections, re, struct, sys, tempfile, types, unittest, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -141,6 +141,50 @@ class ComputedConstants(unittest.TestCase):
         look = constants(192, _Ms=(0, 3, 4, 4))
         got, _ = self.read(look, 'cb0[(i * 4) + 2].xyz', 'cb0[(i * 4) + 5].x')
         self.assertEqual(got, ['_Ms[i]._m02_m12_m22', '_Ms[i + 1]._m01'])
+
+    def place(self, text, i, rows):
+        """The value (its number in the buffer) that a read of _M or _A names, worked out for one index."""
+        name, *at = re.findall(r'^\w+|\[[^\[\]]*\]', text)
+        at = [eval(re.sub(r'(\d)u', r'\1', x[1:-1]).replace('/', '//'), {'i': i}) for x in at]
+        for v, limit in zip(at, rows):
+            self.assertLess(v, limit, text)
+        return at
+
+    def test_one_number_for_register_and_component(self):
+        m, ms, a = constants(80, _M=(16, 0, 4, 4)), constants(160, _M=(16, 2, 4, 4)), constants(80, _M=(16, 4))
+        for at in range(16):
+            for i in range(16 - at if at % 4 == 0 else 0):
+                got = self.read(m, f'cb0[(i + {at + 4}u) >> 2u].xyzw[i & 3u]')[0][0]
+                row, column = self.place(got, i, (4, 4))
+                self.assertEqual(column * 4 + row, at + i, got)
+                got = self.read(a, f'cb0[(i + {at + 4}u) >> 2u].xyzw[i & 3u]')[0][0]
+                element, lane = self.place(got, i, (4, 4))
+                self.assertEqual(element * 4 + lane, at + i, got)
+        for i in range(32):
+            got = self.read(ms, 'cb0[(i + 4u) >> 2u].xyzw[i & 3u]')[0][0]
+            element, row, column = self.place(got, i, (2, 4, 4))
+            self.assertEqual(element * 16 + column * 4 + row, i, got)
+        self.assertEqual(self.read(m, 'cb0[((i & 3u) + 4u) >> 2u].xyzw[(i & 3u) & 3u]')[0], ['_M[(i & 3u)][0]'])
+
+    def test_what_stays_in_a_register(self):
+        for text, small in (('i & 3u', 1), ('(i & 2)', 1), ('(a + b) % 4u', 1), ('a | b & 3u', 0), ('i & 7u', 0), ('i % 5u', 0), ('(a) + (b & 3u)', 0), ('i', 0), ('i % 4', 0)):
+            self.assertEqual(naming._below_four(text), bool(small), text)
+
+
+class Numbers(unittest.TestCase):
+    def test_every_float_can_be_written(self):
+        for bits in (0x7f7fffff, 0x7f7ffffe, 0xff7fffff, 0xff7ffffe, 0x00000001, 0x80000001, 0x3f800001, 0):
+            v = struct.unpack('<f', struct.pack('<I', bits))[0]
+            self.assertEqual(struct.pack('<f', float(shaderlab.num(v))), struct.pack('<f', v), hex(bits))
+
+
+class Gaps(unittest.TestCase):
+    def test_every_compiler_is_told_the_places(self):
+        text = rebuild.plain_buffers('cbuffer Look : register(b0)\n{\n    float4 A : packoffset(c0);\n    float4 B : packoffset(c2);\n};\n', True)
+        self.assertIn('    float4 B AT(c2);', text)
+        newer = text.split('#elif defined(UNITY_COMPILER_DXC)')[1].split('#else // OpenGL')[0]
+        self.assertIn('#define AT(place) : packoffset(place)\n', newer)
+        self.assertIn('#define AT(place)\n', text.split('#else // OpenGL')[1])                 # loose constants have no place
 
 
 class InterfaceArrays(unittest.TestCase):

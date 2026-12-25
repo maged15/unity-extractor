@@ -224,6 +224,13 @@ class Releases(unittest.TestCase):
             self.assertTrue((code.w.root / 'Assets/Beside/libother.so').exists())
             self.assertFalse((code.w.root / 'Assets/Beside/libunnamed.so').exists())
             self.assertEqual(originals.native, ['libother.so', 'libtoy.so', 'toy'])
+        for given in ((), {'toy.dll'}):                                         # left out by the user, whether the game has it as well or not
+            with tempfile.TemporaryDirectory() as d:
+                code.w, code.refs, code.fate = pf.Writer(Path(d, 'project')), {}, {}
+                originals.install(skip_plugins={'toy.dll', 'toy.bundle'}, native_files=given)
+                self.assertFalse((code.w.root / 'Assets/Toy/Plugins/toy.dll').exists())
+                self.assertFalse((code.w.root / 'Assets/Toy/Plugins/toy.bundle/Contents/MacOS/toy').exists())
+                self.assertTrue((code.w.root / 'Assets/Toy/Plugins/libtoy.so').exists())
             self.assertEqual(originals.about(toy), (None, 'Assets/Toy/LICENSE'))
 
 

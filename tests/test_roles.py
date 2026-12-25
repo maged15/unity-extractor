@@ -107,6 +107,14 @@ class Metadata(unittest.TestCase):
         self.assertIsNone(self.role([lea(RDI, TEXT), call(OTHER), call(HELPER)], windows=False))
         self.assertIsNone(self.role([lea(RBX, TEXT), ret, move(RCX, RBX), call(HELPER)]))
 
+    def test_ways_that_meet_have_to_agree(self):
+        skip = lambda n: lambda at: bytes((0x75, n))
+        self.assertIsNone(self.role([test(RSI), je(7), lea(RCX, TEXT), clear(RDX), call(HELPER)]))              # rcx is a parameter on one way
+        self.assertIsNone(self.role([lea(RCX, TEXT), test(RSI), je(3), move(RCX, RBX), clear(RDX), call(HELPER)]))
+        self.assertIsNone(self.role([lea(RCX, TEXT), call(HELPER), move(RCX, RBX), test(RSI), skip(0xf3)]))      # and around a loop
+        self.assertEqual(self.role([lea(RCX, TEXT), test(RSI), je(3), move(RBX, RSI), clear(RDX), call(HELPER)]), 'metadata')
+        self.assertEqual(self.role([lea(RCX, TEXT), test(RSI), je(7), lea(RCX, TEXT), clear(RDX), call(HELPER)]), 'metadata')
+
     def test_it_is_handed_other_things_too(self):
         self.assertIsNone(runtime([[lea(RCX, TEXT), call(HELPER), ret]] * 3 + [[move(RCX, RBX), call(HELPER), ret]]).get(HELPER))
 

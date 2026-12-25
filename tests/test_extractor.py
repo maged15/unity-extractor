@@ -697,6 +697,9 @@ MonoBehaviour:
         self.assertIn('  shaders:\n    blitPS: {fileID: 4800000, guid: c17132b1f77d20942aa75f8429c0f8bc', text)
         self.assertNotIn('tileDepthInfoPS', text)
         self.assertTrue(text.endswith('type: 3}\n  m_OpaqueLayerMask:\n    m_Bits: 55\n'))
+        other = self.TEXT[self.TEXT.index('--- '):].replace('de640', 'aa640').replace('blitPS', 'myShader')        # another object in the same file
+        self.assertEqual(pipeline.renderer(self.TEXT + other), text + other)
+        self.assertEqual(pipeline.renderer(self.TEXT.split('--- ')[0] + other + self.TEXT[self.TEXT.index('--- '):]), text.split('--- ')[0] + other + text[text.index('--- '):])
 
     def test_shaders_of_a_used_package_are_not_copied(self):
         import pipeline

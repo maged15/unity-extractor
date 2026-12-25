@@ -16,12 +16,27 @@ WRITES_NOTHING = ('cmp', 'test', 'push', 'bt', 'nop', 'ucomiss', 'ucomisd', 'com
 class Registers:
     """What registers are known to hold, instruction after instruction: ('slot', s) is the address of a slot that code reads
     a type, method or string from, ('value', s) what the slot holds, ('made', f, class) what the function f returned (class:
-    it was handed the content of a slot that names a class). Nothing is carried over a jump that is always taken."""
+    it was handed the content of a slot that names a class). Where ways meet, only what all of them agree on is kept."""
     def __init__(self, program):
         self.p, self.l = program, program.l
         self.first = 'rcx' if self.l.windows else 'rdi'
         self.lost = ('rax', 'rcx', 'rdx', 'r8', 'r9', 'r10', 'r11', *(() if self.l.windows else ('rsi', 'rdi')))
-        self.held = {}
+        self.held, self.ways, self.back = {}, {}, set()
+
+    def begin(self, code):
+        """A new method: nothing is known, and where jumps lead back to, nothing will be."""
+        self.held, self.ways, self.on = {}, {}, True
+        self.back = {to for at, _, op, args in code if op[0] == 'j' and args.startswith('0x') and (to := int(args, 16)) <= at}
+
+    def reach(self, at):
+        """At an instruction: what the ways that lead here have in common."""
+        ways = self.ways.pop(at, [])
+        if at in self.back:
+            self.held = {}
+        elif ways:
+            ways += [self.held] if self.on else []
+            self.held = {r: v for r, v in ways[0].items() if all(w.get(r) == v for w in ways[1:])}
+        self.on = True
 
     def get(self, reg):
         return self.held.get(reg)
@@ -36,8 +51,10 @@ class Registers:
             self.held['rax'] = 'made', to, klass
 
     def step(self, at, size, op, args):
+        if op[0] == 'j' and args.startswith('0x') and int(args, 16) > at:
+            self.ways.setdefault(int(args, 16), []).append(dict(self.held))
         if op in ('jmp', 'ret', 'int3', 'ud2'):
-            self.held.clear()
+            self.held, self.on = {}, False
             return
         if op in WRITES_NOTHING or op[0] == 'j' or not args:
             if op in ('cdq', 'cqo', 'cdqe', 'cwde'):
@@ -131,12 +148,15 @@ def votes(self):
         if x64:
             self.layout(code, depth, flags)
             regs, inside = Registers(self.p), {c[0] for c in code}
+            regs.begin(code)
+            tables = any(op == 'jmp' and args in LOW.values() for _, _, op, args in code)      # where its jumps lead is not known here
         where = {c[0]: i for i, c in enumerate(code)}
         page = {}
         for i, (at, size, op, args) in enumerate(code):
             to = int(args.lstrip('#'), 16) if op in ('call', 'bl', 'jmp') and args.lstrip('#').startswith('0x') else None
             if x64:
-                if to is not None and (op == 'call' or to not in inside):             # a jump out is a call as well
+                regs.reach(at)
+                if to is not None and not tables and (op == 'call' or to not in inside):             # a jump out is a call as well
                     calls[to] += 1
                     arg = regs.get(regs.first)                                        # the argument, or the object of a method
                     slotted[to] += bool(arg and arg[0] == 'slot')

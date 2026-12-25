@@ -393,13 +393,33 @@ def _register_function(bmap: BufferMap, unnamed: set) -> list[str]:
     return [*out, '\treturn 0.0;', '}']
 
 
+def _below_four(text: str) -> bool:
+    """True for `a & 3u` and `a % 4u` where `a` is one name or bracket, so that nothing binds otherwise than it looks."""
+    def whole(t):                                                                 # one pair of brackets around everything
+        depth = 0
+        return t[0] == '(' and all((depth := depth + (c == '(') - (c == ')')) > 0 for c in t[:-1]) and t[-1] == ')' and depth == 1
+    while whole(text):
+        text = text[1:-1]
+    m = re.fullmatch(r'(.+) (?:& [1-3]u?|% [1-4]u)', text)
+    return bool(m and (re.fullmatch(r'[\w.]+', m[1]) or whole(m[1])))
+
+
 def _dynamic_lane(bmap: BufferMap, index: str, at: int) -> str:
-    """One value at a computed place of a register: a row of a matrix is chosen, or a component of a vector."""
+    """One value at a computed place, counted in single values from `at`: a row and a column of a matrix, or a component of a vector.
+    The place may be in a later register than `at`, where one number stands for both the register and the component."""
     register, lane = divmod(at, 4)
     p = bmap.array_at(register)
-    if lane == 0 and p is not None and p.matrix:
-        element, column = divmod(register - p.offset // 16, p.cols)
-        return _view(f'{p.name}{f"[{element}]" if p.array else ""}[{index}].{LANES[column]}', p)
+    if lane == 0 and p is not None and (p.matrix or p.array and p.cols > 1):
+        small = _below_four(index)                                                # it stays in the register
+        first = register - p.offset // 16
+        row, step = (index, '') if small else (f'({index}) & 3u', f'(({index}) >> 2u)')
+        n = f'{step} + {first}u' if step and first else step or f'{first}'
+        if not p.matrix:
+            return _view(f'{p.name}[{n}][{row}]', p)
+        if not p.array:
+            return _view(f'{p.name}[{row}][{n}]', p)
+        element, column = (f'({n}) / {p.cols}u', f'({n}) % {p.cols}u') if step else divmod(first, p.cols)
+        return _view(f'{p.name}[{element}][{row}][{column}]', p)
     slots = [bmap.lanes.get((register, n)) for n in range(lane, 4)]
     p = slots[0] and slots[0].param
     if p is None or p.matrix or p.cols < 2 or slots[0].lane:

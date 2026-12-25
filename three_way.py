@@ -11,7 +11,7 @@ the hierarchy) and every reference in a file of yours is moved along."""
 import collections, difflib, filecmp, json, re, shutil
 from pathlib import Path
 
-import project_text as pt, unity_text as ut
+import changes, project_text as pt, unity_text as ut
 import project_files as pf
 
 PLACES = ('Assets', 'Packages', 'ProjectSettings')
@@ -21,6 +21,10 @@ ANCHOR = re.compile(rb'^(--- !u!\d+ &)(-?\d+)', re.M)
 LISTS = ('m_Children', 'm_Component', 'm_Roots')
 ENGINE = {b'0' * 32, b'0000000000000000e000000000000000', b'0000000000000000f000000000000000'}
 TEXT = {'.cs', '.txt', '.json', '.xml', '.shader', '.hlsl', '.cginc', '.compute', '.asmdef', '.rsp', '.csv', '.md', '.uss', '.uxml', '.meta', '.yaml', '.html'}
+
+
+CODE = {'.cs', '.shader', '.hlsl', '.cginc', '.compute'}
+GONE = object()                                                        # no such key, which is not the same as null
 
 
 def programs(shader):
@@ -91,8 +95,10 @@ def older_layout(root, ours):
     return len(paths)
 
 
-def merge_lines(base, ours, theirs):
-    """(merged lines, number of places both sides changed differently); such a place keeps `ours`."""
+def merge_lines(base, ours, theirs, code=False):
+    """(merged lines, number of places both sides changed differently); such a place keeps `ours`. In code, two additions at one
+    place count as that too, `using` lines aside: both may declare the same thing, or the order may matter."""
+    together = lambda x, y: not code or all(not line.strip() or re.match(r'\s*using [\w.]+;\s*$', line) for line in x + y)
     hunks = sorted((i1, i2, side, other[j1:j2]) for side, other in enumerate((ours, theirs))
                    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, base, other, False).get_opcodes() if tag != 'equal')
     groups, out, at, clashes = [], [], 0, 0
@@ -114,7 +120,7 @@ def merge_lines(base, ours, theirs):
         x, y = sides
         touched = {h[2] for h in parts}
         if touched == {0, 1} and x != y:
-            if start == end and not set(x) & set(y):                   # both only added something here
+            if start == end and not set(x) & set(y) and together(x, y):                   # both only added something here
                 x = x + y
             else:
                 clashes += 1
@@ -306,7 +312,7 @@ class ThreeWay:
     def merge_text(self, rel, base, ours, theirs):
         nl = b'\r\n' if b'\r\n' in ours else b'\n'
         rows = [x.decode('utf-8', 'surrogateescape').replace('\r\n', '\n').splitlines(True) for x in (base, ours, theirs)]
-        out, n = merge_lines(*rows)
+        out, n = merge_lines(*rows, code=Path(rel).suffix.lower() in CODE)
         if n:
             self.conflict(rel, f'{n} places')
         return ''.join(out).replace('\n', nl.decode()).encode('utf-8', 'surrogateescape')
@@ -400,8 +406,8 @@ class ThreeWay:
                 return y
             if all(isinstance(v, dict) for v in (y, z)):
                 x = x if isinstance(x, dict) else {}
-                got = {k: join(x.get(k), y.get(k), z.get(k), f'{path}.{k}') for k in [*z, *(k for k in y if k not in z)]}
-                return {k: v for k, v in got.items() if v is not None}
+                got = {k: join(x.get(k, GONE), y.get(k, GONE), z.get(k, GONE), f'{path}.{k}') for k in [*z, *(k for k in y if k not in z)]}
+                return {k: v for k, v in got.items() if v is not GONE}
             self.conflict(rel, path[1:])
             return y
         return (json.dumps(join(b, o, t, ''), indent=2, ensure_ascii=False) + '\n').encode()
@@ -502,20 +508,26 @@ class ThreeWay:
 
     def keep_used(self, deleted):
         """Files that are gone on one side but still needed by what the other side has now."""
-        used = self.included({programs(r) for r in self.o if r.endswith('.shader')} if any('_programs~/' in r for r in self.removed) else ())
-        self.removed = [r for r in self.removed if r not in used]
         gone = {GUID.search((self.o[r + '.meta']).read_bytes())[1]: r for r in self.removed if not r.endswith('.meta') and r + '.meta' in self.o}
         need = {GUID.search(self.t[r + '.meta'].read_bytes())[1]: r for r in deleted if not r.endswith('.meta') and r + '.meta' in self.t}
+        self.live = {}                                                   # {file of yours that stays: what it refers to}
         if gone:
             names = set(self.removed)
-            for rel, p in self.o.items():                                # anything of yours that stays as it is
-                if rel in names or rel.endswith('.meta') or (self.out / rel).exists() or rel in self.b and same(self.b[rel], p):
-                    continue
-                for _, g in self.refs_of(p):
-                    if g in gone:
+            todo = [(rel, p) for rel, p in self.o.items()                  # everything of yours that stays as it is
+                    if not (rel in names or rel.endswith('.meta') or (self.out / rel).exists() or rel in self.b and same(self.b[rel], p))]
+            todo += [(rel, p) for p in self.out.rglob('*') if p.is_file() and p.suffix != '.meta'      # and what is merged
+                     and not same(self.t.get(rel := p.relative_to(self.out).as_posix()), p)]
+            while todo:
+                rel, p = todo.pop()
+                self.live[rel] = self.refs_of(p)
+                for _, g in self.live[rel]:
+                    if g in gone:                                        # it needs what it refers to in turn
                         r = gone.pop(g)
                         self.removed = [x for x in self.removed if x not in (r, r + '.meta')]
                         self.notes['no longer shipped, but used by a file of yours: kept'].append(r)
+                        todo.append((r, self.o[r]))
+        used = self.included({programs(r) for r in self.o if r.endswith('.shader')} if any('_programs~/' in r for r in self.removed) else ())
+        self.removed = [r for r in self.removed if r not in used]
         todo = [p for p in self.out.rglob('*') if p.is_file() and p.suffix != '.meta'] if need else []
         while todo:
             for _, g in self.refs_of(todo.pop()):
@@ -562,6 +574,11 @@ class ThreeWay:
                     text = f.read(5) == b'%YAML'
                 ids[rel] = {int(m[2]) for m in ANCHOR.finditer(p.read_bytes())} if text else None
             return ids[rel]
+        taken = {g: r for g, r in self.go.items() if r in gone and g not in have}
+        for rel, refs in self.live.items():
+            bad['files of yours that would lose what they use'] += [(rel, taken[g]) for _, g in refs if g in taken]
+        if not bad['files of yours that would lose what they use']:
+            del bad['files of yours that would lose what they use']
         for r in sorted(self.included({programs(p.relative_to(self.out).as_posix()) for p in self.out.rglob('*.shader')})):
             if not (self.out / r).exists() and (r not in self.o or r in gone):
                 bad['shader programs missing'].append(r)
@@ -597,22 +614,16 @@ class ThreeWay:
         if size * 2 > shutil.disk_usage(self.project).free:
             raise SystemExit('not enough free space')
         old = [r for r in files if (self.project / r).exists()]
-        for r in old:
-            (backup / r).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(self.project / r, backup / r)
-        for r in self.removed:                                             # moved into the backup, not deleted
-            (backup / r).parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(self.project / r, backup / r)
-        for r in files:
-            (self.project / r).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(self.out / r, self.project / r)
-        wrong = [str(r) for r in files if not filecmp.cmp(self.out / r, self.project / r, shallow=False)]
-        for name in ('recovery-report.json',):
-            if (self.theirs / name).exists():
-                if (self.project / name).exists():
-                    backup.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(self.project / name, backup / name)
-                shutil.copyfile(self.theirs / name, self.project / name)
+        with changes.Changes(self.project, backup) as put:
+            for r in self.removed:
+                put.take_out(r)
+            for r in files:
+                put.write(r, self.out / r)
+            for name in ('recovery-report.json',):
+                if (self.theirs / name).exists():
+                    put.write(name, self.theirs / name)
+            changes.to_disk([self.project / r for r in files])
+            wrong = [str(r) for r in files if not filecmp.cmp(self.out / r, self.project / r, shallow=False)]
+            if wrong:
+                raise SystemExit(f'{len(wrong)} files read back differently, e.g. {wrong[0]}')
         self.log(f'{len(files) - len(old)} files added, {len(old)} replaced, {len(self.removed)} taken out; the old ones are in {backup}')
-        if wrong:
-            raise SystemExit(f'{len(wrong)} files read back differently, e.g. {wrong[0]}')

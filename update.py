@@ -19,7 +19,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import compare_player_data as cpd, game_settings, layouts, unpack  # noqa: E402
+import changes, compare_player_data as cpd, game_settings, layouts, recover, unpack  # noqa: E402
+
+NOT_READY = 3                                                             # exit code: compared, but installing it would break something
 
 
 def scenes(game):
@@ -39,11 +41,22 @@ def work_folder(work, project, *games):
     mark.write_text('unity-extractor keeps the work of an update here. The folder can be deleted once the update is installed.\n', encoding='utf-8')
 
 
+def inputs(a, options=None):
+    """What the steps of an update depend on: {name: value}."""
+    paths = Path(a.paths).read_text(encoding='utf-8-sig') if a.paths else ''
+    return {'tool': recover.tool_version(), 'options': options, 'paths': paths}
+
+
 def three_ways(a, work, options):
     import three_way
+    made, common, folders = changes.Made(work), inputs(a, options), getattr(a, 'folders', (a.old, a.new, a.project))
+    changes.not_yet(work)
     more = [x for k, v in options.items() for x in ([f'--{k.replace("_", "-")}'] if v is True else [f'--{k.replace("_", "-")}', str(v)])]
     for name, game in (('base', a.old), ('theirs', a.new)):
         done, out = work / f'{name}.done', work / name
+        if not made.same(name, {**common, 'game': str(game), 'content': getattr(a, 'content', {}).get(name) or changes.fingerprint(game)}) and done.exists():
+            print(f'{name}: recovered from something else before, done again', flush=True)
+            done.unlink()
         if done.exists():
             print(f'{name}: already recovered', flush=True)
             continue
@@ -58,13 +71,14 @@ def three_ways(a, work, options):
         print(f'{"old" if name == "base" else "new"} build recovered: {time.time() - t:.0f}s', flush=True)
     merge = three_way.ThreeWay(work / 'base', work / 'theirs', a.project.resolve(), work, lambda s: print(s, flush=True))      # always anew: the project may have changed since
     ready = merge.run()
-    (work / 'assets.done').touch()                                       # the window offers Apply from here on
-    if not a.apply:
-        print('ready to install' if ready else 'NOT ready: see broken links in update-report.json')
-    elif ready:
+    if not ready:
+        print('NOT ready, and nothing was installed: some links would lead nowhere, see "broken links" in update-report.json', flush=True)
+        raise SystemExit(NOT_READY)
+    if a.apply:
         merge.apply(Path(a.apply).resolve())
     else:
-        raise SystemExit('not installed: some links lead nowhere, see update-report.json')
+        changes.ready_for(work, *folders)
+        print('ready to install')
 
 
 def moved_classes(old, new):
@@ -95,6 +109,8 @@ def main():
     a = p.parse_args()
     work = a.work.resolve()
     work_folder(work, a.project, a.old, a.new)
+    a.folders = a.old, a.new, a.project
+    a.content = {name: changes.fingerprint(g) for name, g in (('base', a.old), ('theirs', a.new))}        # of the build itself, before anything is unpacked
     a.old, a.new = unpack.loose(a.old.resolve(), work / 'unpacked-old'), unpack.loose(a.new.resolve(), work / 'unpacked-new')
     versions = [game_settings.unity_version(cpd.data_dir(g)) for g in (a.old, a.new)]
     if versions[0] != versions[1]:
@@ -106,6 +122,20 @@ def main():
         if made.get('tool') != now:
             print('Note: the project was made by another version of this tool. Where the two write something differently it counts as your change and stays.')
         return
+    changes.not_yet(work)
+    made, builds = changes.Made(work), {**inputs(a), 'games': [str(a.old), str(a.new)], 'content': a.content, 'project': str(a.project.resolve())}
+    scene_files = changes.fingerprint(a.project / 'Assets', False, ('.unity',))
+    others = [changes.fingerprint(a.project / x, False) for x in ('Assets', 'ProjectSettings')]
+    if not made.same('scenes in place', {**builds, 'files': scene_files}):      # comparing them takes longest: new scripts are no reason to do it again
+        for p in [*work.glob('scenes-*.done'), work / 'moved-classes.json', work / 'reference-types.json']:
+            p.unlink(missing_ok=True)
+        shutil.rmtree(work / 'patches')
+        (work / 'patches').mkdir()
+    if not made.same('the rest in place', {**builds, 'files': others}):
+        for p in work.iterdir():
+            if p.suffix in ('.done', '.pkl') and not p.name.startswith('scenes-') or p.name in ('new-scenes.json', 'replaced-files.json', 'removed-files.json'):
+                p.unlink()
+        shutil.rmtree(work / 'staged', ignore_errors=True)
     before, after = scenes(a.old), scenes(a.new)
     (work / 'scenes-old.txt').write_text(''.join(f'{i}:{s}\n' for i, s in enumerate(before)), encoding='utf-8')
     types = work / 'reference-types.json'
@@ -149,7 +179,10 @@ def main():
     if set(after) - set(before):
         step('new scenes', 'new-scenes', HERE / 'new_scenes.py', a.new, types, a.project, work, work / 'staged')
     cmd = [sys.executable, str(HERE / 'install_staged.py'), str(work / 'staged'), str(a.project), str(work)] + (['--apply', a.apply] if a.apply else [])
-    raise SystemExit(subprocess.run(cmd).returncode)
+    code = subprocess.run(cmd).returncode
+    if not code and not a.apply:
+        changes.ready_for(work, *a.folders)
+    raise SystemExit(code)
 
 
 if __name__ == '__main__':

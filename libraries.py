@@ -1036,7 +1036,7 @@ class Originals:
                 or PurePosixPath(p).name in (d.data.get('precompiledReferences') or []))]
             for p in [*d.scripts, *extra, *beside.pop(d.release, ())]:
                 own = native(p, d.files[p])
-                if p.endswith('.meta') or p in written or not own and PurePosixPath(p).name.lower() in skip_plugins:
+                if p.endswith('.meta') or p in written or {PurePosixPath(p).name.lower(), (own or '').lower()} & set(skip_plugins):
                     continue
                 if own and own.lower() in native_files or not own and p.endswith('.dll') and PurePosixPath(p).name.lower() in game_dlls:
                     continue

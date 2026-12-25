@@ -8,6 +8,7 @@ open it; what the extractor needs is checked here, and the Python packages can b
 import json, os, queue, re, shutil, signal, subprocess, sys, threading, time, webbrowser
 from pathlib import Path
 
+import changes
 import theme
 import unpack
 
@@ -598,9 +599,14 @@ class App:
         self.say(self.up['work'], 'This folder already holds other files. Choose a new or empty one.' if taken else 'Choose a folder outside the project.' if inside else 'Can be used again to carry on after a stop.', 'Bad' if taken or inside else 'Soft')
         ok = ok and real and bool(w) and not taken and not inside
         self.compare.state(['!disabled' if ok else 'disabled'])
-        self.apply.state(['!disabled' if ok and not busy and (Path(get('work') or '.').expanduser() / 'assets.done').exists() else 'disabled'])
+        self.apply.state(['!disabled' if ok and not busy and self.compared(get) else 'disabled'])
         if self.ready is None:
             self.root.after(300, lambda: self.page == 'update' and self.check_update())
+
+    @staticmethod
+    def compared(get):
+        old, new = (look(get(k)) for k in ('old', 'new'))
+        return changes.is_ready(Path(get('work')).expanduser(), old['folder'], new['folder'], Path(get('project')).expanduser())
 
     def go_update(self, apply):
         get = lambda k: Path(self.vars[f'update-{k}'].get().strip()).expanduser()
@@ -612,8 +618,8 @@ class App:
                 return
             args += ['--apply', backup]
         self.begin('Applying the update' if apply else 'Comparing the two builds', args, lambda code: self.finish(
-            ('The project is up to date' if apply else 'The changes are ready') if code == 0 else 'The update did not finish',
-            (f'Replaced files are in {backup}.' if apply else 'Look through the staged folder if you like, then go back and press Apply.') if code == 0 else 'The last lines below say why. Start it again to carry on from the last finished step.', 'Good' if code == 0 else 'Bad', get('project') if apply else work))
+            ('The project is up to date' if apply else 'The changes are ready') if code == 0 else 'These changes would break something' if code == 3 else 'The update did not finish',
+            (f'Replaced files are in {backup}.' if apply else 'Look through the staged folder if you like, then go back and press Apply.') if code == 0 else 'Nothing was installed. update-report.json in the work folder lists the links that would lead nowhere.' if code == 3 else 'The last lines below say why. Start it again to carry on from the last finished step.', 'Good' if code == 0 else 'Bad', get('project') if apply else work))
 
     # ---- package ------------------------------------------------------------------------------------
     def build_package(self, page):

@@ -18,9 +18,13 @@ ASSETS = {'postProcessData': '41439944d30ece34e96484bdb6645b55', 'xrSystemData':
 
 
 def renderer(text):
-    """The settings of a renderer with the package's own resources, or None for any other file."""
+    """The file with the package's own resources in the settings of renderers; its other objects stay as they are."""
+    return ''.join(map(one_renderer, re.split(r'(?m)^(?=--- )', text)))
+
+
+def one_renderer(text):
     if not re.search(r'\n  m_Script: \{fileID: 11500000, guid: %s,' % RENDERER, text):
-        return None
+        return text
     block = '  shaders:\n' + ''.join(f'    {k}: {{fileID: 4800000, guid: {g}, type: 3}}\n' for k, g in SHADERS.items())
     text = re.sub(r'(?m)^  shaders:\n(    .*\n)*', lambda _: block, text)
     for k, g in ASSETS.items():
@@ -88,7 +92,7 @@ def own_resources(project, files):
             continue
         data = p.read_bytes()
         text = renderer(data.decode('utf-8')) if data.startswith(b'%YAML') and RENDERER.encode() in data else None
-        if text and text.encode() != data:
+        if text is not None and text.encode() != data:
             p.write_bytes(text.encode())
             done.append(rel)
     return done

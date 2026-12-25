@@ -6,7 +6,7 @@
 Patterns are matched against project paths: "Assets/Units/**", "*.mat", "Assets/Prefab/T72.prefab". Everything the
 chosen assets refer to comes along, to any depth, unless --alone is given. Scripts from Unity packages cannot be part of
 a .unitypackage; the packages needed are listed instead."""
-import argparse, fnmatch, gzip, io, os, posixpath, re, sys, tarfile, time
+import argparse, fnmatch, gzip, io, json, os, posixpath, re, sys, tarfile, time
 from pathlib import Path
 
 import project_files
@@ -74,6 +74,49 @@ def assembly_of(project, by_path, path):
     return None
 
 
+class Code:
+    """Which scripts and assemblies of a project a script needs. Scripts name each other by type, not by GUID; every file that
+    declares something of that name comes along, so there may be a few more than needed."""
+    WORD = re.compile(r'[A-Za-z_]\w*')
+    TYPE = re.compile(r'\b(?:class|struct|interface|enum|record|delegate\s+[\w.<>\[\], ?]+?)\s+([A-Za-z_]\w*)')
+    EXTENDS = re.compile(r'\b([A-Za-z_]\w*)\s*(?:<[^<>()]*>)?\s*\(\s*this\s')
+
+    def __init__(self, project, paths):
+        self.project, self.declares, self.assemblies = project, {}, {}
+        for p in paths:
+            if p.endswith('.cs'):
+                text = self.text(p)
+                for n in {*self.TYPE.findall(text), *self.EXTENDS.findall(text)}:
+                    self.declares.setdefault(n, set()).add(p)
+            elif p.endswith('.asmdef'):
+                self.assemblies[self.data(p).get('name')] = p
+        self.libraries = {p.rsplit('/', 1)[-1].lower(): p for p in paths if p.lower().endswith('.dll')}
+        self.missing = set()
+
+    def text(self, path):
+        text = (self.project / path).read_text(encoding='utf-8-sig', errors='replace')
+        return re.sub(r'//[^\n]*|/\*.*?\*/|@"(?:[^"]|"")*"|"(?:\\.|[^"\\\n])*"', ' ', text, flags=re.S)
+
+    def data(self, path):
+        try:
+            return json.loads((self.project / path).read_text(encoding='utf-8-sig'))
+        except ValueError:
+            return {}
+
+    def needs(self, path):
+        if path.endswith('.cs'):
+            return {q for n in set(self.WORD.findall(self.text(path))) for q in self.declares.get(n, ())} - {path}
+        data = self.data(path)
+        out = {self.libraries[n.lower()] for n in data.get('precompiledReferences') or () if n.lower() in self.libraries}
+        for n in [*(data.get('references') or ()), *([data['reference']] if data.get('reference') else ())]:
+            if not n.startswith('GUID:'):                              # those are found like any other GUID
+                if n in self.assemblies:
+                    out.add(self.assemblies[n])
+                else:
+                    self.missing.add(n)
+        return out
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('project', type=Path)
@@ -88,8 +131,14 @@ def main():
         raise SystemExit(f'{a.out} exists already')
     todo = list(choose(by_path, a.assets, a.project))
     chosen, outside, programs, asmdefs = set(todo), set(), set(), [n for n in by_path if n.endswith('.asmdef')]
+    code = None
     while todo and not a.alone:
         path = todo.pop()
+        if path.endswith(('.cs', '.asmdef', '.asmref')) and not a.no_scripts:
+            code = code or Code(a.project, by_path)
+            for q in code.needs(path) - chosen:
+                chosen.add(q)
+                todo.append(q)
         for g in references(a.project, path):
             q = g[5:] if g.startswith('path:') else at.get(g)
             if q and g.startswith('path:') and HIDDEN in q and (a.project / q).is_file():
@@ -111,6 +160,8 @@ def main():
     folders |= {f.rsplit('/', n)[0] for f in folders for n in range(1, f.count('/') + 1)}
     size = sum((a.project / c).stat().st_size for c in chosen | programs)
     print(f'{len(chosen)} assets{f" and {len(programs)} shader programs" * bool(programs)}, {size / 1e6:.1f} MB; {len(outside)} references to Unity itself or to packages')
+    if code and code.missing:
+        print('assemblies that are not part of the project, from packages it needs: ' + ', '.join(sorted(code.missing)))
     if a.list:
         print('\n'.join(sorted(chosen)))
         return

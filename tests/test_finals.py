@@ -1,5 +1,5 @@
 """Il2Cpp checks that need no game: which handlers are finally blocks, on made-up blocks."""
-import sys, unittest
+import struct, sys, unittest
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -8,7 +8,7 @@ import finals  # noqa: E402
 import guards  # noqa: E402
 import il  # noqa: E402
 import lift  # noqa: E402
-from machine import E, Block, const  # noqa: E402
+from machine import E, Block, alike, const, fconst  # noqa: E402
 
 
 class Finally(unittest.TestCase):
@@ -68,6 +68,36 @@ class Finally(unittest.TestCase):
     def test_a_way_out_that_does_something_else_is_left(self):
         w, t, b = self.copied(again=1)
         self.assertEqual(finals.Finals(w).run(), {})
+
+    def test_a_way_out_that_never_gets_anywhere_is_left(self):
+        for size in (1, 2, 60):                                        # blocks that lead round and round
+            w, t, b = self.copied()
+            ring = [Block(4 + i) for i in range(size)]
+            for i, q in enumerate(ring):
+                q.index, q.writes, q.term = 4 + i, set(), ('jump', ring[(i + 1) % size])
+            b[3].term = ('jump', ring[0])
+            w.blocks += ring
+            w.x.blocks += ring if w.x.blocks is not w.blocks else []
+            w.x.reached |= set(ring)
+            self.assertEqual(finals.Finals(w).run(), {})
+
+    def test_a_long_way_out_is_followed(self):
+        w, t, b = self.copied()
+        row = [Block(4 + i) for i in range(300)]
+        for i, q in enumerate(row):
+            q.index, q.writes, q.term = 4 + i, set(), ('jump', row[i + 1]) if i < 299 else ('return', None)
+        b[3].term = ('jump', row[0])
+        w.blocks += row
+        w.x.blocks += row if w.x.blocks is not w.blocks else []
+        w.x.reached |= set(row)
+        self.assertEqual(finals.Finals(w).run(), {t: {b[2]}})
+
+    def test_floats_are_compared_by_their_bits(self):
+        payload = lambda n: struct.unpack('<d', struct.pack('<Q', 0x7ff8 << 48 | n))[0]
+        for w in (32, 64):
+            for x, y, one in ((0.0, 0.0, True), (0.0, -0.0, False), (1.5, 1.5, True), (payload(1 << 40), payload(1 << 40), True), (payload(1 << 40), payload(1 << 41), False)):
+                self.assertEqual(finals.Finally.same(None, fconst(x, w), fconst(y, w), {}, {}, {}), one, (x, y, w))
+                self.assertEqual(alike(fconst(x, w), fconst(y, w)), one, (x, y, w))
 
     def test_a_throw_of_the_source_is_left(self):
         w, t, b = self.copied(own=False)

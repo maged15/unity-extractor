@@ -233,8 +233,32 @@ class X64(Lifter):
         self.unroll()
         return True
 
+    def one_each(self):
+        """The compiler moves the test whether a class was seen to from the start of a loop to its end and leaves the call where it was, so the
+        loop can be entered at the call and behind it. With a call of its own for each way there, only one place to enter is left."""
+        again = False
+        for b in list(self.blocks):
+            if (len(b.preds) < 2 or b.kind or b.part or b.end[0] != 'jump' or len(b.code) > 8 or len(self.blocks) > 700
+                    or not any(c[2] == 'call' and c[3].startswith('0x') and self.r.what(int(c[3], 16)) == 'init' for c in b.code) or sum(c[2] == 'call' for c in b.code) > 1 or any(t.first is b for t in self.trys)):
+                continue
+            for q in list(dict.fromkeys(b.preds))[1:]:
+                x = Block(b.at)
+                x.code, x.end, x.next, x.part = b.code, b.end, list(b.next), b.part
+                q.next = [x if n is b else n for n in q.next]
+                if b in self.nested:
+                    self.nested[x] = self.nested[b]
+                for t in self.trys:
+                    if b in t.body:
+                        t.body.add(x)
+                again = True
+        if again:
+            self.throws, self.quiet, self.slot_cache = {}, set(), {}
+            self.arrange(self.blocks[0])
+
     def unroll(self):
         """Loops that copy a large struct piece by piece, a known number of times: one copy after the other."""
+        self.one_each()
+
         def sets(c, r):
             return r in self.written(types.SimpleNamespace(code=[c]))
 

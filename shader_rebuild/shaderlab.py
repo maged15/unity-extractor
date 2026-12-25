@@ -43,8 +43,11 @@ def num(value: float) -> str:
     f32 = struct.unpack('<f', struct.pack('<f', value))[0]
     for digits in range(1, 10):
         text = f'{f32:.{digits}g}'
-        if struct.unpack('<f', struct.pack('<f', float(text)))[0] == f32:
-            break
+        try:
+            if struct.unpack('<f', struct.pack('<f', float(text)))[0] == f32:
+                break
+        except OverflowError:                                    # rounded up, it is no float32 any more
+            continue
     if 'e' in text:
         text = repr(f32)
     return text
