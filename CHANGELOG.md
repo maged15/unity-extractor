@@ -15,6 +15,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 - Script fields of the types `RectInt`, `SphericalHarmonicsL2`, `Hash128` and fixed size buffers are read, and
   `Matrix4x4` values get the names Unity reads.
 - The report names the prefab copies that one unreadable object cost.
+- `--version`. The report and the window say the version too.
+- Every recovery lists where each asset went, in the form `--paths` takes, and the documentation says
+  [how to choose other places](docs/recovery.md#choose-where-assets-go).
 - The background pictures of the splash screen come back and are chosen in Player Settings.
 - `PropertyName` fields of scripts get their name back where the build holds it, and otherwise a made-up one with the same
   number, which the report lists.

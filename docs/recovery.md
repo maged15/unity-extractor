@@ -29,3 +29,22 @@ shader compiled again. If you use Git, check that no ignore rule like `*~` leave
 
 Names that a build keeps only as a hash (animator parameters, mixer parameters, animated paths) are looked for in the
 game's code and hierarchies, and are used only when the hash matches.
+
+## Choose where assets go
+
+A build does not say in which folder an asset was, so most of them are sorted by type. `--paths overrides.json` puts them
+where you want them:
+
+```json
+{
+  "sharedassets0.assets/15": "Assets/Vehicles/Tank.prefab",
+  "sharedassets0.assets/21": "Assets/Vehicles/Data/Tank.asset"
+}
+```
+
+On the left is the game's file and the number the object has in it. You don't have to look for them: every recovery writes
+the whole list to `.unity-extractor/asset-paths.json` in the new project, in this same form. Copy the lines you want to
+change into a file of your own, write the new paths, and recover again into an empty folder. References follow. What the game
+loads by its path under `Resources` has to keep that path.
+
+Keep the ending of the file name. The same option works with `update`.

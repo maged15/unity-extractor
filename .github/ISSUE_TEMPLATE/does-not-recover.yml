@@ -32,7 +32,7 @@ body:
     id: version
     attributes:
       label: Version of the tool
-      description: '"tool" in recovery-report.json, the name of the release archive, or the git commit.'
+      description: '"version" in recovery-report.json, or the git commit.'
     validations:
       required: true
   - type: textarea

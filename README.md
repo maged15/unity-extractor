@@ -289,7 +289,7 @@ a command the window opens. Some options of `recover`; `--help` lists all of the
 | `--no-shaders`, `--no-assets` | Leave out what takes longest |
 | `--new-prefabs` | Also make prefabs for objects that repeat but have none in the game |
 | `--originals Library.unitypackage,Other.zip` | Use the [original releases](docs/originals.md) of open-source libraries where they match |
-| `--paths overrides.json` | Decide where assets go. Paths the game itself records are used automatically |
+| `--paths overrides.json` | Decide [where assets go](docs/recovery.md#choose-where-assets-go). Paths the game itself records are used automatically |
 | `--jobs 2` | How many files are written at once. On Windows it is always one, which takes longer |
 
 `python -m unittest discover tests` checks an installation without needing a game.

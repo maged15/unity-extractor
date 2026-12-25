@@ -13,7 +13,7 @@
   unity_extractor.py [<game folder>]
       All of this in a window (app.py), with the game already chosen if one is named.
 
-Add --help to any of them for the options."""
+Add --help to any of them for the options. --version says which version this is."""
 import os, runpy, sys
 from pathlib import Path
 
@@ -21,6 +21,11 @@ if __name__ == '__main__':
     mode = sys.argv[1] if len(sys.argv) > 1 else 'app'
     if mode in ('-h', '--help'):
         print(__doc__)
+        raise SystemExit
+    if mode in ('-V', '--version'):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import version
+        print('unity-extractor', version.VERSION)
         raise SystemExit
     if mode not in ('recover', 'update', 'package', 'app'):
         if len(sys.argv) != 2 or not os.path.exists(mode):

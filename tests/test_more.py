@@ -120,7 +120,11 @@ class Report(unittest.TestCase):
             r.a, r.out, r.name, r.version, r.t0 = types.SimpleNamespace(), Path(d), 'Invented', '2022.3.0f1', 0
             r.notes, r.stats, r.missing = collections.defaultdict(list, {'left out': [name]}), collections.Counter(), collections.Counter()
             r.code, r.methods, r.log = None, {}, lambda text: None
+            f = recover.File('Assets/Mesh/Hull.asset', 'a' * 32, 'asset', 4300000, 'sharedassets0.assets')
+            f.objects.append(('sharedassets0.assets', 123, 4300000))
+            r.files = {f.guid: f}
             r.report()
+            self.assertEqual(json.loads(Path(d, '.unity-extractor/asset-paths.json').read_text(encoding='utf-8')), {'sharedassets0.assets/123': 'Assets/Mesh/Hull.asset'})
             self.assertEqual(json.loads(Path(d, 'recovery-report.json').read_text(encoding='utf-8'))['problems'], {'left out': [name]})
 
 

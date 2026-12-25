@@ -19,6 +19,7 @@ import animation_names, binary_writer, game_settings, joining, mixers, outline, 
 from merge_assets import inline  # noqa: E402
 from pairing import BUILTIN, IGNORED, Build, Hierarchy  # noqa: E402
 import compare_player_data as cpd  # noqa: E402
+from version import VERSION  # noqa: E402
 
 EXT = {'GameObject': '.prefab', 'Material': '.mat', 'AnimationClip': '.anim', 'AnimatorController': '.controller', 'AnimatorOverrideController': '.overrideController', 'PhysicMaterial': '.physicMaterial',
        'PhysicsMaterial2D': '.physicsMaterial2D', 'RenderTexture': '.renderTexture', 'CustomRenderTexture': '.asset', 'TerrainLayer': '.terrainlayer', 'AvatarMask': '.mask', 'Flare': '.flare',
@@ -815,7 +816,7 @@ class Recover:
         options = {k: v for k, v in vars(self.a).items() if k not in ('game', 'project', 'jobs', 'limit', 'editor') and v not in (None, False)}
         self.notes['object not readable'] += [line for _, line in broken.take()]
         self.notes = {k: list(dict.fromkeys(v)) for k, v in self.notes.items() if v}
-        r = {'made by': 'unity-extractor', 'tool': tool_version(), 'game': self.name, 'unity': self.version, 'options': options, 'seconds': round(time.time() - self.t0), 'written': dict(sorted(self.stats.items())),
+        r = {'made by': 'unity-extractor', 'version': VERSION, 'tool': tool_version(), 'game': self.name, 'unity': self.version, 'options': options, 'seconds': round(time.time() - self.t0), 'written': dict(sorted(self.stats.items())),
              'references without a target': dict(self.missing.most_common()), 'problems': {k: v for k, v in sorted(self.notes.items())},
              'assemblies': {a: [f, self.code.why.get(a, '')] for a, f in sorted(self.code.fate.items()) if f != 'engine'} if self.code else {}}
         if self.methods:                        # packages and the engine come from Unity, so only the rest matters
@@ -826,6 +827,10 @@ class Recover:
             for a, x in self.code.libraries.items():
                 x['methods no longer to recover'] = self.methods.get(a, {}).get('not recovered', 0)
             r['libraries from original releases'] = self.code.libraries
+        # what --paths takes, for every asset that is a file of its own: copy the lines to change
+        keys = {f'{name}/{pid}': f.rel for f in self.files.values() for name, pid, *_ in f.objects[:1]}
+        (self.out / '.unity-extractor').mkdir(parents=True, exist_ok=True)
+        (self.out / '.unity-extractor/asset-paths.json').write_text(json.dumps(dict(sorted(keys.items(), key=lambda x: x[1])), indent=0, ensure_ascii=False), encoding='utf-8', errors='backslashreplace')
         # a name that is not text (obfuscated code has them) is written as its escape, which JSON reads back as it was
         (self.out / 'recovery-report.json').write_text(json.dumps(r, indent=1, ensure_ascii=False), encoding='utf-8', errors='backslashreplace')
         self.log('written: ' + ', '.join(f'{v} {k}' for k, v in r['written'].items()))

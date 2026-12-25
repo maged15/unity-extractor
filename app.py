@@ -11,6 +11,7 @@ from pathlib import Path
 import changes
 import theme
 import unpack
+from version import VERSION
 
 try:
     import tkinter as tk
@@ -169,7 +170,7 @@ class App:
             self.kept.update(game=str(game), out='')
         self.python = str(VENV) if VENV.exists() else os.environ.get('UNITY_EXTRACTOR_PYTHON') or PYTHON
         self.ready, self.found, self.sizes, self.compilers, self.game = None, {}, {}, {}, None
-        root.title('unity-extractor')
+        root.title(f'unity-extractor {VERSION}')
         self.build(self.kept.get('dark', dark()))
         px = self.t.px
         root.geometry(f'{min(px(1140), root.winfo_screenwidth() - 40)}x{min(px(750), root.winfo_screenheight() - 90)}')

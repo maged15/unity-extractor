@@ -302,6 +302,7 @@ def main():
 
     exe, site = python(stage, cache, lic)
     scripts(stage / 'app')
+    (stage / 'app/version.py').write_text(f'VERSION = {a.version.removeprefix("v")!r}\n', encoding='utf-8')
     type_tree_generator(work, cache, site, lic)
     d3dasm(work, cache, stage / 'app/bundled/d3dasm', lic)
     dxil_spirv(work, cache, stage / 'app/bundled/dxil-spirv', lic)
