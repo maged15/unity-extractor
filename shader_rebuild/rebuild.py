@@ -190,9 +190,21 @@ def interpolated(text: str, readers) -> str:
     return text
 
 
+def loose_patch_function(text: str) -> str:
+    """The patch constant function without `precise` outside Direct3D: the converter Unity uses for Vulkan and OpenGL keeps
+    such registers inside the first of the pieces fxc cuts the function into, and the others read them there. The Vulkan code
+    is invalid then, and a graphics driver can crash on it."""
+    at = re.search(r'^HsConstants constants\(', text, re.M)
+    if not at or 'precise ' not in text[at.start():]:
+        return text
+    return (text[:at.start()] + '#if !defined(SHADER_API_D3D11) // the code Unity makes for Vulkan is invalid with it\n#define precise\n#endif\n'
+            + text[at.start():].rstrip('\n') + '\n#undef precise\n')
+
+
 def body(text: str, stage: str, header: str) -> str:
     entry = sl.ENTRY[stage]
     text = re.sub(r'^// ===== shader #0 =====\n// Decompiled by d3dasm-decompiler\.\n', '', text)
+    text = loose_patch_function(text)
     # hull entries return their control point (HsControlPoint, or HsInput when pass-through)
     text, n = re.subn(r'\b(void|HsControlPoint|HsInput) main\(', lambda m: f'{m.group(1)} {entry}(', text)
     if n != 1:

@@ -5,7 +5,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / 'shader_rebuild'), str(ROOT / 'tests')]
-import bits, cross, dxil, dxil_samples, naming, plan, rebuild, rebuild_compute, shaderlab, smolv, spirv, unity_shader as us  # noqa: E401,E402
+import bits, cross, d3d11_samples, dxil, dxil_samples, naming, plan, rebuild, rebuild_compute, shaderlab, smolv, spirv, unity_shader as us  # noqa: E401,E402
 import gl_depth
 
 GLSL = '''#ifdef VERTEX
@@ -715,6 +715,37 @@ PRIMITIVE_ID_GEOMETRY = (b'c-p;E&1+LZ5TD&`Umj^`YK)#l0$zIX6j6FIrAc2KD1EiBloZtBp=b
            b'mH5R@lLcHeny@}!+)d<9d4HVyPYL;Vp+Amh5zNTOG$y&4XJ)R_8<l#PP`+RsaSqx7!CEljzeWUibz<WL`>5EvpEu545x21l&l@<qaQdoB(^xP3!LfP<e3b5h'
            b'@^2ToXU~od???~Wk@4(EGk#`3ob1RKr#(Az<FY%-;{G%L|8aNkS#HI}3fy}hf~Ee)z3U<Ot_Q?r?_FQ=-u2b)y()ao_uhw_x&m(MlDPTelm|C81UGdJH@M@-'
            b'k1_2pw}Gqf')
+
+
+class PackedRegisters(unittest.TestCase):
+    """Two values that share a register each keep their name and their type on the way to the next stage."""
+    def read(self, dxbc):
+        if not rebuild.D3DASM.is_file():
+            self.skipTest('d3dasm is not there')
+        with tempfile.TemporaryDirectory() as out:
+            keep, rebuild.CACHE = rebuild.CACHE, Path(out)
+            try:
+                return rebuild.decompile(dxbc, 'test')
+            finally:
+                rebuild.CACHE = keep
+
+    def test_a_hull_program(self):
+        text = self.read(d3d11_samples.HULL)
+        for part in ('float2 _i1zw : TEXCOORD1;', 'float2 _o1zw : TEXCOORD1;', 'int _o3y : TEXCOORD4;', '_cp.o1.xy = patch[r0_2]._i1zw;', '_point._o1zw = (_cp.o1.zw);',
+                     '_point._o3y = asint(_cp.o3.y);', '_patch.pc0_y[1].x = patch[2]._i2w;'):
+            self.assertIn(part, text)
+
+    def test_a_geometry_program(self):
+        text = self.read(d3d11_samples.GEOMETRY)
+        for part in ('uint2 o3;', '_vertex.o3.x = ', '_vertex.o3.y = ', '_emit._o1zw = (_vertex.o1.zw);', '_emit._o3y = asint(_vertex.o3.y);'):
+            self.assertIn(part, text)
+
+    def test_the_patch_function_is_not_precise_outside_direct3d(self):
+        head, tail = 'HsInput main(InputPatch<HsInput, 3> patch)\n{\n    precise float r0;\n}\n', 'HsConstants constants(InputPatch<HsInput, 3> patch)\n{\n    precise int r0;\n}\n'
+        text = rebuild.loose_patch_function(head + tail)
+        self.assertEqual(text, head + '#if !defined(SHADER_API_D3D11) // the code Unity makes for Vulkan is invalid with it\n#define precise\n#endif\n' + tail + '#undef precise\n')
+        for same in (head, head + tail.replace('precise ', '')):
+            self.assertEqual(rebuild.loose_patch_function(same), same)
 
 
 class PrimitiveId(unittest.TestCase):

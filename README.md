@@ -104,9 +104,9 @@ ignore rule like `*~` leaves these folders out.
 | Game | Unity | What was done | Result |
 |---|---|---|---|
 | **Large released game** (Mono, 166 scenes) | 2022.3 | Recovered, built again in Unity, every object compared with the shipped game | **98.5 %** of 2,387,157 scene objects and 98.8 % of 309,523 bundled objects identical |
-| **Small released game** (Il2Cpp) | 2020.3 | Recovered, opened and built in Unity 2022.3 | **97.0 %** of the 6,534 methods the project needs come back, all 29 shaders |
+| **Small released game** (Il2Cpp) | 2020.3 | Recovered, opened and built in Unity 2022.3 | **97.1 %** of the 6,534 methods the project needs come back, all 29 shaders |
 | **Small released game** (Mono) | 2019.4 | Recovered, opened and built in Unity 2022.3, compared | No errors or missing scripts. All shaders come back as code |
-| **Two more released games** (Il2Cpp) | 2022.3 | Recovered, not opened in Unity yet | 74.6 % and 89.8 % of the methods the project needs. The first is obfuscated |
+| **Two more released games** (Il2Cpp) | 2022.3 | Recovered, not opened in Unity yet | **96.4 %** of the 49,956 and 96.4 % of the 24,410 methods the project needs. The first is obfuscated |
 | **Small released game** (Mono) | 2019.4 | Recovered, not opened in Unity yet | Complete, all 34 shaders as code, no reference that leads nowhere |
 | **Released game** (Il2Cpp) | 6000.3 | Recovered without its code | Scenes and assets come back, script values do not |
 | **Test game** made for this | 2022.3 | Recovered, built again, compared | Used for every change |
@@ -159,17 +159,20 @@ Work in progress. This list is meant to be complete; the [issues](https://github
 - **Il2Cpp** games are experimental. Their C# was turned into machine code; it is read back from there and from
   `global-metadata.dat`, for 64-bit x86 built by Clang or by Microsoft's compiler.
   - *How much comes back:* 97 % of the methods of the main assembly in a game converted for this test (Clang, Unity 2022.3). In
-    the small released game (Microsoft, Unity 2020.3), 6,335 of the 6,534 methods the project needs; the 199 others are all in
-    third-party libraries. Another 11,633 belong to Unity packages, which the project gets from Unity itself; of those 96.7 %
-    would come back. **It can be much less:** in another released game (Clang, Unity 2022.3) only 37,266 of 49,956 needed
-    methods did (75 %), a quarter of the game's own code among the lost. A method that does not come back throws an exception
-    that says why.
-  - ***Wrong results:*** **a few recovered methods run without an error and still give a wrong result**
-    ([issue 26](https://github.com/maged15/unity-extractor/issues/26)). They are searched for with random C# methods, made to be
-    difficult, that are compiled with Il2Cpp, recovered and run next to the originals: of the last 5,600, 2,405 came back, and
-    21 of those were wrong for some inputs. Version 0.1.0 gets 828 of 2,414 wrong, so for an Il2Cpp game use the code on
-    `main` until the next release. A [test of small cases](CONTRIBUTING.md#il2cpp-behaviour-test) finds none any more. In the
-    converted game, some 9,800 recovered methods were run side by side with the originals and none gave a wrong value.
+    the small released game (Microsoft, Unity 2020.3), 6,346 of the 6,534 methods the project needs; the 188 others are all in
+    third-party libraries. Another 11,633 belong to Unity packages, which the project gets from Unity itself; of those 97.4 %
+    would come back. In two more released games (Clang and Microsoft, Unity 2022.3) 48,177 of 49,956 and 23,530 of 24,410
+    needed methods do, but neither project has been opened in Unity yet, and in both **some of the game's own methods are among
+    the lost**. Other games can do worse. A method that does not come back throws an exception that says why.
+  - ***Wrong results:*** **a recovered method can run without an error and still give a wrong result**
+    ([issue 26](https://github.com/maged15/unity-extractor/issues/26)). Such methods are searched for with random C# methods, made
+    to be difficult, that are compiled with Il2Cpp, recovered and run next to the originals. Two new sets, 4,800 methods together, showed
+    three more faults, which are fixed. Of the 2,400 in the set after them, 980 came back and 21 of those behaved differently for
+    some inputs, all of them where a whole number is divided by zero: Il2Cpp leaves C#'s check for that out of a build unless
+    the project asks for it, so it cannot come back. Version 0.1.0 got 828 of 2,414 wrong, so for an Il2Cpp game use the code
+    on `main` until the next release. A [test of small cases](CONTRIBUTING.md#il2cpp-behaviour-test) finds none. In the
+    converted game, some 9,800 recovered methods were run side by side with the originals and none gave a wrong value. **All of
+    this was done with Linux builds.** What is read in another way in Windows builds could not be compared with originals
   - *What looks different:* a `finally` block, also the hidden one of `using`, `foreach` and `lock`, comes back as `finally` where
     the tool can show that it does the same, and elsewhere as a `catch` that runs the same code and throws the error on. Generic methods that nothing in the game used are not in a build at all; the
     report names them.
@@ -187,9 +190,6 @@ Work in progress. This list is meant to be complete; the [issues](https://github
   - from Direct3D 12 with shader model 6 (`use_dxc`, DXIL): ray tracing and ray queries, mesh shaders, arrays of textures or
     buffers and the descriptor heap, register spaces, 16 and 64 bit values in buffers, prefix operations over chosen lanes,
     sampler feedback, and gradients in a compute program. Programs compiled to DXBC, Unity's default, are read like Direct3D 11
-  - from Direct3D 11: geometry instancing, hull programs that change their control points, programs that pick a triangle corner
-    or control point by a computed number (some ordinary tessellation shaders among them), some loops with a `switch` inside,
-    and `SV_DepthGreaterEqual` and `SV_DepthLessEqual`. One such kernel keeps its whole compute shader from coming back
   - from Metal: compute shaders and tessellation
 - **Shaders that can draw differently.** On the graphics API they come from, recovered shaders drew the same as their originals
   in nearly every test. On another one there are limits:
@@ -205,7 +205,6 @@ Work in progress. This list is meant to be complete; the [issues](https://github
     rewritten for OpenGL; the report names those that can look different there
   - *Universal Render Pipeline:* its own shaders come from the installed package. A game's own shaders written for version 10 or
     older of it can lose their shadows in newer versions, which pass them on differently
-  - *Does not compile:* a shader from OpenGL code that writes `SV_DepthGreaterEqual` or `SV_DepthLessEqual`
   - *How it was tested:* recovered shaders were drawn beside their originals on Vulkan and OpenGL, with small test shaders on
     one NVIDIA card. Nothing was drawn on Direct3D itself, where only the instructions were compared, nor on Metal or OpenGL ES
 

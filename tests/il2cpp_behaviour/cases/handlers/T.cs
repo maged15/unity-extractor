@@ -203,4 +203,17 @@ public static class T
     public static void M0018(int k) { log = ""; left = 1; Unread(k, new int[4]); }
     public static void M0019(int k) { log = ""; try { Say("" + Guarded(k, new int[4])); } finally { if (System.Threading.Monitor.IsEntered(gate)) System.Threading.Monitor.Exit(gate); } }
     public static void M0020(int k) { log = ""; Say("" + Swallowed(k, new int[4])); }
+
+    // the handler writes a counter into a variable of its own and hands on only that one's address
+    class Part { public int v; [MethodImpl(MethodImplOptions.NoInlining)] public int V(int k) { return v + k; } }
+    [MethodImpl(MethodImplOptions.NoInlining)] static void Counted(int k)
+    {
+        int n = 0, m = k & 3; object o = k; Part c;
+        top: n++;
+        try { if (o is int q) o = q + 1; int j = 0; inner: j++; try { c = k == 3 ? null : new Part(); m += c.V(k); if (j < 2) goto inner; } finally { Say("in" + j + " " + m); m = k; } }
+        finally { Say("out" + n + " " + m); }
+        if (n < 3) { o = null; goto top; }
+        Say("end" + n + " " + m);
+    }
+    public static void M0021(int k) { log = ""; Counted(k); }
 }

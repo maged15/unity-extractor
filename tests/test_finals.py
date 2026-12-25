@@ -99,6 +99,20 @@ class Finally(unittest.TestCase):
                 self.assertEqual(finals.Finally.same(None, fconst(x, w), fconst(y, w), {}, {}, {}), one, (x, y, w))
                 self.assertEqual(alike(fconst(x, w), fconst(y, w)), one, (x, y, w))
 
+    def test_a_variable_whose_address_is_handed_on_is_read(self):
+        for handed in (True, False):
+            w, t, b = self.method(3)
+            put = E('store', ('local', 5, None, (), const(1)), 0)
+            put.block = b[2]
+            b[2].stmts.append(put)
+            e = self.call(b[2])
+            e.a = (0, None, (), (E('local', (5 if handed else 4,), 64),), False)
+            self.pass_on(w, b[2], self.caught)
+            f = finals.Finally(w, t)
+            f.body = {b[2]}
+            f.forgotten({})
+            self.assertEqual(f.dead, set() if handed else {put})
+
     def test_a_throw_of_the_source_is_left(self):
         w, t, b = self.copied(own=False)
         self.assertEqual(finals.Finals(w).run(), {})

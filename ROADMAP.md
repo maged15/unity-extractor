@@ -19,9 +19,8 @@ and [not there yet](README.md#not-there-yet).
 ## Open, not planned for a date
 
 - What is left of Direct3D 12's shader model 6: ray tracing, mesh shaders, arrays of resources.
-- Geometry and tessellation programs from graphics APIs other than Direct3D 11.
-- Compute shaders from Metal.
-- Sprites packed turned by 90 degrees, scaled down or with their alpha in a second texture.
+- Compute shaders and tessellation from Metal.
+- Sprites packed turned by 90 degrees or scaled down.
 - Android and web packages.
 - Testing with game folders from macOS.
 

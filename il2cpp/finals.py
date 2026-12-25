@@ -117,8 +117,8 @@ class Finally:
                 if id(e) in done:
                     continue
                 done.add(id(e))
-                if e.op == 'local':
-                    read.add(e.a)
+                if e.op == 'local':                                         # its address is handed on
+                    read.add(e.a[0])
                 elif e.op in ('load', 'addr') and e.a[0] == 'local':
                     read.add(e.a[1])
                 values += [v for q, v in e.a['args'] if q in later] if e.op == 'phi' else self.w.parts(e)

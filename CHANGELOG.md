@@ -28,10 +28,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 - Shaders and compute shaders of Direct3D 12 with shader model 6 (DXIL), among them wave and quad operations and 16 and 64 bit
   numbers. The library [dxil-spirv](https://github.com/HansKristian-Work/dxil-spirv) reads them; the downloads bring it.
 - Reduced precision (`min16float`, `min16int` and the like) is kept in shaders from Direct3D 11.
+- Shaders from Direct3D 11 with geometry instancing, hull programs that change their control points, a triangle corner or control
+  point picked by a computed number, a `switch` inside a loop, and `SV_DepthGreaterEqual` and `SV_DepthLessEqual`. Of 113
+  test shaders 29 did not come back before, now all do.
 - Shaders of games made with Unity 2019.4, compute shaders included.
 - Il2Cpp: arrays with more than one dimension, the exception functions of a C++ library that a Linux game has built in (they
   have no names there), and loops that the compiler gave two entrances. Together with helper functions that are now told apart
-  by what they do, 1,900 more methods came back in one released game before the last of these was added.
+  by what they do and with the fixes below, 12,000 more of 55,400 methods come back in one released game, and 2,500 more of
+  33,300 in another.
 - Il2Cpp: `finally` blocks come back as `finally` where the tool can show that it does the same.
 - A project with Addressables sets up its groups by itself when it is opened first.
 - The Universal Render Pipeline's own shaders come from its package instead of the copies in the game, and its renderer
@@ -92,6 +96,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 - Linux builds use Vulkan before OpenGL where recovered shaders need its depth direction and the game does not say otherwise.
 - The report warns of physics objects that newer Unity versions place differently when a script moves them in the frame they
   are made in.
+- Shaders from Direct3D 11 where two values share a register, without an error before: a geometry or hull program lost one of two
+  whole numbers, and tessellation passed the second value on as zero. Geometry programs that make lines or points were
+  written as if they made triangles.
+- Tessellation shaders from Direct3D 11 could crash the graphics driver when the editor runs on Vulkan.
 - Shaders from Direct3D 11 could draw wrong colours when the editor runs on Vulkan, as it can on Linux.
 - A shader that reads an array of constants with an offset (`_Array[i - 1]`) could read another constant without an error.
 - Arrays handed from one stage to the next (`float2 uv[5] : TEXCOORD0`) did not compile for Vulkan and OpenGL.
