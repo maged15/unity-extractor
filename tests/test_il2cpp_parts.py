@@ -1028,6 +1028,14 @@ class EmptyStructTests(unittest.TestCase):
         with self.assertRaisesRegex(Unknown, 'an empty struct used as a number'):
             w.whole(p, False)
 
+    def test_a_part_without_a_path_is_the_value(self):
+        unit = self._shapes()[1]
+        w, got = object.__new__(il.Writer), []
+        w.push = got.append
+        p = E('param', 0, 8, False, unit)
+        w.build(E('part', (p, ()), 8, False, unit))
+        self.assertEqual(got, [p])
+
 
 class PinnedArrayTests(unittest.TestCase):
     def _writer(self, elem, with_null=True, with_len=True):

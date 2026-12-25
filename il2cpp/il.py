@@ -1241,6 +1241,8 @@ class Writer:
             self.ldarg(a)
         elif op == 'text':
             self.op(0x72, struct.pack('<I', self.asm.user(a)))
+        elif op == 'part' and not a[1]:                                     # an empty struct has no parts: the value itself
+            self.push(a[0])
         elif op == 'part':
             rows = None if self.reach(a[1][-1][0]) else self.cover(*a[1][-1])
             if rows:                                                       # a hidden number made of open ones
