@@ -104,9 +104,9 @@ ignore rule like `*~` leaves these folders out.
 | Game | Unity | What was done | Result |
 |---|---|---|---|
 | **Large released game** (Mono, 166 scenes) | 2022.3 | Recovered, built again in Unity, every object compared with the shipped game | **98.5 %** of 2,387,157 scene objects and 98.8 % of 309,523 bundled objects identical |
-| **Small released game** (Il2Cpp) | 2020.3 | Recovered, opened and built in Unity 2022.3 | **97.1 %** of the 6,534 methods the project needs come back, all 29 shaders |
+| **Small released game** (Il2Cpp) | 2020.3 | Recovered, opened and built in Unity 2022.3 | **98.7 %** of the 6,534 methods the project needs come back, all 29 shaders |
 | **Small released game** (Mono) | 2019.4 | Recovered, opened and built in Unity 2022.3, compared | No errors or missing scripts. All shaders come back as code |
-| **Two more released games** (Il2Cpp) | 2022.3 | Recovered, not opened in Unity yet | **96.8 %** of the 49,956 and 96.5 % of the 24,410 methods the project needs. The first is obfuscated |
+| **Two larger released games** (Il2Cpp) | 2022.3 | Recovered, built again in Unity and started | **Not playable yet.** 98.3 % of the 40,408 and 98.2 % of the 21,026 methods the project needs. They build without errors and start; one stays on its loading screen, the other cannot load its save data. The first is obfuscated |
 | **Small released game** (Mono) | 2019.4 | Recovered, not opened in Unity yet | Complete, all 34 shaders as code, no reference that leads nowhere |
 | **Released game** (Il2Cpp) | 6000.3 | Recovered without its code | Scenes and assets come back, script values do not |
 | **Test game** made for this | 2022.3 | Recovered, built again, compared | Used for every change |
@@ -127,7 +127,9 @@ short time. The large game has not been built again since the last fixes. In det
 - **A small released Il2Cpp game** (Unity 2020.3, Universal Render Pipeline, Windows x64, Addressables) comes back as a whole
   project in 75 seconds: scenes, prefabs, sounds, all 29 of its shaders and its own code as C# source. It was opened and
   built in Unity 2022.3, not in the 2020.3 it was made with. With the original releases of its three open-source libraries, a
-  Linux build of it was played by a script beside the original for 43 seconds, and looked and played the same. **Longer play,
+  Linux build of it was played by a script beside the original for 43 seconds, and looked and played the same. Let Unity finish opening the
+  project before you build: it brings the game's older render settings up to date a moment later, and a build started by a script
+  before that shows menus but no 3D world. **Longer play,
   other menus, saving and multiplayer were not tried.**
 - **A small released Mono game** (Unity 2019.4, Built-in Render Pipeline, Linux x64) was recovered, opened and built in Unity
   2022.3 without errors or missing scripts, and compared object by object with the shipped game. Most differences come from the
@@ -164,16 +166,16 @@ Work in progress. This list is meant to be complete; the [issues](https://github
 - **Il2Cpp** code does not come back completely. The C# was turned into machine code; it is read back from there and from
   `global-metadata.dat`, for 64-bit x86 built by Clang or by Microsoft's compiler.
   - *How much comes back:* 98 % of the methods of the main assembly in a game converted for this test (Clang, Unity 2022.3). In
-    the small released game (Microsoft, Unity 2020.3), 6,346 of the 6,534 methods the project needs; the 188 others are all in
-    third-party libraries. Another 11,633 belong to Unity packages, which the project gets from Unity itself; of those 97.4 %
-    would come back. In two more released games (Clang and Microsoft, Unity 2022.3) 48,379 of 49,956 and 23,544 of 24,410
-    needed methods do, but neither project has been opened in Unity yet, and in both **some of the game's own methods are among
-    the lost**. Other games can do worse. A method that does not come back throws an exception that says why.
+    the small released game (Microsoft, Unity 2020.3), 6,450 of the 6,534 methods the project needs; the 84 others are all in
+    third-party libraries. Another 11,633 belong to Unity packages, which the project gets from Unity itself; of those 98.0 %
+    would come back. In two larger released games (Clang and Microsoft, Unity 2022.3) 39,725 of 40,408 and 20,649 of 21,026
+    needed methods do. Both projects build without errors in Unity, but **neither game can be played yet**, because some of the
+    game's own methods are among the lost: one of them makes the first save of the one game, another reads the save data of the other. Other games can do worse. A method that does not come back throws an exception that says why.
   - ***Wrong results:*** **a recovered method can run without an error and still give a wrong result**
     ([issue 26](https://github.com/maged15/unity-extractor/issues/26)). Such methods are searched for with random C# methods, made
     to be difficult, that are compiled with Il2Cpp, recovered and run next to the originals. New sets still show a fault now
-    and then. All that were found are fixed, but expect that some are left. In the six newest sets, 14,800 methods, 7,584 come back now
-    and 97 of those behave differently for some inputs. In 87 a whole number is divided by zero: Il2Cpp leaves C#'s check for that
+    and then. All that were found are fixed, but expect that some are left. In six sets run with version 0.2.0, 14,800 methods, 7,584 came
+    back and 97 of those behaved differently for some inputs. In 87 a whole number is divided by zero: Il2Cpp leaves C#'s check for that
     out of a build unless the project asks for it, so it cannot come back. The other 10 were looked at one by one and come from the
     build or from the test, such as a negative `float` turned into a `uint`, which C# leaves open. Il2Cpp
     also builds `checked` conversions to an unsigned or smaller type with the upper limit alone: `checked((uint)-1)` raises nothing in

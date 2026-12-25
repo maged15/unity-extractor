@@ -2,6 +2,7 @@ name: tests
 
 on:
   push:
+    branches: ['**']          # not for tags: their commit was tested on its branch, and few macOS runners are free
   pull_request:
 
 permissions:
