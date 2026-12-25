@@ -71,12 +71,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   name the field of its neighbour, and of several methods that share one piece of machine code one with the wrong argument
   types could be called (`==` of `TimeSpan` in place of `==` of `Type`). A variable that is only handed on by reference
   could lose what was written to it before an exception, and a loop in a `finally` block could lose its counter and never end.
+  A `finally` block that always throws could be left out with all it did, and a null reference was raised in its place.
 - Il2Cpp in Windows builds: delegates that share their constructor's code, and `finally` blocks that pass an exception on the
   way newer Unity versions do it, no longer cost the whole method. Loops that are entered at more than one place are read
   whatever their form.
 - Il2Cpp: writes to a part of a field, to fields that share their bytes and to the unused bytes between fields, structs that
   are copied in other pieces than their fields (`decimal`, `Guid`, `BigInteger`), and `async` methods whose awaiter is a
-  single hidden field come back. So does code that uses internals of another assembly that allows it.
+  single hidden field come back. So do large structs that are copied with one instruction, structs copied across the border of
+  two variables, conversions of `ulong` and `uint` to `float` and `double`, and code that uses internals of another assembly
+  that allows it.
 - Il2Cpp: an array element that is read and never used leaves only its range check behind, and the error of that check went
   past the `finally` or `catch` around it. A `finally` in a loop that is nothing but a `try` block ran once instead of on every
   round. A small method that the compiler copied into another file could be taken for a function of the runtime, and its call

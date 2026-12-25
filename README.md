@@ -106,7 +106,7 @@ ignore rule like `*~` leaves these folders out.
 | **Large released game** (Mono, 166 scenes) | 2022.3 | Recovered, built again in Unity, every object compared with the shipped game | **98.5 %** of 2,387,157 scene objects and 98.8 % of 309,523 bundled objects identical |
 | **Small released game** (Il2Cpp) | 2020.3 | Recovered, opened and built in Unity 2022.3 | **97.1 %** of the 6,534 methods the project needs come back, all 29 shaders |
 | **Small released game** (Mono) | 2019.4 | Recovered, opened and built in Unity 2022.3, compared | No errors or missing scripts. All shaders come back as code |
-| **Two more released games** (Il2Cpp) | 2022.3 | Recovered, not opened in Unity yet | **96.4 %** of the 49,956 and 96.4 % of the 24,410 methods the project needs. The first is obfuscated |
+| **Two more released games** (Il2Cpp) | 2022.3 | Recovered, not opened in Unity yet | **96.8 %** of the 49,956 and 96.5 % of the 24,410 methods the project needs. The first is obfuscated |
 | **Small released game** (Mono) | 2019.4 | Recovered, not opened in Unity yet | Complete, all 34 shaders as code, no reference that leads nowhere |
 | **Released game** (Il2Cpp) | 6000.3 | Recovered without its code | Scenes and assets come back, script values do not |
 | **Test game** made for this | 2022.3 | Recovered, built again, compared | Used for every change |
@@ -163,10 +163,10 @@ Work in progress. This list is meant to be complete; the [issues](https://github
 
 - **Il2Cpp** games are experimental. Their C# was turned into machine code; it is read back from there and from
   `global-metadata.dat`, for 64-bit x86 built by Clang or by Microsoft's compiler.
-  - *How much comes back:* 97 % of the methods of the main assembly in a game converted for this test (Clang, Unity 2022.3). In
+  - *How much comes back:* 98 % of the methods of the main assembly in a game converted for this test (Clang, Unity 2022.3). In
     the small released game (Microsoft, Unity 2020.3), 6,346 of the 6,534 methods the project needs; the 188 others are all in
     third-party libraries. Another 11,633 belong to Unity packages, which the project gets from Unity itself; of those 97.4 %
-    would come back. In two more released games (Clang and Microsoft, Unity 2022.3) 48,177 of 49,956 and 23,530 of 24,410
+    would come back. In two more released games (Clang and Microsoft, Unity 2022.3) 48,379 of 49,956 and 23,544 of 24,410
     needed methods do, but neither project has been opened in Unity yet, and in both **some of the game's own methods are among
     the lost**. Other games can do worse. A method that does not come back throws an exception that says why.
   - ***Wrong results:*** **a recovered method can run without an error and still give a wrong result**
