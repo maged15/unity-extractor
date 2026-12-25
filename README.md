@@ -175,7 +175,9 @@ Work in progress. This list is meant to be complete; the [issues](https://github
     and then. All that were found are fixed, but expect that some are left. In the six newest sets, 14,800 methods, 7,584 come back now
     and 97 of those behave differently for some inputs. In 87 a whole number is divided by zero: Il2Cpp leaves C#'s check for that
     out of a build unless the project asks for it, so it cannot come back. The other 10 were looked at one by one and come from the
-    build or from the test, such as a negative `float` turned into a `uint`, which C# leaves open. Version 0.1.0 got 828 of 2,414
+    build or from the test, such as a negative `float` turned into a `uint`, which C# leaves open. Il2Cpp
+    also builds `checked` conversions to an unsigned or smaller type with the upper limit alone: `checked((uint)-1)` raises nothing in
+    the game, and neither does what comes back. Version 0.1.0 got 828 of 2,414
     wrong, so don't use it for an Il2Cpp game any more. A [test of small cases](CONTRIBUTING.md#il2cpp-behaviour-test) finds none. In the
     converted game, some 9,800 recovered methods were run side by side with the originals and none gave a wrong value. **All of
     this was done with Linux builds.** What is read in another way in Windows builds could not be compared with originals
