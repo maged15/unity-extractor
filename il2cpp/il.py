@@ -1111,6 +1111,8 @@ class Writer:
         if self.s.reference(t):
             if e.op == 'cat':
                 raise Unknown('an object in two halves')
+            if isc(e) and e.a:
+                raise Unknown('a number where an object is expected')
             if e.t is not None and not e.t.byref and not isc(e) and (self.s.pointer(e.t) or self.s.simple(e.t)):
                 if not self.found_null(e):
                     raise Unknown('a number where an object is expected')
@@ -1148,7 +1150,7 @@ class Writer:
         whole = real(e.a[0]) if e.op == 'tr' and e.t is None else None
         if s and not f and whole is not None and whole.w == 64 and whole.op not in ('const', 'usage') and self.object(whole):
             e = whole                                                       # half of an object's address
-        if s and (e.op == 'text' or (w == 64 or e is whole) and not f and self.object(e)):
+        if s and (e.op == 'text' or not f and self.object(e)):
             if self.found_null(e):                                          # a register that was just found to be zero stands for the number
                 e = const(0, w)
             else:

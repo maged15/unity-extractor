@@ -69,6 +69,22 @@ leaves the generated C++ and a binary with symbols, to see that a case really co
 The original that runs is the C# source, not the Il2Cpp build. Where Il2Cpp itself behaves otherwise, a difference is not
 the tool's: it writes a NaN literal as the positive NaN, so a case takes NaN from its bits (`Int64BitsToDouble`).
 
+### Il2Cpp JIT test
+
+`tests/il2cpp_jit/run.py` compiles `Jit.cs` with a Unity editor's C# compiler into a temporary folder and has Unity's
+Mono JIT-compile every method of recovered DLLs without running any code. It finds IL that Mono refuses or crashes on,
+notes each crash and goes on behind it:
+
+    python tests/il2cpp_jit/run.py path/to/Managed
+    python tests/il2cpp_jit/run.py path/to/Managed Assembly-CSharp.dll Lib.dll
+    python tests/il2cpp_jit/run.py path/to/Managed --unity /path/to/Unity --jobs 4 --no-inline
+
+Without DLL names it checks every DLL in the folder that contains `"Not recovered from Il2Cpp"`, or all DLLs if none do.
+The editor is searched in the usual places; `--unity` or `UNITY_EDITOR` names one. `--no-inline` passes `-O=-inline` to
+Mono. A `MissingMethodException` that names `<unknown assembly>` is Unity's internal calls, which do not exist outside
+Unity; these are counted apart and are not failures, and neither are methods that were not recovered. The script exits with 0 when nothing failed, 1 when any method was
+refused or crashed, and 2 on a setup error.
+
 ## Rules of this project
 
 - **Nothing is guessed.** What is not understood is reported, never filled in with a likely value.
