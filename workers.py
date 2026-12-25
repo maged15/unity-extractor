@@ -7,7 +7,7 @@ the game's files and objects are only named. The workers stay, and read the plan
 import atexit, contextlib, multiprocessing, os, pickle, shutil, sys, tempfile, traceback
 from pathlib import Path
 
-import broken
+import broken, memory
 
 R = None                    # the planned recovery, in a worker
 READ = None                 # the plan file it was read from
@@ -64,12 +64,12 @@ def current(plan):
     if WRONG:
         raise RuntimeError(f'a worker could not open the game: {WRONG}')
     if plan != READ and plan is not None:
+        b, w = R.b, R.w
+        vars(R).clear()                                 # before the new plan is read: two of them may not fit into memory
+        R.b, R.w = b, w
         with open(plan, 'rb') as f:
             state, seen = Known(R, f).load()
-        kept = R.b, R.w
-        vars(R).clear()
         vars(R).update(state)
-        R.b, R.w = kept
         R.ready()
         broken.bad.update(seen)
         READ = plan
@@ -84,10 +84,16 @@ def call(job):
 class Workers:
     """The processes of one recovery."""
     def __init__(self, r):
-        self.r, self.pool, self.folder, self.number = r, None, None, 0
+        self.r, self.pool, self.folder, self.number, self.fit = r, None, None, 0, None
 
     def alone(self):
-        return self.r.a.jobs < 2 or not (FORK or FRESH) and self.r.size < SMALL
+        if self.r.a.jobs < 2 or not (FORK or FRESH) and self.r.size < SMALL:
+            return True
+        if not FORK and self.fit is None:
+            self.fit, need = memory.fitting(self.r.a.jobs)
+            if self.fit < self.r.a.jobs:
+                self.r.log(f'{self.fit} of {self.r.a.jobs} processes at once: each needs about {need / (1 << 30):.1f} GB of memory')
+        return not FORK and self.fit < 2
 
     def fresh(self):
         """The pool of fresh workers and the plan they are to use."""
@@ -96,7 +102,7 @@ class Workers:
             self.folder = self.folder or Path(tempfile.mkdtemp(prefix='recover-plan-'))
             atexit.register(self.close)
             opened = pickle.dumps((type(r), {k: getattr(r, k) for k in r.OPENED}), 5)
-            self.pool = multiprocessing.get_context('spawn').Pool(r.a.jobs, start, (opened,), maxtasksperchild=200)
+            self.pool = multiprocessing.get_context('spawn').Pool(self.fit, start, (opened,), maxtasksperchild=200)
         self.number += 1
         plan = self.folder / f'{self.number}.plan'
         with open(plan, 'wb') as f:

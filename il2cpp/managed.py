@@ -7,7 +7,8 @@ import collections, json, multiprocessing, os, re, sys, time, traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import assembly, il, program  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parent.parent))
+import assembly, il, memory, program  # noqa: E402
 from metadata import READS  # noqa: E402, F401
 
 ENGINE = re.compile(r'(UnityEngine(\..*Module|\.SharedInternals.*)?|mscorlib|netstandard|System(\..*)?|Mono\..*|Microsoft\.Win32\..*|I18N.*|WindowsBase|Accessibility)$')
@@ -101,7 +102,10 @@ def rebuild(metadata, library, out, jobs=4, log=print, only=None):
             recovery.prepare()                                        # once, for all workers to share
             pool = multiprocessing.get_context('fork').Pool(jobs, maxtasksperchild=8)
         elif fresh or len(p.m.methods) > 20000:                       # below that, one process is done before fresh ones have read the code
-            pool = multiprocessing.get_context('spawn').Pool(min(jobs, len(todo)), start, (metadata, library, out), maxtasksperchild=30)
+            fit, need = memory.fitting(jobs, 2)                       # more than now, as the machine code is not taken apart yet
+            if fit < jobs:
+                log(f'Il2Cpp: {fit} of {jobs} processes at once: each needs about {need / (1 << 30):.1f} GB of memory')
+            pool = multiprocessing.get_context('spawn').Pool(min(fit, len(todo)), start, (metadata, library, out), maxtasksperchild=30)
     try:
         for name, got, problem in pool.imap_unordered(write, todo) if pool else map(write, todo):
             if problem:

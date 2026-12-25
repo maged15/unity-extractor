@@ -29,5 +29,24 @@ class Fresh(unittest.TestCase):
             self.assertEqual([k for k in got['alone'] if got['alone'][k] != got['fresh'][k]], [])
 
 
+
+class Memory(unittest.TestCase):
+    def test_only_as_many_processes_as_fit(self):
+        sys.path[:0] = [str(HERE)]
+        import memory
+        gb = 1 << 30
+        self.assertEqual(memory.fitting(4, now=lambda: (20 * gb, 4 * gb)), (4, 4 * gb))
+        self.assertEqual(memory.fitting(4, now=lambda: (12 * gb, 4 * gb)), (2, 4 * gb))
+        self.assertEqual(memory.fitting(4, now=lambda: (3 * gb, 4 * gb))[0], 1)
+        self.assertEqual(memory.fitting(4, 2, now=lambda: (12 * gb, 2 * gb))[0], 2)
+
+    def test_this_system_says_what_is_free(self):
+        import memory
+        free, own = {'nt': memory.windows}.get(os.name, memory.mac if sys.platform == 'darwin' else memory.linux)()
+        self.assertGreater(free, 50 << 20)
+        self.assertGreater(own, 2 << 20)
+        self.assertLess(own, 8 << 30)
+
+
 if __name__ == '__main__':
     unittest.main()
