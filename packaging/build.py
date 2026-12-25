@@ -8,7 +8,7 @@ Needs git, the .NET SDK, Rust (cargo) and CMake with a C++ compiler to build wit
 fixed version in pins.json, requirements.lock or d3dasm.lock and is checked against its hash. TypeTreeGeneratorAPI is
 built here because its published library holds GPL code and code that Unity allows nobody to pass on; fmod_toolkit
 holds the FMOD library and is left out."""
-import argparse, hashlib, json, os, re, shutil, subprocess, sys, tarfile, urllib.request, xml.etree.ElementTree as ET, zipfile
+import argparse, hashlib, json, os, re, shutil, subprocess, sys, tarfile, time, urllib.error, urllib.request, xml.etree.ElementTree as ET, zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -43,8 +43,16 @@ def fetch(cache, url, digest):
     path = cache / (digest[:24] + '-' + url.rsplit('/', 1)[-1])
     if not path.exists():
         print('downloading', url, flush=True)
-        with urllib.request.urlopen(url, timeout=120) as r:
-            data = r.read()
+        for wait in (5, 20, 60, 120, None):             # a server that is busy for a moment
+            try:
+                with urllib.request.urlopen(url, timeout=120) as r:
+                    data = r.read()
+                break
+            except OSError as e:
+                if wait is None or isinstance(e, urllib.error.HTTPError) and e.code < 500 and e.code != 429:
+                    raise
+                print(f'  {e}: once more in {wait} s', flush=True)
+                time.sleep(wait)
         if hashlib.sha256(data).hexdigest() != digest:
             raise SystemExit(f'{url}: the sha256 is not the expected one')
         path.write_bytes(data)
