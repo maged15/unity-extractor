@@ -3518,6 +3518,8 @@ class Lifter:
             for o, n, path, x in self.s.leaves(t):
                 try:
                     v = self.read_leaf(self.stack_load, off + o, n, x)
+                except mc.Halves:                                   # not a missing value: the next pass joins its halves
+                    raise
                 except Unknown:
                     continue
                 if v.op != 'undef' and not (v.op == 'cat' and any(real(q).op == 'undef' for q in v.a)) and not self.leftover(v, x):

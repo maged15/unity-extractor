@@ -9,7 +9,7 @@ for p in (ROOT, ROOT / 'il2cpp', HERE):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
-import assembly, guards, il, lift, package_table, package_versions, x64  # noqa: E401,E402
+import assembly, guards, il, lift, machine, package_table, package_versions, x64  # noqa: E401,E402
 from machine import Block, E, const, fconst, join, tr, zx  # noqa: E402
 from program import Type, prim  # noqa: E402
 from shapes import BYTES, Shapes, Unknown  # noqa: E402
@@ -1413,6 +1413,24 @@ class SpillVarTests(unittest.TestCase):
         x.leave_home = lambda o: x.homes.pop(o, None)
         x.spill(0x20, inst)
         self.assertEqual(x.homes.get(0x20), inst)
+
+    def test_two_halves_of_a_double_are_reported_and_what_is_unknown_is_left_out(self):
+        x, _, _ = self._lifter()
+        double = prim('double')
+        x.s.struct, x.s.empty, x.s.reference = (lambda t: False), (lambda t: False), (lambda t: False)
+        x.s.leaves = lambda t: [(0, 8, (), double)]
+        x.natural = lambda t: (64, True)
+        x.leftover = lambda v, t: False
+        low, high = E('param', 0, 32), E('param', 1, 32)
+        x.stack_load = lambda off, n: E('cat', (low, high), 64)
+        with self.assertRaises(machine.Halves):                              # the next pass joins them; a 0 in their place would be wrong
+            x.spill(0x20, double)
+
+        def unknown(off, n):
+            raise lift.Unknown('nothing there')
+        x.stack_load = unknown
+        x.spill(0x20, double)
+        self.assertEqual(x.b.stmts, [])
 
 
 class ProvenRaiseTests(unittest.TestCase):

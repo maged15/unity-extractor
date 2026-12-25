@@ -580,6 +580,10 @@ class Finals:
             if a.i and (a.b, a.i) not in halves:
                 for i in sorted(cuts[a.b.index], reverse=True):
                     halves[a.b, i] = self.split(a.b, i)
+        inner = [u for u in x.trys if u is t or u.begin in t.body]
+        for q in halves.values():                                           # it comes after the finally block, even if the code before it in
+            for u in inner:                                                 # the same block is part of the try block
+                u.body.discard(q)
         merged = {}
         for c, ends in ways:
             a = ends[0]

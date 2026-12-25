@@ -25,6 +25,7 @@ public static class T
     public static long wide;
     public static double number;
     public static float single;
+    public static string text;
     static string[] names = { "a", "b", "c" };
 
     static float Nan(int k) { return BitConverter.ToSingle(BitConverter.GetBytes(0x7fc00000 | (k & 0x3fffff) | (k & 1) << 31), 0); }
@@ -61,5 +62,31 @@ public static class T
         IBox b = sm;
         b.Inc(k);
         wide = b.Val() * 100L + sm.Val() * 10L + w.Val();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)] static void Fail(int k, int n) { if (k == n) throw new ArgumentException(); text += n; }
+    [MethodImpl(MethodImplOptions.NoInlining)] static void Log(string s) { text += s + ";"; }
+
+    // A double that the build keeps as two halves on the stack, and that is then used through its address.
+    public static void M0025(int k)
+    {
+        double d = 1.25; float f = 0.5f; int n = 1; text = "";
+        d += f;
+        try { Fail(k, 1); Log("in" + names[0] + "," + names[1]); d += 0.25; } finally { Log("f" + n); }
+        Log("d" + d);
+    }
+
+    static double Half(int k)
+    {
+        double d = 2.5; int n = 1;
+        try { Fail(k, 1); d *= 0.5; } finally { Log("f" + n); }
+        Log("d" + d);
+        return d;
+    }
+
+    public static void M0026(int k)
+    {
+        text = "";
+        try { Log("v" + Half(k)); } finally { Log("z"); }
     }
 }
