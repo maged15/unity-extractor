@@ -93,7 +93,7 @@ ignore rule like `*~` leaves these folders out.
 
 | | Works | Not yet |
 |---|---|---|
-| **Game folders** | Windows and Linux, also builds packed into one `data.unity3d`. macOS is written for but untested | Android, web and console builds |
+| **Game folders** | Windows and Linux, also builds packed into one `data.unity3d`. Those from macOS are untested | Android, web and console builds |
 | **Unity versions** | 2022.3, which most of the work was done with. 2019.4 and 2020.3 with one game each. 2023.2 with one game, not opened in Unity yet | 6000.6: only some scenes came back. Other versions are untried |
 | **Code** | Mono. Il2Cpp for 64-bit x86, experimental | Il2Cpp for ARM |
 | **Shaders** | Direct3D 11, Direct3D 12, Vulkan, Metal, OpenGL, OpenGL ES | Some features of shader model 6, listed [below](#not-there-yet). DXIL was tested with shaders made for it, not yet with a game that ships it |
@@ -176,7 +176,7 @@ Work in progress. This list is meant to be complete; the [issues](https://github
     and 97 of those behave differently for some inputs. In 87 a whole number is divided by zero: Il2Cpp leaves C#'s check for that
     out of a build unless the project asks for it, so it cannot come back. The other 10 were looked at one by one and come from the
     build or from the test, such as a negative `float` turned into a `uint`, which C# leaves open. Version 0.1.0 got 828 of 2,414
-    wrong, so for an Il2Cpp game use the code on `main` until the next release. A [test of small cases](CONTRIBUTING.md#il2cpp-behaviour-test) finds none. In the
+    wrong, so don't use it for an Il2Cpp game any more. A [test of small cases](CONTRIBUTING.md#il2cpp-behaviour-test) finds none. In the
     converted game, some 9,800 recovered methods were run side by side with the originals and none gave a wrong value. **All of
     this was done with Linux builds.** What is read in another way in Windows builds could not be compared with originals
   - *What looks different:* a `finally` block, also the hidden one of `using`, `foreach` and `lock`, comes back as `finally` where
