@@ -26,16 +26,21 @@ namespace UnityExtractor
     /// from the command line has to call Run before. Tools > Recovered project does it again.</summary>
     public static class AddressablesSetup
     {
+        const string Unfinished = "AddressableAssets.unfinished";      // there while it runs: an editor that is closed on the way starts over
+
+        static bool Needed => !AddressableAssetSettingsDefaultObject.SettingsExists || File.Exists(Unfinished);
+
         [InitializeOnLoadMethod]
         static void Once()
         {
-            if (!AddressableAssetSettingsDefaultObject.SettingsExists)
-                EditorApplication.delayCall += () => { if (!AddressableAssetSettingsDefaultObject.SettingsExists) Run(); };
+            if (Needed)
+                EditorApplication.delayCall += () => { if (Needed) Run(); };
         }
 
         [MenuItem("Tools/Recovered project/Set up Addressables")]
         public static void Run()
         {
+            File.WriteAllText(Unfinished, "");
             AddressableAssetSettings settings = AddressableAssetSettingsDefaultObject.GetSettings(true);
             settings.BuildAddressablesWithPlayerBuild = AddressableAssetSettings.PlayerBuildOption.BuildWithPlayer;
             int added = 0, missing = 0;
@@ -64,6 +69,7 @@ namespace UnityExtractor
             }
             settings.SetDirty(AddressableAssetSettings.ModificationEvent.BatchModification, null, true, true);
             AssetDatabase.SaveAssets();
+            File.Delete(Unfinished);
             Debug.Log($"[AddressablesSetup] {added} entries, {missing} missing");
         }
     }

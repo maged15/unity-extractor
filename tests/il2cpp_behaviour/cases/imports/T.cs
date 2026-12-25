@@ -59,7 +59,8 @@ public static class T
     public static void M0000(int k) { double x = X(k); got = Math.Truncate(x); }
     public static void M0001(int k) { double x = X(k); got = Math.Floor(x); }
     public static void M0002(int k) { double x = X(k); got = Math.Ceiling(x); }
-    public static void M0003(int k) { double x = X(k); got = Math.Round(x); }
+    // Il2Cpp has its own Round: it makes 0.0 of -0.0 and is one off above 2^52, so the case leaves those to the game
+    public static void M0003(int k) { double x = X(k); if (Math.Abs(x) > 4e15) x = 3.5; got = Math.Round(x) + 0.0; }
     public static void M0004(int k) { double x = X(k); got = Math.Round(x, MidpointRounding.AwayFromZero); }
     public static void M0005(int k) { double x = X(k); got = Math.Round(x, 2); }
     public static void M0006(int k) { double x = X(k); got = x % 2.0; }

@@ -1,6 +1,7 @@
 """Try blocks: what a library notes down about exceptions, and which pieces of a method's code they guard."""
 import bisect, re, struct
 
+from roles import LOW
 from shapes import Unknown
 
 CATCH = '__cxa_begin_catch'
@@ -230,6 +231,11 @@ class Microsoft(Guard):
         return next(j for j in range(first, i + 1) if self.chain(code[j][0]) == c)
 
 
+def whole(place):
+    """A register by its full name, whatever part of it is meant; memory without its size."""
+    return LOW.get(place, re.sub(r'^\w+ ptr ', '', place))
+
+
 class Itanium(Guard):
     """Every call that may raise something is listed with the place where its exceptions arrive."""
     def __init__(self, l, runner, a, table):
@@ -264,7 +270,7 @@ class Itanium(Guard):
         """Follow every landing place to where C++ takes the exception; those that meet belong to one try block."""
         homes = {}
         for place in dict.fromkeys(p for _, p, catches in self.rows if p and catches):
-            pc, held, seen = place, {'edx', 'rdx'}, set()
+            pc, held, seen = place, {'rdx'}, set()                          # where the number of the kind of exception is
             while True:
                 if pc not in at or pc in seen:
                     raise Unknown('a landing place of another shape')
@@ -272,12 +278,12 @@ class Itanium(Guard):
                 i = at[pc]
                 _, size, op, args = code[i]
                 a = args.split(', ') if args else []
-                if op == 'mov' and a[1] in held:
-                    held.add(a[0])
+                if op == 'mov':
+                    held = held | {whole(a[0])} if whole(a[1]) in held else held - {whole(a[0])}
                 elif op == 'jmp' and args.startswith('0x'):
                     pc = int(args, 16)
                     continue
-                elif op == 'cmp' and a[0].replace('dword ptr ', '') in {h.replace('dword ptr ', '') for h in held}:
+                elif op == 'cmp' and whole(a[0]) in held:
                     j = i + 1
                     while code[j][2] in ('mov', 'lea', 'nop'):
                         j += 1

@@ -7,6 +7,7 @@ learns about them is handed to the next, until nothing changes. Whatever has no 
 """
 import bisect, collections, copy, functools, re, struct, sys, time
 
+import cxx
 import guards
 import machine as mc
 import roles
@@ -268,6 +269,13 @@ class Runtime:
             return self.maths[a]
         if self.reports(a):
             return self.reports(a)
+        return self.linked.get(a) or self.imported(a)
+
+    @functools.cached_property
+    def linked(self):
+        return cxx.find(self.p.l, self.dis, self.imported)
+
+    def imported(self, a):
         c = next((c for c in self.dis(self.p.l.bytes(a, 24), a) if c[2] not in ('endbr64', 'bnd')), None) if self.p.l.inside(a) else None
         m = re.search(r'\[rip ([+-]) (0x[0-9a-f]+)\]', c[3]) if c and c[2].split(' ')[-1] == 'jmp' else None
         return self.p.l.imports.get(c[0] + c[1] + (1 if m[1] == '+' else -1) * int(m[2], 16)) if m else None

@@ -167,8 +167,8 @@ Work in progress. This list is meant to be complete; the [issues](https://github
     21 of those were wrong for some inputs. Version 0.1.0 gets 828 of 2,414 wrong, so for an Il2Cpp game use the code on
     `main` until the next release. A [test of small cases](CONTRIBUTING.md#il2cpp-behaviour-test) finds none any more. In the
     converted game, some 9,800 recovered methods were run side by side with the originals and none gave a wrong value.
-  - *What looks different:* a `finally` block, also the hidden one of `using` and many `foreach` loops, comes back as a `catch`
-    that does the same and throws the error on. Generic methods that nothing in the game used are not in a build at all; the
+  - *What looks different:* a `finally` block, also the hidden one of `using`, `foreach` and `lock`, comes back as `finally` where
+    the tool can show that it does the same, and elsewhere as a `catch` that runs the same code and throws the error on. Generic methods that nothing in the game used are not in a build at all; the
     report names them.
 - **Which prefab a variant was made from** is not in a build. It is judged from names and shared objects, so the recovered
   project builds the same objects, but can be arranged differently from the developers' own. Copies whose components or
@@ -200,6 +200,8 @@ Work in progress. This list is meant to be complete; the [issues](https://github
     code, Unity's own shadow bias, point light shadows, fog and depth texture comparisons are put right for the others, and a
     shader with another depth use stops there with an error that says so. Shaders from Direct3D 11, Vulkan or Metal are not
     rewritten for OpenGL; the report names those that can look different there
+  - *Universal Render Pipeline:* its own shaders come from the installed package. A game's own shaders written for version 10 or
+    older of it can lose their shadows in newer versions, which pass them on differently
   - *Does not compile:* a shader from OpenGL code that writes `SV_DepthGreaterEqual` or `SV_DepthLessEqual`
   - *How it was tested:* recovered shaders were drawn beside their originals on Vulkan and OpenGL, with small test shaders on
     one NVIDIA card. Nothing was drawn on Direct3D itself, where only the instructions were compared, nor on Metal or OpenGL ES
@@ -223,8 +225,9 @@ There is a second mode, for a project you already have:
     python unity_extractor.py update "<old game>" "<new game>" "<project>" "<work folder>"
 
 It brings a recovered project up to a newer build of the game and keeps what you changed in it. Everything is staged and
-checked first; the project is touched only when you add `--apply <backup folder>`, and every file it replaces or takes out
-is kept there.
+checked first; the project is touched only when you add `--apply <backup folder>`. Every file it replaces or takes out is kept
+there, and if something goes wrong on the way, the project is put back as it was. If a link would lead nowhere, nothing is
+installed and the command ends with exit code 3.
 
 - **A project made by this tool** gets a three-way merge: both builds are recovered, and the difference between them is
   brought into your project. Files only one side changed are taken from that side. Scenes, prefabs and assets both sides
@@ -236,6 +239,8 @@ is kept there.
 A third mode exports chosen assets with everything they need:
 
     python unity_extractor.py package "<project>" tank.unitypackage "Assets/Prefab/T72.prefab"
+
+Scripts bring the scripts and libraries they need along, found by name, so a few more than needed can be among them.
 
 ## Run from source
 

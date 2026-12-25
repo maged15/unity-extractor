@@ -4,6 +4,8 @@ from types import SimpleNamespace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'il2cpp'))
+import cxx  # noqa: E402
+import guards  # noqa: E402
 import lift  # noqa: E402
 import machine  # noqa: E402
 import roles  # noqa: E402
@@ -202,6 +204,68 @@ class Arm(unittest.TestCase):
         r.code, r.thunk, r.role, r.at = lambda a: rows, lambda a: a, {}, {}
         roles.votes(r)
         self.assertEqual(r.role, {HELPER: 'metadata'})
+
+
+@unittest.skipUnless(DIS, 'no disassembler')
+class BuiltIn(unittest.TestCase):
+    """The C++ library inside the game: its functions are told by what they give to the unwinder and by GNU's mark."""
+    BEGIN, END, AGAIN, THROW, FILL, ROOM, METHOD = (0x20000 + 0x100 * i for i in range(7))
+    RAISE, RESUME, DELETE = 0x60000, 0x60010, 0x60020
+
+    def library(self, change=None, names=None):
+        mark = lambda v: lambda at: b'\x48\xba' + struct.pack('<Q', v)              # movabs rdx
+        near, new = -cxx.MARK & (1 << 64) - 1, cxx.MARK
+        eight = lambda at: b'\xbf\x08\0\0\0'                                       # mov edi, 8
+        parts = {self.BEGIN: [mark(near), ret], self.END: [mark(near), call(self.DELETE), ret],
+                 self.AGAIN: [mark(near), call(self.RESUME), move(RDI, RBX), call(self.BEGIN), ret],
+                 self.FILL: [mark(new), ret], self.THROW: [call(self.FILL), call(self.RAISE), call(self.BEGIN), ret], self.ROOM: [ret],
+                 self.METHOD: [eight, call(self.ROOM), move(RDI, RAX), clear(RDX), call(self.THROW), ret]}
+        parts.update(change(self, mark, near, new) if change else {})
+        code = {a: assemble(a, rows) for a, rows in parts.items()}
+        whole = bytearray(0x800)
+        for a, b in code.items():
+            whole[a - 0x20000:a - 0x20000 + len(b)] = b
+        around = lambda a: next(((x, x + len(b), None) for x, b in code.items() if x <= a < x + len(b)), None)
+        known = {self.RAISE: '_Unwind_RaiseException', self.RESUME: '_Unwind_Resume_or_Rethrow', self.DELETE: '_Unwind_DeleteException'}
+        l = SimpleNamespace(frames=SimpleNamespace(around=around), imports=known if names is None else names, segments=[(0x20000, len(whole), 0, True)],
+                            bytes=lambda a, n: bytes(whole[a - 0x20000:a - 0x20000 + n]))
+        return cxx.find(l, DIS, known.get)
+
+    def test_each_is_found(self):
+        self.assertEqual(self.library(), {self.BEGIN: '__cxa_begin_catch', self.END: '__cxa_end_catch', self.AGAIN: '__cxa_rethrow',
+                                          self.THROW: '__cxa_throw', self.ROOM: '__cxa_allocate_exception'})
+
+    def test_what_does_not_fit_gets_no_name(self):
+        two = lambda s, mark, near, new: {s.ROOM: [mark(near), call(s.DELETE), ret]}                 # a second one that ends a catch
+        self.assertEqual(self.library(two), {})
+        other = lambda s, mark, near, new: {s.AGAIN: [mark(near), call(s.RESUME), call(s.ROOM), ret]}     # it goes on with something without the mark
+        self.assertEqual(self.library(other), {})
+        self.assertEqual(self.library(names={1: '__cxa_begin_catch'}), {})                       # another library's: those have names
+
+
+@unittest.skipUnless(DIS, 'no disassembler')
+class Landing(unittest.TestCase):
+    """The way from where an exception arrives to where C++ takes it."""
+    def arrive(self, *rows):
+        lines, at = [], 0x1000
+        for op, args in rows:
+            lines.append((at, 4, op, args))
+            at += 4
+        g = guards.Itanium.__new__(guards.Itanium)
+        g.tries, g.rows, g.decided, g.refused, g.landing = [], [(0x1000, 0x1000, True)], {}, [], {}
+        g.name = {0x20: guards.CATCH}.get
+        g.arrive(lines, {x[0]: i for i, x in enumerate(lines)})
+        return g.tries[0].low
+
+    def test_part_of_a_register(self):
+        rest = [('jne', '0x9000'), ('mov', 'rdi, r15'), ('call', '0x20')]
+        self.assertEqual(self.arrive(('mov', 'r13, rdx'), ('mov', 'r15, rax'), ('cmp', 'r13d, 1'), *rest), 0x1014)
+        self.assertEqual(self.arrive(('mov', 'rcx, rdx'), ('mov', 'qword ptr [rsp + 8], rcx'), ('cmp', 'dword ptr [rsp + 8], 1'), *rest), 0x1014)
+
+    def test_a_register_with_something_else_by_now(self):
+        rest = [('cmp', 'ecx, 1'), ('jne', '0x9000'), ('call', '0x20')]
+        with self.assertRaises(guards.Unknown):
+            self.arrive(('mov', 'rcx, rdx'), ('mov', 'rcx, rbx'), *rest)
 
 
 if __name__ == '__main__':

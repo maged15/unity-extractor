@@ -26,6 +26,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   numbers. The library [dxil-spirv](https://github.com/HansKristian-Work/dxil-spirv) reads them; the downloads bring it.
 - Reduced precision (`min16float`, `min16int` and the like) is kept in shaders from Direct3D 11.
 - Shaders of games made with Unity 2019.4, compute shaders included.
+- Il2Cpp: arrays with more than one dimension, the exception functions of a C++ library that a Linux game has built in (they
+  have no names there), and loops that the compiler gave two entrances. Together with helper functions that are now told apart
+  by what they do, 1,900 more methods came back in one released game before the last of these was added.
+- Il2Cpp: `finally` blocks come back as `finally` where the tool can show that it does the same.
+- A project with Addressables sets up its groups by itself when it is opened first.
+- The Universal Render Pipeline's own shaders come from its package instead of the copies in the game, and its renderer
+  settings are brought into the form of the installed version. Shadows were missing without that.
+- Original releases of libraries bring along the native plugins that the game's own build has none of. `--skip-plugins` keeps
+  any out, by file or bundle name, wherever they come from.
+- The package mode takes the code along that a script needs: other scripts, their assembly definitions and libraries. Assemblies
+  that come from Unity packages are named.
 - The report and the shader file name shaders that other graphics APIs draw differently or upside down, or that lost reduced
   precision or sampler states. The report says when a program is Metal tessellation.
 
@@ -36,6 +47,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   `catch` block, a struct taken for its first field, a property that gives only part of a number read as the whole number, and
   `ref` and `out` variables that lost what was written before an exception. Some library methods that came back before are
   refused for it.
+- **Update mode:** a work folder used for another build before could bring that older build into the project. Every kept step
+  now knows what it was made from, and is done again when the game, the project, the tool or an option is another.
+- **Update mode:** files that something in your project still needs through other files were taken out.
+- **Update mode:** when something fails while a project is changed, every file is put back. The editing in place also works on
+  Windows and with a project that has no scenes in its build settings yet, where it stopped halfway.
+- **Update mode:** code that both sides added at one place could be put in twice and not compile, an explicit `null` in a JSON
+  file was dropped, and a comparison that found broken links was shown as ready.
+- Il2Cpp: a clean-up loop without an end made the tool hang, `0.0` and `-0.0` counted as the same when copies of code were
+  compared, and a helper could be taken for another one where two ways through a method meet.
+- A few large methods took minutes to read, and now take seconds.
+- Shaders from Direct3D 12: a matrix or array read at a computed place could give another value, and gaps that a constant
+  buffer has on purpose were closed when Unity compiled the shader with DXC.
+- A shader with the largest number a `float` can hold stopped the recovery of that shader.
 - A shader with a version for another graphics API only got an empty stand-in for it, which Unity then drew with. Of the
   post-processing package that was colour grading and vignette.
 - Linux builds use Vulkan before OpenGL where recovered shaders need its depth direction and the game does not say otherwise.
