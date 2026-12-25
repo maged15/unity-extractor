@@ -302,9 +302,10 @@ def written_by_packages(project):
 
 
 def native_files(data, skip):
-    """The native plugins of the game that the project gets."""
+    """The native plugins of the game that the project gets: not the library of Burst, which every build makes anew and refuses to write twice."""
     plugins = data / 'Plugins'
-    return [f for f in sorted(plugins.rglob('*')) if f.is_file() and f.name != 'lib_burst_generated.dll' and f.name.lower() not in skip] if plugins.exists() else []
+    return [f for f in sorted(plugins.rglob('*')) if f.is_file() and f.name.lower() not in skip
+            and not any(x.split('.')[0] == 'lib_burst_generated' for x in f.relative_to(plugins).parts)] if plugins.exists() else []
 
 
 def loose(r):

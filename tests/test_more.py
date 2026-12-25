@@ -4,7 +4,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / 'shader_rebuild'), str(ROOT / 'il2cpp')]
-import animation_clips, broken, project_text, recover, restore_burst, smolv, unpack  # noqa: E401,E402
+import animation_clips, broken, game_settings, project_text, recover, restore_burst, smolv, unpack  # noqa: E401,E402
 import assembly  # noqa: E402
 import UnityPy  # noqa: E402
 import compare_player_data as cpd  # noqa: E402
@@ -188,6 +188,17 @@ class CompressedNumbers(unittest.TestCase):
         for n, size in (0, 1), (0x7f, 1), (0x80, 2), (0x3fff, 2), (0x4000, 4), (0x1fffffff, 4):
             b = assembly.packed(n)
             self.assertEqual((len(b), assembly.unpack(b, 0)), (size, (n, size)), hex(n))
+
+
+class NativeFilesTest(unittest.TestCase):
+    def test_the_library_of_burst_stays_out_on_every_system(self):
+        with tempfile.TemporaryDirectory() as d:
+            for f in ('libgame.so', 'lib_burst_generated.so', 'x86_64/game.dll', 'x86_64/lib_burst_generated.dll', 'x86_64/lib_burst_generated.txt',
+                      'lib_burst_generated.bundle/Contents/MacOS/lib_burst_generated', 'left.dll'):
+                p = Path(d) / 'Plugins' / f
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b'x')
+            self.assertEqual({f.name for f in game_settings.native_files(Path(d), {'left.dll'})}, {'libgame.so', 'game.dll'})
 
 
 if __name__ == '__main__':
