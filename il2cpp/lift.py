@@ -696,7 +696,7 @@ class Lifter:
         self.graph()
         self.hints, self.banned, self.moved, self.wanted = {}, set(), set(), set()
         self.revised, self.counters = set(), set()
-        self.late = time.monotonic() + 30 + sum(len(b.code) for b in self.blocks) / 100
+        self.late = time.process_time() + 60 + sum(len(b.code) for b in self.blocks) / 100
         again = copies = opened = pairs = 0
         most = max(24, len(self.blocks) // 12)
         while again < 16:
@@ -960,7 +960,7 @@ class Lifter:
             b.term = None
             if b.kind:
                 self.special(b)
-            if time.monotonic() > self.late:
+            if time.process_time() > self.late:
                 raise TooLong('a method that takes too long to work out')
             for i, insn in enumerate(b.code):
                 self.insn, self.step_no = insn, i
@@ -1774,7 +1774,7 @@ class Lifter:
             b = next((x for x in (meets(v) for _, v in rows) if x is not None), None)
             if b is None or depth > 6 or b.index not in self.reached:
                 return
-            if time.monotonic() > self.late:                               # each round makes new values, so `done` does not end it where many ways meet
+            if time.process_time() > self.late:                               # each round makes new values, so `done` does not end it where many ways meet
                 raise TooLong('a method that takes too long to work out')
             key = b.index, self.s.regular(t), tuple(id(real(v)) for _, v in rows)
             if key in done:
