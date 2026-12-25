@@ -488,6 +488,9 @@ class X64(Lifter):
                 left.remove(t)
                 wanted = {b for b, c in chains.items() if c and t in c} | {u.begin for u in self.trys if u.up is t}
                 t.first, t.body = guards.region(t, wanted, start, blocks, chains, self.trys)
+                ahead = self.ahead_of(t, blocks)
+                if ahead is not None and start is t.first:
+                    start = ahead
                 t.begin, t.hand = Block(t.first.at), Block(t.first.at)
                 t.begin.kind, t.hand.kind = ('try', t), ('hand', t)
                 t.begin.end = t.hand.end = ('kind',)
@@ -685,6 +688,34 @@ class X64(Lifter):
                 self.quiet.add(b.index)
         if len(self.blocks) > 1500:
             raise Unknown('a method of extraordinary size')
+
+    def ahead_of(self, t, blocks):
+        """The start of a try block's first block that cannot raise anything, as a block of its own before it: what it
+        sets is there whatever happens inside."""
+        b = t.first
+        if b.kind or b.part or any(b in q.next for q in t.body):
+            return None
+        n, fixed = 0, set()                                               # fixed: registers with an address in the library itself
+        for n, c in enumerate(b.code):
+            rows, m = operands(c[3]), re.search(r'\[([^]]*)\]', c[3])
+            if c[2] in ('call', 'jmp', 'push', 'pop', 'cmp', 'test', 'div', 'idiv', 'ret') or c[2] in JUMPS or m and c[2] != 'lea' and not re.match('rsp|rip', m[1]) and m[1] not in fixed:
+                break
+            if rows and rows[0] in PART:
+                fixed.discard(PART[rows[0]][0])
+                if c[2] == 'lea' and m[1].startswith('rip'):
+                    fixed.add(rows[0])
+        if not any('[rsp' in c[3] for c in b.code[:n]):
+            return None
+        a = Block(b.at)
+        a.code, a.end, a.next = b.code[:n], ('jump', b.code[n][0]), [b]
+        b.at, b.code = b.code[n][0], b.code[n:]
+        for q in blocks.values():
+            if q is not a and b in q.next:
+                q.next = [a if x is b else x for x in q.next]
+        for k in [k for k, q in blocks.items() if q is b]:
+            blocks[k] = a
+        blocks['ahead', b.at] = b
+        return a
 
     def written(self, b):
         out = set()

@@ -839,6 +839,7 @@ class Lifter:
         self.same_code, self.based = 0, False
         self.finished, self.promises, self.refs = False, [], {}
         self.kept, self.stores, self.placed = [], [], False
+        self.reckoned, self.quiet_loops = set(), [b for b in self.blocks if b.index in self.quiet]
         self.lent, self.seen, self.doubts = [], {}, []                                   # places passed by reference in try blocks; places read
         for b in self.blocks:
             b.reset()
@@ -1566,7 +1567,10 @@ class Lifter:
         if v == 'flags':
             return False
         if isinstance(v, tuple):
-            return b.index in self.quiet and v not in self.slots_written(b)
+            if b.index not in self.quiet or self.hints.get((b.index, v), {}).get('written') or v in self.slots_written(b):
+                return False
+            self.reckoned.add((b.index, v))
+            return True
         r = v.split('.')[0]
         return all(r not in q.writes for q in b.loop)
 
@@ -2751,6 +2755,12 @@ class Lifter:
         home = self.housed and self.home(off, n)
         if home:
             return self.home_store(home, off, v, n)
+        for b in self.quiet_loops:                                      # by an address that only the loop itself loads: not seen when the loop began
+            if self.b in b.loop:
+                for s in range(off // 4 * 4, off + n, 4):
+                    if (b.index, ('s', s)) in self.reckoned:
+                        self.hints.setdefault((b.index, ('s', s)), {})['written'] = True
+                        self.changed = True
         d = self.b.defs
         if self.trys:
             self.stores.append((self.b, off, n, real(v)))

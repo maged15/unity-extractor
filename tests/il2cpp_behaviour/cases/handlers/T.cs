@@ -216,4 +216,16 @@ public static class T
         Say("end" + n + " " + m);
     }
     public static void M0021(int k) { log = ""; Counted(k); }
+
+    // the clean-up code reaches the counter of its own loop through a pointer that it loads on every round
+    class Shelf { public int v = 5; } static class Rack { public static Shelf shelf; public static int[] many; }
+    [MethodImpl(MethodImplOptions.NoInlining)] static string Swept(int k)
+    {
+        int n = 1; long m = 2; float f = 0.5f; int[] a = new int[4]; string s = "s";
+        try { Throw(k, 1); m += Rack.shelf.v; if (s.Length > 0 && (k & 7) == 0) throw new ArgumentException("t"); Say("in"); } finally { foreach (var x in new int[] { 1, 2, 3 }) { a[1] = Rack.shelf.v - n; f = f * 0.5f + (Rack.many[1] & 15); } }
+        Say("m" + m);
+        return s + a[1];
+    }
+    [MethodImpl(MethodImplOptions.NoInlining)] static void Throw(int k, int n) { if (k % 5 == n) throw new InvalidOperationException("x" + n); }
+    public static void M0022(int k) { log = ""; Rack.shelf = new Shelf(); Rack.many = new int[] { 4, 3, 2, 1 }; Say(Swept(k)); }
 }

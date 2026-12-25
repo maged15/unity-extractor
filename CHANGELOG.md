@@ -69,7 +69,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   machine code uses one place for two variables, and merging a string with a variable that was only ever null gave a method
   that does not run. An error on a missing object inside a `try` could skip its `finally`, a `ref` into a static struct could
   name the field of its neighbour, and of several methods that share one piece of machine code one with the wrong argument
-  types could be called (`==` of `TimeSpan` in place of `==` of `Type`).
+  types could be called (`==` of `TimeSpan` in place of `==` of `Type`). A variable that is only handed on by reference
+  could lose what was written to it before an exception, and a loop in a `finally` block could lose its counter and never end.
 - Il2Cpp in Windows builds: delegates that share their constructor's code, and `finally` blocks that pass an exception on the
   way newer Unity versions do it, no longer cost the whole method. Loops that are entered at more than one place are read
   whatever their form.
