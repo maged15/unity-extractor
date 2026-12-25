@@ -9,13 +9,13 @@ existing project is needed. Engine data is written as shipped (textures and mesh
 numbers in the shortest form that reads back to the same bits), and whatever could not be recovered
 is listed in recovery-report.json instead of being guessed.
 """
-import hashlib, argparse, atexit, collections, contextlib, functools, gc, json, multiprocessing, os, re, shutil, struct, sys, tempfile, time, traceback
+import hashlib, argparse, atexit, collections, functools, gc, json, os, re, shutil, struct, sys, tempfile, time, traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import broken, catalog, project_files as pf, unity_text as ut, unpack  # noqa: E402
 import editor_forms as ef  # noqa: E402
-import animation_names, binary_writer, game_settings, joining, mixers, outline, pipeline, raw_files, words  # noqa: E402
+import animation_names, binary_writer, game_settings, joining, mixers, outline, pipeline, raw_files, words, workers  # noqa: E402
 from merge_assets import inline  # noqa: E402
 from pairing import BUILTIN, IGNORED, Build, Hierarchy  # noqa: E402
 import compare_player_data as cpd  # noqa: E402
@@ -35,17 +35,6 @@ ENGINE = {'GameManager', 'GlobalGameManager', 'LevelGameManager', 'TimeManager',
 LOCAL = re.compile(r'\{fileID: (-?\d+)\}')
 DOCUMENT = re.compile(r'^--- !u!\d+ &(-?\d+)', re.M)
 SETTINGS = {'OcclusionCullingSettings', 'RenderSettings', 'LightmapSettings', 'NavMeshSettings'}
-WORK = None                 # the planned recovery, inherited by the worker processes
-
-
-def work(item):
-    return WORK.job(item)
-
-
-def call(job):
-    return job[0](WORK, job[1]), broken.take()
-
-
 MOVED_BODY = 'interpolated bodies'
 
 
@@ -75,14 +64,15 @@ def tool_version():
 
 
 class Recover:
+    OPENED = ('a', 't0', 'out', 'shipped', 'game', 'data', 'name', 'version', 'il2cpp', 'managed', 'codeless', 'size')        # what a fresh worker opens the game with
+
     def __init__(self, a):
-        self.a, self.t0 = a, time.time()
-        broken.install()
+        self.a, self.t0, self.codeless = a, time.time(), False
+        self.workers = workers.Workers(self)
         self.out = Path(a.project).resolve()
         self.shipped = Path(a.game).resolve()            # the game's own folder; self.game has its files unpacked
         if self.out.exists() and any(self.out.iterdir()):
             raise SystemExit(f'{self.out} is not empty')
-        self.w = pf.Writer(self.out)
         self.step(0.0, 'Opening the game')
         temporary = self.out / '.unity-extractor/unpacked'
         atexit.register(lambda pid=os.getpid(): os.getpid() == pid and shutil.rmtree(temporary, True))
@@ -90,26 +80,37 @@ class Recover:
         self.data = cpd.data_dir(self.game)
         self.name = unpack.game_name(self.data)
         self.version = game_settings.unity_version(self.data)
-        ut.set_version(self.version)
+        self.size = sum(p.stat().st_size for p in self.data.rglob('*') if p.is_file())
         self.il2cpp = any((self.shipped / n).exists() for n in ('GameAssembly.dll', 'GameAssembly.so', 'Contents/Frameworks/GameAssembly.dylib')) or (self.data / 'il2cpp_data').exists()
         self.log(f'{self.name}: Unity {self.version}, {"Il2Cpp" if self.il2cpp else "Mono"}')
-        self.managed, self.methods, self.codeless = self.data / 'Managed', {}, False
+        self.managed, self.methods = self.data / 'Managed', {}
         self.missing, self.stats, self.notes = collections.Counter(), collections.Counter(), collections.defaultdict(list)
         if self.il2cpp:
             self.step(0.01, 'Recovering code from the machine code')
             self.managed = self.from_il2cpp()
-        self.b = Build(self.game, None, True, self.version, self.managed if self.il2cpp else None)
+        self.open()
         if self.codeless:
-            broken.headers_only()
-            self.b.codeless = self.b.side.generator.codeless = True
             a.no_join = True                                # without their values, different assets would pass for copies
         self.at, self.files, self.taken, self.same = {}, {}, set(), {}
         self.folders = {f.lower(): f for f in ('Assets', 'Assets/Editor', 'Assets/Plugins', 'Assets/Resources', 'Assets/Scripts', 'Assets/StreamingAssets')}
         self.h, self.script_refs, self.words, self.field_names = {}, {}, {}, {}
         self.overrides = {k.lower(): v for k, v in json.loads(Path(a.paths).read_text(encoding='utf-8-sig')).items()} if a.paths else {}
         self.names = ef.PathNames()
-        ut.NAME_OF = self.property_name
         self.skip_plugins = {x.strip().lower() for x in (a.skip_plugins or '').split(',') if x.strip()}
+        self.ready()
+
+    def open(self):
+        """Opens the game: here, and in every worker that does not share this process's memory."""
+        broken.install()
+        ut.set_version(self.version)
+        self.w = pf.Writer(self.out)
+        self.b = Build(self.game, None, True, self.version, self.managed if self.il2cpp else None)
+        if self.codeless:
+            broken.headers_only()
+            self.b.codeless = self.b.side.generator.codeless = True
+
+    def ready(self):
+        ut.NAME_OF = self.property_name
 
     def log(self, text):
         print(f'[{time.time() - self.t0:6.0f}s] {text}', flush=True)
@@ -228,14 +229,8 @@ class Recover:
 
     def map(self, func, items):
         """func(self, item) for every item, spread over the worker processes."""
-        global WORK
-        WORK = self
-        items = list(items)
-        if 'fork' not in multiprocessing.get_all_start_methods() or self.a.jobs < 2:
-            yield from map(functools.partial(func, self), items)
-            return
-        with multiprocessing.get_context('fork').Pool(self.a.jobs, maxtasksperchild=20) as pool:
-            for result, notes in pool.imap(call, [(func, i) for i in items]):
+        with self.workers.run(func, items) as results:
+            for result, notes in results:
                 broken.add(notes)
                 yield result
 
@@ -736,12 +731,10 @@ class Recover:
                     groups[f.source].append(g)
             for source, l in groups.items():
                 todo += [('files', l[i:i + 150]) for i in range(0, len(l), 150)]
-        global WORK
-        WORK, done, last = self, 0, time.time()
+        done, last = 0, time.time()
         self.step(0.4, f'Writing files, 0 of {len(todo)} parts')
-        fork = 'fork' in multiprocessing.get_all_start_methods() and self.a.jobs > 1
-        with multiprocessing.get_context('fork').Pool(self.a.jobs, maxtasksperchild=40) if fork else contextlib.nullcontext() as pool:        # Windows cannot share what is read already: one at a time there
-            for kind, what, took, missing, stats, notes in pool.imap_unordered(work, todo) if fork else map(self.apart, todo):
+        with self.workers.run(Recover.apart if self.workers.alone() else Recover.job, todo, False, 40) as results:
+            for (kind, what, took, missing, stats, notes), _ in results:
                 done += 1
                 self.step(0.4 + 0.57 * done / len(todo), f'Writing files, {done} of {len(todo)} parts')
                 self.missing.update(missing)

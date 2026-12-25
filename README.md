@@ -294,7 +294,7 @@ a command the window opens. Some options of `recover`; `--help` lists all of the
 | `--new-prefabs` | Also make prefabs for objects that repeat but have none in the game |
 | `--originals Library.unitypackage,Other.zip` | Use the [original releases](docs/originals.md) of open-source libraries where they match |
 | `--paths overrides.json` | Decide [where assets go](docs/recovery.md#choose-where-assets-go). Paths the game itself records are used automatically |
-| `--jobs 2` | How many files are written at once. On Windows it is always one, which takes longer |
+| `--jobs 2` | How many parts of the work are done at once (4 if not given). Each needs memory of its own |
 
 `python -m unittest discover tests` checks an installation without needing a game.
 
