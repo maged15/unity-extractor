@@ -561,6 +561,7 @@ class Lifter:
         return self.work(plain)
 
     slots = None
+    pieces = False                   # structs in fields without a name are read number by number
     apart = False                    # copy the start of loops that are entered at more than one place
     insist = False                    # take ways apart even where learning more might have been enough
 
@@ -605,7 +606,7 @@ class Lifter:
         self.graph()
         self.hints, self.banned, self.moved, self.wanted = {}, set(), set(), set()
         self.late = time.monotonic() + 30
-        again = copies = opened = 0
+        again = copies = opened = pairs = 0
         while again < 16:
             again += 1
             self.changed, stopped, left = False, None, len(self.homeless)
@@ -632,6 +633,8 @@ class Lifter:
                 continue
             except Unknown as e:                                    # a value from a loop may still be without a type: what was seen so far helps the next pass
                 stopped = e
+                if isinstance(e, mc.Halves) and self.one_double(e.pair) and pairs < 60:
+                    pairs, again = pairs + 1, again - 1                       # a step ahead that comes once for each place, not a guess that may go back
                 self.finished = True
                 for b in self.blocks:
                     for v, phi in list(b.waiting.items()):
@@ -1237,7 +1240,7 @@ class Lifter:
 
     def arrived(self, b, v, ready):
         if len(ready) == 1:
-            e = b.defs[v] = self.get(v, ready[0])
+            e = b.defs[v] = self.decided(self.get(v, ready[0]), ready[0], b)
             return e
         if not ready:
             raise NoWay('code without a way in')
@@ -1245,10 +1248,40 @@ class Lifter:
         self.fill(b, v, None, ready)
         return real(b.defs[v])
 
+    def decided(self, e, q, b):
+        """A choice between two values where the way from q to b already tells which one."""
+        t = q.term if q.done else None
+        if e.op != 'select' or not t or t[0] != 'if' or t[2] is t[3] or b not in t[2:4]:
+            return e
+        c, x = real(t[1]), real(e.a[0])
+        for d, hit in ((c, b is t[2]), (real(negate(c)), b is not t[2])):
+            if self.equal(d, x):
+                return real(e.a[1] if hit else e.a[2])
+        return e
+
     def known_reached(self, b, q):
         if not q.done and (self.finished or q.index < self.b.index):              # passed over: nothing leads there
             return ()
         return () if q.done and b.index not in q.live else (q.index,)
+
+    def one_double(self, pair):
+        """Two merged halves turned out to be a double: from the next pass on they merge as one."""
+        todo, seen, new = [pair], set(), False
+        while todo:
+            for x in map(real, todo.pop().a):
+                if x.op != 'phi' or x.w != 32 or id(x) in seen or not isinstance(x.a, dict) or x.a['kind'] != 'whole':
+                    continue
+                seen.add(id(x))
+                at = x.a['at']
+                if not isinstance(at[1], tuple) and '.' not in at[1] or isinstance(at[1], tuple) and at[1][0] != 's' or (*at, 'pair') in self.banned:
+                    continue
+                for half in (at[1], self.partner(at[1])[0]):               # the other half may be the same number whichever way the code came
+                    hint = self.hints.setdefault((at[0], half), {})
+                    if not hint.get('pair') or not hint.get('f'):
+                        hint.update(pair=True, f=True)
+                        self.changed = new = True
+                todo += [E('cat', (v, v), 64) for _, v in x.a['args']]
+        return new
 
     def partner(self, v):
         """The variable holding the other half, and whether v is the lower one."""
@@ -1706,7 +1739,7 @@ class Lifter:
     def whole_load(self, vs, path, t):
         """One load in place of those of all its parts, where nothing can have changed it in between."""
         at, start = None, min(v.seq for v in vs)
-        if self.placed or path and self.hidden_field(path[-1][0]):
+        if self.placed or path and len(self.s.leaves(t)) == 1 and self.tucked_away(path[-1]):
             pass
         elif self.steady(start, self.seq + 1, vs[0].block):
             at = self.b
@@ -2222,6 +2255,9 @@ class Lifter:
             return None
         if all(real(x).op == 'sp' and isinstance(real(x).a, int) for _, x in rows):
             return self.stack_choice(e, off, n)
+        if all(real(x).op == 'klass' for _, x in rows):                   # one class or another: what is asked of it is the way to its static fields, or whether it is set up
+            got = [(q, self.load(binary('add', x, const(off)), n)) for q, x in rows]
+            return self.brought(e, off, n, got) if all(real(v).op in ('statics', 'const') for _, v in got) else None
         picked = lambda x: n == 8 and not off and (self.strings(x) or x.op == 'select' and self.references_only(x))
         if not all(real(x).op == 'const' or picked(real(x)) for _, x in rows):
             return self.each_way(e, off, n)
@@ -2623,13 +2659,17 @@ class Lifter:
     def hidden_field(self, f):
         return self.p.type(self.m.fields[f].type).attrs & 7 != 6 and self.m.image_of[self.p.field_owner(f)] is not self.m.image_of[self.d.declaring]
 
+    def tucked_away(self, step):
+        """True for a field this method cannot name, once reading it as a whole, through a property, did not work."""
+        return self.pieces and self.hidden_field(step[0])
+
     def join_stores(self):
         """Fields of a struct written one after the other out of one value: the struct as a whole."""
         kind, x, y, path, _ = next(q for q in reversed(self.b.stmts) if q.op == 'store').a
         for cut in range(len(path)):
             t = path[cut][1]
             leaves = self.s.leaves(t) if t.value else ()
-            if not leaves or len(leaves) == 1 and (not self.hides(t) or cut and self.hidden_field(path[cut - 1][0])):
+            if not leaves or len(leaves) == 1 and (not self.hides(t) or cut and self.tucked_away(path[cut - 1])):
                 continue
             (below, names), front, got = self.s.below(t), path[:cut], {}
             here = lambda q: q.a[0] == kind and (q.a[1] is x or isinstance(x, E) and isinstance(q.a[1], E) and self.equal(q.a[1], x) or q.a[1] == x) and (q.a[2] is y or not isinstance(y, E) or isinstance(q.a[2], E) and self.equal(q.a[2], y))
@@ -3478,6 +3518,18 @@ class Lifter:
         self.invoke(k, it.args, (), True)
         return True
 
+    def left_over(self, v, t):
+        """An argument the method never looks at holds what was in the register before: a class where an object belongs shows it."""
+        todo, seen = [real(v)] if self.s.reference(t) else [], set()
+        while todo:
+            x = todo.pop()
+            if x.op == 'klass':
+                return E('undef', 'left over', 64)
+            if x.op == 'phi' and x.t is None and x.a['kind'] == 'whole' and id(x) not in seen:
+                seen.add(id(x))
+                todo += [real(w) for _, w in x.a['args']]
+        return v
+
     def invoke(self, k, cls, own, virtual, this=None, before=()):
         owner, ts, back = self.signature(k, cls, own)
         places, hidden = self.conv.arguments([*before, *ts], back)
@@ -3501,7 +3553,7 @@ class Lifter:
                     v = E('local', (x,), 64, False, t)
                 args.append(v if v.op == 'undef' else self.pointed(v, t))      # not set: only where the method never looks at it
             else:
-                args.append(self.argument(t, at))
+                args.append(self.left_over(self.argument(t, at), t))
         out = real(self.get(hidden[1])) if hidden else None
         if owner.name == 'UnityEngine.Quaternion' and self.m.image_of[owner.index] is not self.m.image_of[self.d.declaring]:
             k, args = self.degrees(k, name, args)

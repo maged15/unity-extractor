@@ -185,4 +185,14 @@ public static class T
     }
 
     public static void M0014(int k) { log = ""; try { Say("v" + Late(k)); } finally { Say("z"); } }
+
+    // a loop that is nothing but a try block: its `finally` runs on every round
+    static int left; static object gate = new object();
+    static bool Again() { return left-- > 0; }
+    [MethodImpl(MethodImplOptions.NoInlining)] static void Spin(int k) { while (true) { try { Say("t"); if (Again()) continue; return; } finally { Say("f" + left); } } }
+    [MethodImpl(MethodImplOptions.NoInlining)] static void Locked(int k) { do { lock (gate) { Say(System.Threading.Monitor.IsEntered(gate) ? "in" : "out"); } Say(System.Threading.Monitor.IsEntered(gate) ? "held" : "free"); } while (Again()); }
+    [MethodImpl(MethodImplOptions.NoInlining)] static void Caught(int k) { while (Again()) { try { if ((left & 1) == k % 2) throw new Exception("e" + left); Say("ok"); } catch (Exception e) { Say(e.Message); } finally { Say("f"); } } }
+    public static void M0015(int k) { log = ""; left = k & 3; Spin(k); }
+    public static void M0016(int k) { log = ""; left = k & 3; Locked(k); Say(System.Threading.Monitor.IsEntered(gate) ? "held" : "free"); }
+    public static void M0017(int k) { log = ""; left = k & 3; Caught(k); }
 }

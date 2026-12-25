@@ -101,6 +101,13 @@ def as_int(e):
     return E('bits', (e,), e.w)
 
 
+class Halves(Unknown):
+    """Two halves that are one double: known once something reads them as that."""
+    def __init__(self, pair):
+        super().__init__('a pair of values read as one number')
+        self.pair = pair
+
+
 def as_float(e):
     e = real(e)
     if e.f:
@@ -117,7 +124,7 @@ def as_float(e):
         lo, hi = (as_int(x).a for x in e.a)
         return as_float(const(hi << 32 | lo))
     if e.op == 'cat' and e.w == 64:
-        raise Unknown('a pair of values read as one number')
+        raise Halves(e)
     if e.t is not None and e.w == 32 and e.op == 'phi':
         pass
     return E('float', (e,), e.w, True)

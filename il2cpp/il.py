@@ -1261,10 +1261,12 @@ class Writer:
             if self.moved_pointer(e):
                 self.native(e)
                 return self.op(0x6e)                                       # the number, as all code around it takes it
-            if any(v.t is not None and v.w == 64 and not self.s.simple(v.t) for v in (x, y)):
-                raise Unknown('arithmetic with an address')
-            self.push(x)
-            self.push(y)
+            for v in (x, y):
+                if v.t is not None and v.w == 64 and not self.s.simple(v.t) and not self.raw(v):
+                    raise Unknown('arithmetic with an address')
+                self.push(v)
+                if self.raw(v):
+                    self.op(0x6e)
         self.op(BIN[op])
 
     def raw(self, v):
@@ -2042,7 +2044,7 @@ class Writer:
 
         def guard(first, t, around):
             a, z = self.label(), self.label()
-            out.append(lambda marks: self.mark(a))
+            out.append(lambda marks: (self.op(0x00), self.mark(a)))              # a loop back to here starts the try block again; without room before it, it would stay inside
             add((*around, (t, 0)))
             out.append(lambda marks: self.mark(z))
             rows = []
@@ -2309,14 +2311,30 @@ class Recovery:
         raise first
 
     def written(self, asm, k, i, plain, opening, again):
+        try:
+            return self.read(asm, k, i, plain, opening, again, False)
+        except Unknown as e:
+            if 'the hidden field' not in str(e):
+                raise
+            first = e
+        last = self.last
+        try:
+            return self.read(asm, k, i, plain, opening, again, True)
+        except TooLong:
+            raise
+        except Unknown:
+            self.last = last
+            raise first
+
+    def read(self, asm, k, i, plain, opening, again, pieces):
         for seek in (True, False):                                      # a finally block that cannot be written is a handler as before
             x = self.last = self.machine(self.p, self.s, self.r)
-            x.insist = again
+            x.insist, x.pieces = again, pieces
             try:
                 x.lift(k, i, plain, opening)
             except NoWay:
                 x = self.last = self.machine(self.p, self.s, self.r)
-                x.insist, x.apart = again, True
+                x.insist, x.pieces, x.apart = again, pieces, True
                 x.lift(k, i, plain, opening)
             # plain: a place on the stack is only sometimes a struct; opening: helpers without a name are read in place
             asm.banned = {t.name for t in x.solid}
