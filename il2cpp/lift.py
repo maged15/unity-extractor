@@ -601,6 +601,14 @@ class Open(Unknown):
         self.block, self.step, self.at, self.tail = block, step, at, tail
 
 
+def room(v):
+    """True for a register that holds nothing yet, and for a part of one: `push rax` only makes room on the stack."""
+    v = real(v)
+    while v.op in ('tr', 'lo', 'hi') or v.op == 'shr' and isc(real(v.a[1])):
+        v = real(v.a[0])
+    return v.op == 'undef'
+
+
 class Slow(Unknown):
     """The search for an interface's method stands here with a call of its own behind it, and so does the runtime's function for the same: that one is enough."""
 
@@ -1722,7 +1730,7 @@ class Lifter:
 
     # ---- making statements -----------------------------------------------------------------------
     def emit(self, e):
-        if e.op == 'store' and e.a[0] == 'local' and real(e.a[4]).op == 'undef':          # room for a value to come
+        if e.op == 'store' and e.a[0] == 'local' and room(e.a[4]):          # room for a value to come
             return e
         if e.op == 'store' and self.b.stmts and self.b.stmts[-1].op in ('store', 'load', 'cleared'):
             self.cleared_whole(e)
