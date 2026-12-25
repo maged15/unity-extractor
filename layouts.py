@@ -73,6 +73,9 @@ QUIET = threading.Lock()      # the output is the whole process's: two threads p
 @contextlib.contextmanager
 def silenced():
     """The library prints its own errors, which name nothing: what fails is raised here, and named by whoever asked."""
+    if sys.platform == 'win32':
+      yield
+      return
     with QUIET:
         try:
             sys.stdout.flush()
