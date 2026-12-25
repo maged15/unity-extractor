@@ -1773,6 +1773,11 @@ class X64(Lifter):
         elif kind == 'table':
             v = self.reg(s) if s in PART else self.value(s, 8)
             t = next((x for x in walk(v) if x.op == 'table'), None)
+            if t is None and real(v).op == 'const':                              # on this way the number is known
+                only = next((n for n in self.b.next if n.at == real(v).a), None)
+                if only is not None:
+                    self.b.term = ('jump', only)
+                    return
             if t is None or t.a[1] not in self.tables:
                 raise Unknown('a computed jump')
             rows = self.tables[t.a[1]]

@@ -2632,7 +2632,8 @@ class Lifter:
                     break
                 continue
             if q.op == 'store':
-                if isc(real(q.a[4]), 0):                                  # zero already
+                v = real(q.a[4])
+                if isc(v, 0) or v.op == 'fconst' and str(float(v.a)) == '0.0':                                  # zero already; -0.0 is not
                     return
                 break
             have |= q.a[4]
