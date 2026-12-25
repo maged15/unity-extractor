@@ -4217,6 +4217,9 @@ class Lifter:
             return self.exchange(arg, a)
         elif role == 'raise':
             e = arg[0]
+            if e.op == 'helper' and self.r.error(e.a[0]) in self.p.find:                     # one that the runtime made for it, as for `checked`
+                self.b.term = ('fail', self.r.error(e.a[0]))
+                return None
             if e.t is None or not self.s.derives(e.t, Type('def', 'System.Exception', self.p.find['System.Exception'])):
                 raise Unknown(f'raising something unknown ({e.op})')
             self.b.term = ('throw', e)

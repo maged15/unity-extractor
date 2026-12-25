@@ -891,57 +891,145 @@ class X64(Lifter):
     def this_aside(self):
         """A place on the stack that keeps `this` for a while and then holds another variable. C# cannot take the address of `this`,
         so what takes the address of the place means the other one. What only the saved `this` can reach reads it from a place of its own."""
-        if not hasattr(self, 'types') or not self.p.l.windows or self.static or not self.blocks:
+        if not hasattr(self, 'types') or not self.p.l.windows or not self.blocks:
             return
-        where = self.conv.arguments([*self.types, prim('System.IntPtr')] if self.about else self.types, self.back)[0][0][0][2]
-        if where[0] != 'r':
+        frames = self.frames()
+        if frames is None:
             return
-        mine, saved = {where[1]}, []
-        for i, c in enumerate(self.blocks[0].code):
-            rows = operands(c[3])
-            m = re.fullmatch(r'qword ptr \[rsp \+ (0x[0-9a-f]+|\d+)\]', rows[0]) if c[2] == 'mov' and len(rows) == 2 else None
-            if m and rows[1] in mine:
-                saved.append((i, int(m[1], 0)))
-            if c[2] == 'call':
-                break
-            if c[2] == 'push' or c[2] == 'sub' and rows[0] == 'rsp':                    # the same words mean other places from here on
-                saved = []
-            if rows and rows[0] in PART and c[2] not in ('cmp', 'test', 'push'):
-                r = PART[rows[0]][0]
-                mine = mine | {r} if c[2] == 'mov' and len(rows) == 2 and rows[1] in mine else mine - {r}
-        for at, off in reversed(saved):
-            self.own_place(at, off)
+        first = self.blocks[0]
+        if not self.static:
+            where = self.conv.arguments([*self.types, prim('System.IntPtr')] if self.about else self.types, self.back)[0][0][0][2]
+            mine, saved = {where[1]}, []
+            for i, c in enumerate(first.code if where[0] == 'r' else ()):
+                rows = operands(c[3])
+                if c[2] == 'mov' and len(rows) == 2 and rows[1] in mine and rows[0].startswith('qword ptr [rsp') and (at := self.spot(rows[0], frames[first][i])) is not None:
+                    saved.append((i, at))
+                if c[2] == 'call':
+                    break
+                if rows and rows[0] in PART and c[2] not in ('cmp', 'test', 'push'):
+                    r = PART[rows[0]][0]
+                    mine = mine | {r} if c[2] == 'mov' and len(rows) == 2 and rows[1] in mine else mine - {r}
+            for i, at in saved:
+                self.own_place([(first, i)], at, frames, True)
+                if self.changed:
+                    frames = self.frames()
+                    break
+        for at, stores in self.passed_on(frames):
+            self.own_place(stores, at, frames, False)
 
-    def own_place(self, at, off):
-        place = re.compile(r'(\w+) ptr \[rsp \+ (0x[0-9a-f]+|\d+)\]')
+    changed = False
+
+    def frames(self):
+        """{block: [(rsp, rbp) before each instruction]}, counted from rsp at the start; None for what is not known. None when ways disagree.
+        A handler is a function of its own that gets the frame of the method it belongs to."""
+        out, todo = {}, [(self.blocks[0], (0, None))]
+        base = [0, None]                                                           # rsp and rbp once the frame is there
+        sp = 0
+        for c in self.blocks[0].code:
+            rows = operands(c[3])
+            if c[2] == 'push':
+                sp -= 8
+            elif c[2] == 'sub' and rows[0] == 'rsp' and re.fullmatch(r'0x[0-9a-f]+|\d+', rows[1]):
+                sp -= int(rows[1], 0)
+            elif c[2] in ('lea', 'mov') and rows[0] == 'rbp' and 'rsp' in rows[1]:
+                m = re.fullmatch(r'\[?rsp(?: ([+-]) (0x[0-9a-f]+|\d+))?\]?', rows[1])
+                if m:
+                    base[1] = sp + int(f'{m[1] or "+"}{int(m[2] or "0", 0)}')
+        base[0] = sp
+        arrive = {t.hand for t in self.trys}
+        todo += [(b, (None, None)) for b in arrive]
+        while todo:
+            b, (sp, bp) = todo.pop()
+            if b in arrive or b is not self.blocks[0] and any(c[2] in ('mov', 'lea') and re.fullmatch(r'rbp, \[?rdx( \+ (0x[0-9a-f]+|\d+))?\]?', c[3]) for c in b.code):
+                sp, bp = None, None
+            if b in out:
+                if out[b][0] != (sp, bp):
+                    return None
+                continue
+            rows = out[b] = []
+            for c in b.code:
+                rows.append((sp, bp))
+                a = operands(c[3])
+                if c[2] in ('push', 'dive', 'pop', 'rise'):
+                    sp = None if sp is None else sp + (8 if c[2] in ('pop', 'rise') else -8)
+                    if c[2] == 'pop' and a[0] == 'rbp':
+                        bp = None
+                elif c[2] in ('sub', 'add') and a[0] == 'rsp':
+                    sp = None if sp is None or not re.fullmatch(r'0x[0-9a-f]+|\d+', a[1]) else sp + int(a[1], 0) * (1 if c[2] == 'add' else -1)
+                elif c[2] == 'ret':
+                    sp, bp = base
+                elif a and a[0] == 'rbp' and c[2] not in ('cmp', 'test'):
+                    m = re.fullmatch(r'\[?(rsp|rdx)(?: ([+-]) (0x[0-9a-f]+|\d+))?\]?', a[1]) if c[2] in ('mov', 'lea') else None
+                    of = None if m is None else sp if m[1] == 'rsp' else base[0] if rows[0][0] is None else None
+                    bp = None if of is None else of + int(f'{m[2] or "+"}{int(m[3] or "0", 0)}')
+                elif a and a[0] == 'rsp' and c[2] in ('mov', 'lea'):
+                    sp = None
+            if not rows:
+                rows.append((sp, bp))
+            todo += [(n, (sp, bp)) for n in b.next]
+        return out
+
+    @staticmethod
+    def spot(text, frame):
+        """Where on the stack an operand lies."""
+        m = re.search(r'\[(rsp|rbp)(?: ([+-]) (0x[0-9a-f]+|\d+))?\]', text)
+        at = frame[m[1] == 'rbp'] if m else None
+        return None if at is None else at + int(f'{m[2] or "+"}{int(m[3] or "0", 0)}')
+
+    def passed_on(self, frames):
+        """[(place, what writes it)] of the places where a finally block's exception waits until the block is done."""
+        found = {}
+        for b, rows in frames.items():
+            for (i, c), d in zip(enumerate(b.code), b.code[1:]):
+                m, w = re.fullmatch(r'(\w+), qword ptr \[\w+\]', c[3]) if c[2] == 'mov' else None, operands(d[3])
+                if m and d[2] == 'mov' and rows[0][0] is None and w[1] == m[1] and w[0].startswith('qword ptr [rbp') and (at := self.spot(w[0], rows[i + 1])) is not None:
+                    found.setdefault(at, []).append((b, i + 1))
+        for b, rows in frames.items():
+            for i, c in enumerate(b.code):
+                if c[2] == 'mov' and re.fullmatch(r'qword ptr \[rsp[^\]]*\], (0|0x0)', c[3]) and self.spot(c[3], rows[i]) in found:
+                    found[self.spot(c[3], rows[i])].append((b, i))
+        return list(found.items())
+
+    def own_place(self, stores, off, frames, still):
+        """Gives what these instructions store a place of its own, for all that reads it. still: whatever took the place's address may use it at any time.
+        Behind an exception that waits lie the addresses of the variables its finally block uses: they are stored right after it, and move along."""
+        self.changed, size, stores = False, 8, set(stores)
+        for b, i in () if still else list(stores):
+            for j in range(i + 1, len(b.code)):
+                m, n = re.fullmatch(r'qword ptr \[rsp[^\]]*\], (\w+)', b.code[j][3]) if b.code[j][2] == 'mov' else None, self.spot(b.code[j][3], frames[b][j])
+                if m and m[1] in PART and n is not None and 0 < n - off <= 64 and (n - off) % 8 == 0 and all((b, q) in stores for q in range(i + 1, j) if self.spot(b.code[q][3], frames[b][q]) is not None and b.code[q][2] != 'lea'):
+                    stores.add((b, j))
+                    size = max(size, n - off + 8)
         handlers = collections.defaultdict(list)
         for t in self.trys:
             for b in t.body:
                 handlers[b].append(t.hand)
 
-        def touches(c):
+        def touches(b, i):
             """'read' for the whole number into a register, 'other' where it is written or its address taken."""
-            if not re.search(r'\[rsp(?! -)', c[3]):
+            c = b.code[i]
+            if '[rsp' not in c[3] and '[rbp' not in c[3]:
                 return None
-            rows = operands(c[3])
-            for j, a in enumerate(rows):
-                m = place.search(a)
-                if j and c[2] == 'mov' and m is None:
+            for j, a in enumerate(rows := operands(c[3])):
+                if '[' not in a or not re.search(r'\[r[sb]p', a):
                     continue
-                if m is None and '[rsp' in a:
-                    n = re.fullmatch(r'\[rsp(?: \+ (0x[0-9a-f]+|\d+))?\]', a) if c[2] == 'lea' else None
-                    if n is None or off - 128 < int(n[1] or '0', 0) < off + 8:            # a larger variable around it counts as well
+                m, n = re.match(r'(\w+) ptr', a), self.spot(a, frames[b][i])
+                if n is None:                                                       # an index, or a register that is no frame here
+                    if re.search(r'\[rsp', a) and frames[b][i][0] is not None or '[rbp' in a and frames[b][i][1] is not None:
                         return 'other'
-                if m is None:
                     continue
-                n = int(m[2], 0)
-                if n < off + 8 and off < n + SIZES.get(m[1], 64):
-                    return 'read' if n == off and m[1] == 'qword' and j == 1 and c[2] == 'mov' and rows[0] in PART else 'other'
+                if c[2] == 'lea':
+                    if off < n < off + size:
+                        return 'read'
+                    if off - 128 < n < off + size:                                  # a larger variable around it counts as well
+                        return 'other'
+                elif n < off + size and off < n + SIZES.get(m and m[1], 64):
+                    return 'read' if n >= off and (n - off) % 8 == 0 and m[1] == 'qword' and j == 1 and c[2] == 'mov' and rows[0] in PART else 'other'
             return None
 
         def reached(starts, through):
-            """The reads that a value left at one of these spots gets to; an address may be used for writing at any time after it was taken."""
-            found, seen, todo = set(), set(), list(starts)
+            """The reads that a value left at one of these spots gets to, and what ends its time."""
+            found, ends, seen, todo = set(), set(), set(), list(starts)
             while todo:
                 b, i = todo.pop()
                 if (b, i) in seen:
@@ -949,25 +1037,44 @@ class X64(Lifter):
                 seen.add((b, i))
                 todo += [(h, 0) for h in handlers[b]]
                 for j in range(i, len(b.code)):
-                    kind = touches(b.code[j])
+                    kind = touches(b, j)
                     if kind == 'read':
                         found.add((b, j))
                     elif kind == 'other' and not through:
+                        ends.add((b, j))
                         break
                 else:
                     todo += [(n, 0) for n in b.next]
-            return found
-        own = reached([(self.blocks[0], at + 1)], False)
-        others = [(b, i + 1) for b in {*self.blocks, *(q for t in self.trys for q in t.body)} for i, c in enumerate(b.code) if (b, i) != (self.blocks[0], at) and touches(c) == 'other']
-        if not own or not others or own & reached(others, True):
+            return found, ends
+        own, ends = reached([(b, i + 1) for b, i in stores], False)
+        others = [(b, i + 1) for b in frames for i in range(len(b.code)) if (b, i) not in stores and touches(b, i) == 'other']
+        if not own or not others or own & reached(others, still)[0]:
             return
-        self.aside -= 8
-        spot = f'qword ptr [rsp - {-self.aside:#x}]'
+        if not still:                                                               # an exception that waits: looked at once, and raised if there is one
+            for b, i in own:
+                r = operands(b.code[i][3])[0]
+                if self.spot(b.code[i][3], frames[b][i]) != off or b.code[i + 1:i + 2] and b.code[i + 1][2:4] == ('test', f'{r}, {r}'):
+                    continue
+                return
+            if any(b.code[i][2] == 'lea' for b, i in ends):
+                return
+        self.aside -= size
+        self.changed = True
+
+        def text(b, i):
+            sp, bp = frames[b][i]
+            n, r = self.aside + self.spot(b.code[i][3], frames[b][i]) - off - (bp if sp is None else sp), 'rbp' if sp is None else 'rsp'
+            return f'{"" if b.code[i][2] == "lea" else "qword ptr "}[{r} {"-" if n < 0 else "+"} {abs(n):#x}]'
         for b, i in own:
             c = b.code[i]
-            b.code[i] = (*c[:3], f'{operands(c[3])[0]}, {spot}')
-        c = self.blocks[0].code[at]
-        self.blocks[0].code.insert(at + 1, (*c[:3], f'{spot}, {operands(c[3])[1]}'))
+            b.code[i] = (*c[:3], f'{operands(c[3])[0]}, {text(b, i)}')
+        for b, i in stores:
+            c = b.code[i]
+            spot = f'{text(b, i)}, {operands(c[3])[1]}'
+            if still:
+                b.code.insert(i + 1, (*c[:3], spot))
+            else:
+                b.code[i] = (*c[:3], spot)
 
     aside = -0x4000
 

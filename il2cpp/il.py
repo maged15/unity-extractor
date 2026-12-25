@@ -2110,7 +2110,7 @@ class Writer:
         for b in self.blocks:
             for n in self.x.targets(b):
                 ups[n].append(b)
-        gone = []
+        gone, ways_in = [], {}
         areas = []                                                       # (try block, number of its part, blocks)
         for t in self.trys:
             areas.append((t, 0, {b for b in t.body if b.index in live}))
@@ -2165,6 +2165,7 @@ class Writer:
                 rows = [(None, chain[-1], None)]
             self.hidden |= {b.index for b in chain}
             self.handlers[t] = rows
+            ways_in[t] = chain
             e = next((s for s in t.hand.stmts if s.op == 'caught'), None)
             if e is not None and len(rows) == 1 and rows[0][0] is not None and self.s.derives(rows[0][0], e.t):
                 e.t = rows[0][0]
@@ -2182,6 +2183,11 @@ class Writer:
             self.trys.remove(t)
             areas = [a for a in areas if a[0] is not t]
             self.blocks = [b for b in self.blocks if b not in chain]
+        for _ in range(len(self.trys)):                                  # a try block in a handler: its own handlers are in there, too
+            for t, n, mine in areas:
+                for u, k, a in areas:
+                    if n and k and u is not t and t in ways_in and u in ways_in and t.begin in a:
+                        a |= {*ways_in[t], *mine}
         for _ in range(60):
             again = False
             for t, n, mine in areas:
