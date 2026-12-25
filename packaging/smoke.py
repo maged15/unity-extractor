@@ -89,6 +89,8 @@ def shader():
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors='replace')         # a Windows console cannot show every letter
     release, fixture, work = (Path(x).resolve() for x in sys.argv[1:4])
     app = release / 'app'
     sys.path.insert(0, str(app))

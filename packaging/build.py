@@ -233,8 +233,11 @@ def dxil_spirv(work, cache, to, lic):
     checkout(pin, top)
     for folder, part in pin['parts'].items():
         checkout(part, top / folder)
+    # its own C++ runtime stays its own: seen from outside, it would mix with the one that NumPy and others load
+    shown = work / 'dxil-spirv.map'
+    shown.write_text('{ global: dxil_spv_*; local: *; };\n', encoding='ascii')
     flags = ['-DCMAKE_POLICY_DEFAULT_CMP0091=NEW', '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded'] if WINDOWS else \
-        ['-DCMAKE_SHARED_LINKER_FLAGS=-static-libstdc++ -static-libgcc -s', *(f'-DCMAKE_{x}_FLAGS=-ffile-prefix-map={work}=build' for x in ('C', 'CXX'))]
+        [f'-DCMAKE_SHARED_LINKER_FLAGS=-static-libstdc++ -static-libgcc -s -Wl,--version-script={shown}', *(f'-DCMAKE_{x}_FLAGS=-ffile-prefix-map={work}=build' for x in ('C', 'CXX'))]
     run('cmake', '-S', top, '-B', made, '-DCMAKE_BUILD_TYPE=Release', '-DDXIL_SPIRV_CLI=OFF', *flags)
     run('cmake', '--build', made, '--config', 'Release', '--parallel', '--target', 'dxil-spirv-c-shared')
     name = 'dxil-spirv-c-shared.dll' if WINDOWS else 'libdxil-spirv-c-shared.so'
