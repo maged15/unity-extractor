@@ -1297,6 +1297,33 @@ class HandlersInHandlers(unittest.TestCase):
         self.assertIn(blocks[40], outer.body)
 
 
+class ErrorsOfAComparison(unittest.TestCase):
+    """The raise behind a check belongs to its own try block, unless the code after the check has the read that raises the same."""
+    def caught(self, check):
+        code = {0: ('nop', ''), 10: check, 11: ('je', '0x28'), 20: ('call', '0x500'), 30: ('ret', ''), 40: ('call', '0x300'), 50: ('ret', '')}
+        ways = {0: [10], 10: [40, 20], 20: [30], 30: [], 40: [], 50: []}
+        t = guards.Try([50])
+        blocks = {at: Block(at) for at in ways}
+        for at, b in blocks.items():
+            b.code = [(c, 1, *code[c]) for c in sorted(code) if at <= c < at + 10]
+            b.next = [blocks[k] for k in ways[at]]
+            b.end = ('ret',) if not b.next else ('if', 'e') if len(b.next) == 2 else ('jump', ways[at][0])
+        x = object.__new__(x64.X64)
+        x.trys, x.conv = [], SimpleNamespace(ints=('rdi', 'rsi'))
+        x.guard = SimpleNamespace(tries=[t], parts={0: None}, chain=lambda pc: {20: (t,), 40: (t,)}.get(pc), begins=lambda c, a, i: a)
+        x.r = SimpleNamespace(name=lambda a: None, what=lambda a: {0x300: 'raise'}.get(a))
+        x.only_throws, x.raises_itself = lambda b: b.at == 40, lambda c: False
+        x.enclose(lambda: blocks, blocks, set(blocks), 0)
+        return blocks[40] in t.body
+
+    def test_a_number_is_no_null_check(self):
+        """`x == 24 ? null : y` before a call that is given x: the call does not ask for 24 again."""
+        self.assertTrue(self.caught(('cmp', 'edi, 0x18')))
+
+    def test_a_null_check_is_repeated_by_the_call(self):
+        self.assertFalse(self.caught(('test', 'rdi, rdi')))
+
+
 class CheckedBeforeTheTryBlock(unittest.TestCase):
     """The compiler checks a reference ahead of the try block and jumps into its handler when it is null."""
     def writer(self, effect=()):
