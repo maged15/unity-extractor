@@ -903,6 +903,23 @@ class CheckedBeforeTheTryBlock(unittest.TestCase):
             w.under(a)
 
 
+
+class SameOrder(unittest.TestCase):
+    """The same machine code gives the same result, wherever its blocks happen to lie in memory."""
+    def test_a_set_of_blocks_is_walked_in_the_order_they_were_made(self):
+        import guards, machine
+        orders = set()
+        for n in range(40):
+            keep = [bytearray(33 + 7 * n * (i % 5)) for i in range(50)]             # moves what comes after it
+            machine.Numbered.last = 0
+            made = []
+            for i in range(60):
+                made.append((guards.Try([]), machine.Block(i))[1])
+                keep.append([i] * (n % 7))
+            orders.add(tuple(b.at for b in set(made[::-1])))
+        self.assertEqual(len(orders), 1)
+
+
 if __name__ == '__main__':
     unittest.main()
 

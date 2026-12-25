@@ -1,6 +1,7 @@
 """Try blocks: what a library notes down about exceptions, and which pieces of a method's code they guard."""
 import bisect, re, struct
 
+from machine import Numbered
 from roles import LOW
 from shapes import Unknown
 
@@ -9,7 +10,7 @@ DONE = {'__cxa_end_catch', '__cxa_free_exception'}
 AGAIN = {'__cxa_throw', '__cxa_rethrow'}
 
 
-class Try:
+class Try(Numbered):
     """One try block and the one C++ handler it has: Il2Cpp catches everything and looks at the type itself."""
     def __init__(self, entries, low=0, high=0, back=(), spot=None):
         self.entries, self.low, self.high, self.back, self.spot = entries, low, high, back, spot

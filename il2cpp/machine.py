@@ -643,7 +643,21 @@ def select(c, x, y):
 
 
 # ---- control flow --------------------------------------------------------------------------------
-class Block:
+class Numbered:
+    """Hashed by a number counted within its method, not by its place in memory: a set of them is walked in the same order every time."""
+    __slots__ = ('serial',)
+    last = 0
+
+    def __new__(cls, *_, **__):
+        self = object.__new__(cls)
+        Numbered.last = self.serial = Numbered.last + 1
+        return self
+
+    def __hash__(self):
+        return self.serial
+
+
+class Block(Numbered):
     __slots__ = ('at', 'code', 'next', 'preds', 'end', 'defs', 'waiting', 'done', 'stmts', 'live', 'loop', 'writes', 'index', 'term', 'depth', 'dead', 'up', 'sure', 'casts', 'kind', 'part', 'check', 'within')
 
     def __init__(self, at):

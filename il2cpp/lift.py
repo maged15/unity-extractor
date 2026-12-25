@@ -612,13 +612,20 @@ class Lifter:
         self.static = bool(d.flags & 0x10)
         self.types = ([] if self.static else [me.ref() if me.value else me]) + [self.s.put(self.p.type(self.m.params[d.parameterStart + j].type), cls, own) for j in range(d.parameterCount)]
         self.back = self.s.put(self.p.type(d.returns), cls, own)
-        return self.work(plain)
+        return self.counted(plain)
 
     slots = None
     doubled = False                     # that was done
     pieces = False                   # structs in fields without a name are read number by number
     one_door = True                     # copy the start of loops that are entered at more than one place
     insist = False                    # take ways apart even where learning more might have been enough
+
+    def counted(self, plain):
+        kept, mc.Numbered.last = mc.Numbered.last, 0             # a method recovered in the middle of another leaves its numbers alone
+        try:
+            return self.work(plain)
+        finally:
+            mc.Numbered.last = kept
 
     def filled(self, start, kinds, k):
         """The code at `start`, which belongs to no method: it calls the constructors of the attributes in a list. kinds: their types; k: a method of the same assembly."""
@@ -628,7 +635,7 @@ class Lifter:
         self.me = Type('def', self.p.full[d.declaring], d.declaring)
         self.slots = [E('param', 1 + i, 64, False, t) for i, t in enumerate(kinds)]
         self.types, self.back = [prim('System.IntPtr')], prim('void')
-        return self.work(False)
+        return self.counted(False)
 
     def slot(self, addr, n):
         """One of those attributes: the list starts with how many there are, then says where they are."""

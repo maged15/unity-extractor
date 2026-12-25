@@ -3,11 +3,12 @@
 Every assembly is written again as a .NET DLL: the types come from global-metadata.dat, the method bodies from the
 machine code. Methods that cannot be recovered throw a NotImplementedException that says why; none is guessed.
 """
-import collections, json, multiprocessing, re, sys, time, traceback
+import collections, json, multiprocessing, os, re, sys, time, traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import assembly, il, program  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parent.parent))
+import assembly, il, memory, program  # noqa: E402
 from metadata import READS  # noqa: E402, F401
 
 ENGINE = re.compile(r'(UnityEngine(\..*Module|\.SharedInternals.*)?|mscorlib|netstandard|System(\..*)?|Mono\..*|Microsoft\.Win32\..*|I18N.*|WindowsBase|Accessibility)$')
@@ -48,10 +49,12 @@ class Bodies:
         return self.r.room(i)
 
 
-JOB = None
+JOB = WRONG = None
 
 
 def write(i):
+    if WRONG:
+        raise RuntimeError(f'a worker could not read the game\'s code: {WRONG}')
     p, recovery, out = JOB
     image = p.m.images[i]
     name = p.m.string(image.name)
@@ -66,24 +69,43 @@ def write(i):
     return name[:-4], None if plain else {'recovered': recovery.good, 'not recovered': len(recovery.bad), 'why': dict(recovery.reasons.most_common()), 'not in the build': recovery.not_built(), 'errors': dict(bodies.failed)}, None
 
 
-def rebuild(metadata, library, out, jobs=4, log=print, only=None):
-    """Writes the DLLs into `out`; {assembly: what became of its methods}, problems."""
+def opened(metadata, library, out):
     global JOB
-    out.mkdir(parents=True, exist_ok=True)
     sys.setrecursionlimit(max(sys.getrecursionlimit(), 6000))
     p = program.Program(metadata, library)
+    JOB = p, il.Recovery(p), out
+    return JOB
+
+
+def start(metadata, library, out):
+    """In a worker that shares nothing with the first process: it reads the game's code itself."""
+    global WRONG
+    try:
+        opened(metadata, library, out)[1].prepare()
+    except Exception:  # noqa: BLE001 -- a pool would start it again and again: its first assembly says why
+        WRONG = traceback.format_exc()
+
+
+def rebuild(metadata, library, out, jobs=4, log=print, only=None):
+    """Writes the DLLs into `out`; {assembly: what became of its methods}, problems."""
+    out.mkdir(parents=True, exist_ok=True)
+    p, recovery, _ = opened(metadata, library, out)
     log(f'Il2Cpp: metadata version {p.m.version}, {len(p.m.types)} types and {len(p.m.methods)} methods in {len(p.m.images)} assemblies, {p.l.arch} code')
-    recovery = il.Recovery(p)
     if recovery.machine is None:
         log(f'Il2Cpp: methods of {p.l.arch} builds are not recovered yet, only their declarations')
-    JOB = p, recovery, out
     size = {i: sum(p.m.types[t].methodCount for t in range(m.typeStart, m.typeStart + m.typeCount)) for i, m in enumerate(p.m.images)}
     todo = sorted((i for i in size if not only or p.m.string(p.m.images[i].name) in only), key=lambda i: -size[i])
     result, problems = {}, []
-    fork = 'fork' in multiprocessing.get_all_start_methods() and jobs > 1
-    if fork:
-        recovery.prepare()                                            # once, for all workers to share
-    pool = multiprocessing.get_context('fork').Pool(jobs, maxtasksperchild=8) if fork else None
+    pool, fresh = None, os.environ.get('UNITY_EXTRACTOR_WORKERS') == 'spawn'
+    if jobs > 1 and recovery.machine is not None:
+        if 'fork' in multiprocessing.get_all_start_methods() and sys.platform != 'darwin' and not fresh:
+            recovery.prepare()                                        # once, for all workers to share
+            pool = multiprocessing.get_context('fork').Pool(jobs, maxtasksperchild=8)
+        elif fresh or len(p.m.methods) > 20000:                       # below that, one process is done before fresh ones have read the code
+            fit, need = memory.fitting(jobs, 2)                       # more than now, as the machine code is not taken apart yet
+            if fit < jobs:
+                log(f'Il2Cpp: {fit} of {jobs} processes at once: each needs about {need / (1 << 30):.1f} GB of memory')
+            pool = multiprocessing.get_context('spawn').Pool(min(fit, len(todo)), start, (metadata, library, out), maxtasksperchild=30)
     try:
         for name, got, problem in pool.imap_unordered(write, todo) if pool else map(write, todo):
             if problem:
