@@ -1168,6 +1168,20 @@ class EmptyStructTests(unittest.TestCase):
         self.assertIs(pushed[-1], test)
 
 
+class LeftoverTests(unittest.TestCase):
+    def test_only_an_object_where_a_number_goes_is_left_over(self):
+        x = object.__new__(lift.Lifter)
+        x.s = object.__new__(Shapes)
+        text, number, address = Type('prim', 'string'), Type('prim', 'ulong'), Type('def', 'System.IntPtr', 3, value=True)
+        x.s.simple = lambda t: 'ulong' if t is not text else None
+        held, count, unknown = (E('param', 0, 64, False, t) for t in (text, number, None))
+        self.assertTrue(x.leftover(held, number))
+        self.assertFalse(x.leftover(held, text))
+        self.assertFalse(x.leftover(held, address))
+        self.assertFalse(x.leftover(count, number))
+        self.assertFalse(x.leftover(unknown, number))
+
+
 class PinnedArrayTests(unittest.TestCase):
     def _writer(self, elem, with_null=True, with_len=True):
         arr_t = Type('array', '', of=elem, rank=1)

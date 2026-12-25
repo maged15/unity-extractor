@@ -3288,6 +3288,8 @@ class Lifter:
             if a < at or a + m > at + n:
                 self.leave_home(o)
             w = real(v if m == n else self.slice(v, a - at, m, n))
+            if m == 8 and self.leftover(w, x):
+                self.leave_home(o)                  # an object where the struct has a number: another variable's turn
             if m == 8 and self.s.reference(x) and (w.f or w.op == 'cat' and not all(isc(real(q), 0) or real(q).op == 'undef' for q in w.a)):
                 self.vacate(o)
             if m == 8 and w.op == 'cat' and self.natural(x)[1] and not any(real(q).op in ('phi', 'undef') for q in w.a) and not all(real(q).op in ('const', 'fconst') for q in w.a):
@@ -3518,7 +3520,7 @@ class Lifter:
                     v = self.read_leaf(self.stack_load, off + o, n, x)
                 except Unknown:
                     continue
-                if v.op != 'undef' and not (v.op == 'cat' and any(real(q).op == 'undef' for q in v.a)):
+                if v.op != 'undef' and not (v.op == 'cat' and any(real(q).op == 'undef' for q in v.a)) and not self.leftover(v, x):
                     rows.append((path, v, x))
         self.lent += [(q, off, size) for q in self.trys if self.b in q.body]
         self.vars.append(t)
@@ -3535,6 +3537,12 @@ class Lifter:
         for path, v, x in rows:
             self.emit(E('store', ('local', n, t, path, v), 0, False, x))
         return n
+
+    def leftover(self, v, t):
+        """An object where a number is to be: what another variable left behind in a place on the stack that is used again. No
+        number field ever holds an object, so nothing reads it; pointers can, so they stay as they are."""
+        v = real(v)
+        return v.t is not None and self.s.reference(v.t) and self.s.simple(t) is not None and not self.s.pointer(t)
 
     def bring(self, off, t, n):
         if off in self.housed and self.housed[off][1] == n:
