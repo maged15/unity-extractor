@@ -321,6 +321,16 @@ class RepeatedChecks(unittest.TestCase):
         self.assertFalse(self.kept_in_try(('cmp', 'edi, 4'), 'mov eax, dword ptr [rsi + rdi*4]', 'jae 0x28'))
 
 
+class RoomOnTheStack(unittest.TestCase):
+    def test_parts_of_a_register_that_holds_nothing(self):
+        empty = E('undef', 'rax', 32)
+        self.assertTrue(lift.room(empty))
+        self.assertTrue(lift.room(E('tr', (E('shr', (empty, E('const', 24, 8)), 32),), 8)))
+        self.assertFalse(lift.room(E('tr', (E('param', 0, 32),), 8)))
+        self.assertFalse(lift.room(E('const', 0, 32)))
+        self.assertFalse(lift.room(E('shr', (empty, E('param', 0, 8)), 32)))
+
+
 class ConstructorsAndWidening(unittest.TestCase):
     def lifter(self, methods, full, code_of, contents_map):
         x = object.__new__(lift.Lifter)

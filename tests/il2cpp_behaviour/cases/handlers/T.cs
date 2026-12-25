@@ -264,4 +264,29 @@ public static class T
         return box.a + i;
     }
     public static int M0026(int k) { log = ""; count = 0; return Chosen2(k); }
+
+    // the flag of the lock lies where the method only made room on the stack
+    static readonly System.Random shared = new System.Random(5); [ThreadStatic] static System.Random own;
+    [MethodImpl(MethodImplOptions.NoInlining)] static void Fill(char[] a)
+    {
+        if (a == null) throw new ArgumentNullException("a");
+        var r = own;
+        if (r == null) { int seed; lock (shared) seed = shared.Next(); own = r = new System.Random(seed); }
+        for (int i = 0; i < a.Length; i++) a[i] = (char)(r.Next() % 256);
+    }
+    public static int M0027(int k) { log = ""; own = null; var a = (k & 7) == 7 ? null : new char[k & 7]; Fill(a); int n = 0; foreach (char c in a) n = n * 31 + (c > 255 ? 1 : 2); return n; }
+
+    // the exact type of a caught error, asked for its own fields behind a filter, with another catch after it
+    class Reply : Exception { public long code; public string more; public Reply(long c) : base("reply") { code = c; more = "m" + c; } }
+    interface IMeter { int Read(int k); int Reset(); }
+    class Meter : IMeter { public int n; public int Read(int k) { log += "r"; if (k > 40) throw new Reply(k * 10L); if (k < 0) throw new Bad(k); return n += k; } public int Reset() { n = 0; return 1; } }
+    class Loud : IMeter { public int Read(int k) { log += "l" + k; return -k; } int IMeter.Reset() { log += "z"; return 2; } }
+    static IMeter meter;
+    [MethodImpl(MethodImplOptions.NoInlining)] static int Ask(int k)
+    {
+        try { int n = meter.Read(k); return n + meter.Reset(); }
+        catch (Reply e) { if (e.code == 410) { log += e.more; return 1; } if (e.code > 500) { log += "big" + e.code; return 2; } log += e.Message; return (int)e.code; }
+        catch (Exception e) { log += "e" + e.GetType().Name; return 3; }
+    }
+    public static int M0028(int k) { log = ""; meter = (k & 1) == 0 ? (IMeter)new Meter() : new Loud(); int n = Ask(k) + Ask(k * 5 + 1); meter = new Meter(); return n * 3 + Ask(41) + Ask(77) + Ask(-k - 1); }
 }
