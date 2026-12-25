@@ -37,7 +37,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   a struct, so a later change showed in both. The code for classes cannot show such a copy; now the code for a struct decides,
   and where that cannot be read the method is refused. 0.2.0 has this fault.
 - Il2Cpp, **wrong result**: in a loop around `try` and `finally`, a variable that the `finally` block works out anew for the next
-  round could be worked out twice.
+  round could be worked out twice. 0.2.0 has this fault.
 - Il2Cpp: internal errors that cost a method, and methods with thousands of blocks took longer than they had to.
 - Il2Cpp: a pointer or number and an object could stand in for each other in recovered code, which crashed Unity's Mono at run
   time. Known null values are written right now; the rest is refused with an error that says so.
