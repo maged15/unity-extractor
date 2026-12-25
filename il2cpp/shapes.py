@@ -1,5 +1,5 @@
 """How types lie in memory, and in which registers and stack slots calls pass them."""
-import functools
+import bisect, functools
 
 from assembly import FULL
 from program import Type, prim
@@ -29,6 +29,7 @@ class Native(Exception):
 class Shapes:
     def __init__(self, program):
         self.p, self.m, self.w = program, program.m, program.w
+        self.sorted = {}                                                 # for near()
 
     # ---- types ---------------------------------------------------------------------------------
     def put(self, t, cls=(), own=()):
@@ -166,6 +167,27 @@ class Shapes:
         for o, f, x in self.fields(t):
             out += [(o + a, n, ((f, t), *path), y) for a, n, path, y in self.leaves(x)]
         return out
+
+    @functools.lru_cache(None)
+    def below(self, t):
+        """({path of a value or a struct in a struct: the paths of the simple values in it}, the fields those end with)"""
+        out = {}
+        for _, _, p, _ in self.leaves(t):
+            for n in range(len(p) + 1):
+                out.setdefault(p[:n], []).append(p)
+        return out, {p[-1][0] for p in out[()]}
+
+    def near(self, rows, off, n):
+        """Those of leaves(), inside() or statics() that n bytes at an offset touch, in the same order. A struct can have thousands."""
+        if len(rows) < 50:
+            return [r for r in rows if r[0] < off + n and off < r[0] + r[1]]
+        known = self.sorted.get(id(rows))
+        if known is None or known[0] is not rows:
+            order = sorted(range(len(rows)), key=lambda i: rows[i][0])
+            known = self.sorted[id(rows)] = rows, order, [rows[i][0] for i in order], max(r[1] for r in rows)
+        _, order, starts, most = known
+        found = order[bisect.bisect_right(starts, off - most):bisect.bisect_left(starts, off + n)]
+        return [rows[i] for i in sorted(found) if off < rows[i][0] + rows[i][1]]
 
     @functools.lru_cache(None)
     def inside(self, t):

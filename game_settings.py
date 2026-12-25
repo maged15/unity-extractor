@@ -22,9 +22,17 @@ using UnityEngine;
 namespace UnityExtractor
 {
     /// <summary>Sets up Addressables the way the shipped game had it: same groups, addresses, labels and GUIDs
-    /// (listed in AddressableAssets.tsv in the project folder). Run it once: Tools > Recovered project.</summary>
+    /// (listed in AddressableAssets.tsv in the project folder). The editor does it when it first opens the project; a build
+    /// from the command line has to call Run before. Tools > Recovered project does it again.</summary>
     public static class AddressablesSetup
     {
+        [InitializeOnLoadMethod]
+        static void Once()
+        {
+            if (!AddressableAssetSettingsDefaultObject.SettingsExists)
+                EditorApplication.delayCall += () => { if (!AddressableAssetSettingsDefaultObject.SettingsExists) Run(); };
+        }
+
         [MenuItem("Tools/Recovered project/Set up Addressables")]
         public static void Run()
         {

@@ -794,6 +794,7 @@ class Recover:
             self.code.skip_plugins = self.skip_plugins
             self.code.native_files = {f.name.lower() for f in game_settings.native_files(self.data, self.skip_plugins)}
             self.code.run(self.version)
+            pipeline.use_packages(self)
         self.step(0.3, 'Finding prefabs and shaders')
         game_settings.write(self)
         self.lists_roots = tuple(int(x) for x in re.findall(r'\d+', self.version)[:2]) >= (2022, 2)

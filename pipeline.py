@@ -1,10 +1,13 @@
-"""The renderer settings of the Universal Render Pipeline.
+"""Shaders that belong to a package, and the renderer settings of the Universal Render Pipeline.
 
 A renderer and its PostProcessData name shaders that belong to the pipeline's code. A build has copies of them, which only go with the
 version of the package that the game was made with. The recovered settings name the package's own, as the game's project did, so the
-project also draws after Unity has moved it to a newer package."""
-import re
+project also draws after Unity has moved it to a newer package. The same goes for every other shader of a package: version 14 of the pipeline
+sets other keywords for shadows than version 10, so a copy from a game made with 10 draws none."""
+import json, re
 from pathlib import Path
+
+import broken
 
 RENDERER = 'de640fe3d0db1804a85f9fc8f5cadab6'                       # ForwardRendererData up to version 11, UniversalRendererData from 12 on
 SHADERS = {'blitPS': 'c17132b1f77d20942aa75f8429c0f8bc', 'copyDepthPS': 'd6dae50ee9e1bfa4db75f19f99355220', 'samplingPS': '04c410c9937594faa893a11dceb85f7e',
@@ -23,6 +26,57 @@ def renderer(text):
     for k, g in ASSETS.items():
         text = re.sub(r'(?m)^  %s: \{fileID: 11400000, .*\}$' % k, lambda _: f'  {k}: {{fileID: 11400000, guid: {g}, type: 2}}', text)
     return text
+
+
+def same_shader(table, kind, name, parts):
+    """The GUID of a package's shader of that name, if it has all the properties (a compute shader: kernels) that the shipped one has."""
+    guid, has = table.get(kind, {}).get(name, (None, ()))
+    return guid if guid and set(parts) <= set(has) else None
+
+
+def parts_of(kind, tree):
+    """(name, properties or kernels) of a shipped shader."""
+    if kind == 'compute':
+        return tree['m_Name'], {k['name'] for v in tree.get('variants', ()) for k in v.get('kernels', ())}
+    form = tree['m_ParsedForm']
+    return form['m_Name'], {p['m_Name'] for p in form['m_PropInfo']['m_Props']}
+
+
+def use_packages(r):
+    """The project uses a package's shaders where it uses the package, not the copies in the game."""
+    known = json.loads((Path(__file__).parent / 'package_shaders.json').read_text(encoding='utf-8'))
+    used, todo = set(), list(r.code.packages if r.code else ())
+    while todo:                                                          # with what those packages bring in
+        p = todo.pop()
+        if p not in used:
+            used.add(p)
+            todo += r.code.table.get(p, {}).get('needs', ())
+    tables, moved, differ = {p: known[p] for p in sorted(used & known.keys())}, {}, []
+    for f in list(r.files.values()) if tables else ():
+        kind = {'.shader': 'shaders', '.compute': 'compute'}.get(Path(f.rel).suffix)
+        if f.kind != 'raw' or not kind or not f.objects:
+            continue
+        at, pid = f.objects[0][:2]
+        sf = r.b.side.env.get_cab(at) or r.b.side.file(at)
+        tree = broken.tree(sf.objects[pid])
+        if tree is None:
+            continue
+        name, parts = parts_of(kind, tree)
+        guid = next((g for t in tables.values() if (g := same_shader(t, kind, name, parts))), None)
+        if guid:
+            moved[f.guid] = guid
+            r.taken.discard(f.rel.lower())
+            del r.files[f.guid]
+        elif any(name in t.get(kind, ()) for t in tables.values()):
+            differ.append(name)
+    for k, (fid, guid, kind) in r.at.items():
+        if guid in moved:
+            r.at[k] = fid, moved[guid], kind
+    if moved:
+        r.stats['shaders of packages used instead of copies'] += len(moved)
+    if differ:
+        r.notes['shader differs from the one in its package, recovered copy used'] += differ
+    return moved
 
 
 def own_resources(project, files):

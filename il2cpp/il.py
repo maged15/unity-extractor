@@ -802,12 +802,38 @@ class Writer:
             self.push(x)
             self.push(y)
             if path:
-                self.token(0x8f, self.asm.token(real(x).t.of))
+                self.element(x, 0x8f)
         elif kind == 'local':
             if path:
                 self.ldloca(y if isinstance(y, int) else x)
         for f, owner in path[:-1]:
             self.step_into(f, owner, True, kind == 'statics' and f == path[0][0], write)
+
+    def element(self, x, code):
+        """The instruction for an element of an array; one of several dimensions has methods for it."""
+        t = real(x).t.plain()
+        if t.rank == 1:
+            return self.token(code, self.asm.token(t.of))
+        name, back, last = {0x8f: ('Address', b'\x10' + self.asm.sig(t.of), b''), 0xa3: ('Get', self.asm.sig(t.of), b''), 0xa4: ('Set', b'\x01', self.asm.sig(t.of))}[code]
+        self.of_array(t, 0x28, name, t.rank + bool(last), back + b'\x08' * t.rank + last)
+
+    def of_array(self, t, code, name, n, signature):
+        self.token(code, self.asm.member(self.asm.token(t), name, b'\x20' + packed(n) + signature))
+
+    def one_index(self, e):
+        """Refuses an index that still has the length of a dimension in it: a loop that counts places, not rows."""
+        todo, seen = list(e.a), set()
+        while todo:
+            x = real(todo.pop())
+            if id(x) in seen or x.op in ('sx', 'zx') and real(x.a[0]).w == 32:
+                continue
+            seen.add(id(x))
+            if x.op == 'len' and len(x.a) == 2:
+                raise Unknown('a place in an array of several dimensions, counted by itself')
+            if x.op == 'phi':
+                todo += [v for _, v in x.a['args']]
+            elif x.op not in STATEMENTS:
+                todo += self.parts(x)
 
     def step_into(self, f, owner, address, static=False, write=False):
         if not self.reach(f):
@@ -876,7 +902,7 @@ class Writer:
             f, owner = path[-1]
             return self.step_into(f, owner, False, kind == 'statics' and len(path) == 1)
         if kind == 'elem':
-            self.token(0xa3, self.asm.token(real(x).t.of))
+            self.element(x, 0xa3)
         elif kind == 'local':
             self.ldloc(x)
         else:
@@ -923,7 +949,7 @@ class Writer:
                 raise Unknown(f'a write to the hidden field {owner.name}.{self.m.string(self.m.fields[f].name)}')
             self.token(0x80 if kind == 'statics' and len(path) == 1 else 0x7d, self.asm.field_token(f, owner))
         elif kind == 'elem':
-            self.token(0xa4, self.asm.token(real(x).t.of))
+            self.element(x, 0xa4)
         elif kind == 'local':
             self.stloc(x)
         else:
@@ -1047,6 +1073,11 @@ class Writer:
             self.token(0xfe1c, self.asm.token(a[2]))
             self.op(0x5a)
             return self.op(0x58)
+        if op == 'indices':
+            self.one_index(e)
+            for x in a:
+                self.push(x)
+            return None
         if op == 'const':
             self.op(0x21, struct.pack('<Q', a)) if e.w == 64 else self.number(mc.SIGN(a, 32) if e.w == 32 else a)
         elif op == 'fconst':
@@ -1551,12 +1582,21 @@ class Writer:
                 self.push_as(v, t)
             self.token(0x73, self.asm.method_token(k, owner))
         elif op == 'newarr':
-            self.push(a[0])
-            self.token(0x8d, self.asm.token(e.t.of))
+            for x in a:
+                self.push(x)
+            if len(a) == 1:
+                self.token(0x8d, self.asm.token(e.t.of))
+            else:
+                self.of_array(e.t.plain(), 0x73, '.ctor', len(a), b'\x01' + b'\x08' * len(a))
         elif op == 'len':
             self.push(a[0])
-            self.op(0x8e)
-            self.op(0x69)
+            if len(a) == 2:
+                self.number(a[1])
+                k, owner = self.x.library('System.Array', 'GetLength'), Type('def', 'System.Array', self.p.find['System.Array'])
+                self.token(0x6f, self.asm.method_token(k, owner))
+            else:
+                self.op(0x8e)
+                self.op(0x69)
         elif op == 'box':
             self.push_as(a[0], e.t)
             self.token(0x8c, self.asm.token(e.t))
@@ -1644,7 +1684,7 @@ class Writer:
                 if self.uses[id(e)] and e.op not in ('store', 'throw', 'begin', 'boxed', 'helped'):
                     self.home[id(e)] = self.local(self.type_for(e))
             elif e.block is not None and e.op not in RUNTIME and e.op not in ('local', 'sp', 'usage', 'text', 'unbox', 'addr', 'undef'):
-                if e.op == 'table' or self.uses[id(e)] > 1 and e.op not in ('part', 'zx', 'sx', 'tr', 'lo', 'hi') and not (e.op == 'select' and mc_mask(e)):
+                if e.op == 'table' or self.uses[id(e)] > 1 and e.op not in ('part', 'zx', 'sx', 'tr', 'lo', 'hi', 'indices') and not (e.op == 'select' and mc_mask(e)):
                     keep[e.block.index].append(e)
         self.present(keep)
         order = {b.index: i for i, b in enumerate(self.blocks)}

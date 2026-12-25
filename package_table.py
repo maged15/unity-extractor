@@ -4,6 +4,8 @@
 A recovered project uses real packages instead of decompiled copies of them, so references must carry
 the GUIDs the packages' own .meta files have. They do not change between versions of a package.
 Usage: package_table.py [--manifest manifest.json] <package folder> [<package folder> ...] <out.json>
+       package_table.py --shaders <package folder> [<package folder> ...] <out.json>
+       --shaders: package_shaders.json instead, the same for the shaders and compute shaders
        --manifest: take the address of packages that come from git, not from Unity's registry
        (a package folder holds one folder per package: Library/PackageCache, BuiltInPackages)
 """
@@ -55,7 +57,41 @@ def package(folder):
     return sources, {k: v for k, v in dlls.items() if v}
 
 
+NAMED = re.compile(r'^\s*Shader\s*"([^"]+)"', re.M)
+KERNEL = re.compile(r'^\s*#pragma\s+kernel\s+(\w+)', re.M)
+PROPERTY = re.compile(r'^\s*(?:\[[^\n]*?\]\s*)*(\w+)\s*\(\s*"', re.M)
+
+
+def shaders(folder):
+    """{name: [guid, its properties]} of the shaders in one package; a compute shader has its file's name and its kernels."""
+    out = {}
+    for f in sorted(folder.rglob('*')):
+        if f.suffix not in ('.shader', '.compute') or any(part.endswith('~') for part in f.relative_to(folder).parts) or not guid_of(f):
+            continue
+        if f.suffix == '.compute':
+            out.setdefault('compute', {})[f.stem] = [guid_of(f), sorted(set(KERNEL.findall(f.read_text(encoding='utf-8-sig', errors='replace'))))]
+            continue
+        t = re.sub(r'/\*.*?\*/|//[^\n]*', '', f.read_text(encoding='utf-8-sig', errors='replace'), flags=re.S)
+        name = NAMED.search(t)
+        if name:
+            out.setdefault('shaders', {})[name[1]] = [guid_of(f), sorted(set(PROPERTY.findall(t.split('SubShader')[0])))]
+    return out
+
+
+def shader_table(args):
+    out = {}
+    for root in map(Path, args[:-1]):
+        for folder in sorted(p for p in root.iterdir() if (p / 'package.json').exists()):
+            name = json.loads((folder / 'package.json').read_text(encoding='utf-8-sig'))['name']
+            if name not in out and (found := shaders(folder)):
+                out[name] = found
+    Path(args[-1]).write_text(json.dumps(out, indent=0, sort_keys=True))
+    print(len(out), 'packages,', sum(len(p.get('shaders', ())) for p in out.values()), 'shaders,', sum(len(p.get('compute', ())) for p in out.values()), 'compute shaders')
+
+
 def main():
+    if sys.argv[1] == '--shaders':
+        return shader_table(sys.argv[2:])
     args, sources_of, out = sys.argv[1:], {}, {}
     if args[0] == '--manifest':
         sources_of = {k: v for k, v in json.loads(Path(args[1]).read_text(encoding='utf-8'))['dependencies'].items() if '://' in v}

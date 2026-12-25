@@ -6,6 +6,8 @@ public class Own : Exception { public int code; public Own(int code) : base("own
 public struct S { public int a; public float f; }
 public class Node { public Node next; public int v; }
 
+public static class Counter<X> { public static int value; }
+
 public static class T
 {
 #if CHANGED
@@ -45,8 +47,16 @@ public static class T
     public static void M0017(int k) { if (Other != 0) Console.Error.Write("e"); }
     public static void M0018(int k) { if (k == -2147483648) count = Other; }
     public static void M0019(int k) { big = new int[200000]; big[199999] = Other; }
+    static Array Grid(int row, int col) { return Array.CreateInstance(typeof(int), new[] { 2, 3 }, new[] { row, col }); }
+    public static Array M0020(int k) { return Grid(Other, 0); }
+    public static Array M0021(int k) { return Grid(0, -Other); }
+    public static object M0022(int k) { try { return Grid(Other, 0).GetValue(0, 0); } catch (IndexOutOfRangeException) { return "outside"; } }
+    public static Array M0023(int k) { return new int[2 + Other, 3 - Other]; }
+    public static void M0024(int k) { Counter<int>.value = Other; }
+    public static void M0025(int k) { Counter<Node[]>.value = Other; }
     public static int M8000(int k) { if (Other != 0) throw new NotImplementedException("Not recovered from Il2Cpp: made up"); return k; }
     public static int M8001(int k) { try { if (Other != 0) throw new NotImplementedException("Not recovered from Il2Cpp: made up"); } catch (Exception) { } return k; }
     public static float M9000(int k) { count = k; list = new Node { v = k }; return Nan(k & 7); }
+    public static Array M9002(int k) { Counter<string>.value = k; return Grid(1, -1); }
     public static void M9001(int k) { throw new Own(k); }
 }

@@ -10,21 +10,34 @@ import metadata as md
 from metadata import ARRAY, BYREF, CLASS, ELEMENT, GENERICINST, MVAR, PTR, SZARRAY, VALUETYPE, VAR
 
 
+class Key(tuple):
+    """A tuple that knows its hash."""
+    def __hash__(self):
+        return self.hash
+
+
 class Type:
     """A type as the program refers to it. kind is one of prim, def, inst, var, array, ptr."""
-    __slots__ = ('kind', 'name', 'index', 'args', 'of', 'rank', 'byref', 'value', 'attrs')
+    __slots__ = ('kind', 'name', 'index', 'args', 'of', 'rank', 'byref', 'value', 'attrs', 'known')
 
     def __init__(self, kind, name='', index=-1, args=(), of=None, rank=1, byref=False, value=False, attrs=0):
         self.kind, self.name, self.index, self.args, self.of, self.rank, self.byref, self.value, self.attrs = kind, name, index, args, of, rank, byref, value, attrs
+        self.known = None                                            # what key() gave: nothing in it changes after this
 
     def key(self):
+        if self.known is None:
+            k = self.known = Key(self.whole_key())
+            k.hash = tuple.__hash__(k)
+        return self.known
+
+    def whole_key(self):
         return (self.kind, self.name, self.index, tuple(a.key() for a in self.args), self.of.key() if self.of else None, self.rank, self.byref)
 
     def __eq__(self, o):
-        return isinstance(o, Type) and self.key() == o.key()
+        return self is o or isinstance(o, Type) and self.key() == o.key()
 
     def __hash__(self):
-        return hash(self.key())
+        return self.key().hash
 
     def plain(self):
         return self if not self.byref else Type(self.kind, self.name, self.index, self.args, self.of, self.rank, False, self.value)

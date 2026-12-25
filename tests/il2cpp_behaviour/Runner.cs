@@ -36,7 +36,7 @@ static class Compare
         else
         {
             if (!t.IsValueType) { if (seen.TryGetValue(o, out var at)) { s.Append('@').Append(at); return; } seen[o] = seen.Count; }
-            if (o is Array grid && grid.Rank > 1) for (int i = 0; i < grid.Rank; i++) s.Append(grid.GetLength(i)).Append('x');
+            if (o is Array grid) for (int i = 0; i < grid.Rank; i++) s.Append('[').Append(grid.GetLowerBound(i)).Append(',').Append(grid.GetLength(i)).Append(']');
             if (o is Delegate g) foreach (var one in g.GetInvocationList()) { s.Append(one.Method.DeclaringType).Append('.').Append(one.Method.Name).Append(' '); Show(s, one.Target, seen, depth + 1); }
             else if (o is IEnumerable all && (o is Array || t.Namespace?.StartsWith("System") == true)) { s.Append('['); foreach (var x in all) { Show(s, x, seen, depth + 1); s.Append(','); } s.Append(']'); }
             else Fields(s, o, seen, depth, _ => true);
@@ -65,10 +65,37 @@ static class Compare
         return s.ToString();
     }
 
+    // Closed generic types that an assembly names, such as Counter<int>: each has static fields of its own.
+    // Those that only come about inside other generic code are not found: a case has to show them itself.
+    static IEnumerable<Type> Closed(Assembly a)
+    {
+        for (int i = 1; ; i++)
+        {
+            Type t;
+            try { t = a.ManifestModule.ResolveType(0x1B000000 | i); }
+            catch (ArgumentOutOfRangeException) { yield break; }
+            catch (Exception) { continue; }                                    // it stands for a parameter
+            while (t.HasElementType) t = t.GetElementType();
+            if (t.IsConstructedGenericType && !t.ContainsGenericParameters) yield return t;
+        }
+    }
+
+    // The type of the same name in other files; what the runtime brings is the same for both sides
+    static Type Same(Type t, List<Assembly> files, HashSet<Assembly> mine)
+    {
+        if (t.IsConstructedGenericType)
+        {
+            var d = Same(t.GetGenericTypeDefinition(), files, mine); var args = t.GetGenericArguments().Select(x => Same(x, files, mine)).ToArray();
+            return d == null || args.Contains(null) ? null : d.MakeGenericType(args);
+        }
+        if (t.IsArray) { var e = Same(t.GetElementType(), files, mine); return e == null ? null : t.IsSZArray ? e.MakeArrayType() : e.MakeArrayType(t.GetArrayRank()); }
+        return mine.Contains(t.Assembly) ? files.Select(a => a.GetType(t.FullName)).FirstOrDefault(x => x != null) : t;
+    }
+
     const string TooMuch = "too much to compare: ", Hung = "did not return";
 
     // One call in a fresh load of the assemblies: what it returned or threw, what it printed, and every static field afterwards
-    static (string, bool) Call(string dll, string dir, string[] types, string name, int k)
+    static (string, bool) Call(string dll, string dir, Type[] types, HashSet<Assembly> mine, string name, int k)
     {
         var side = new Side(dir); var s = new StringBuilder(); var print = new StringWriter(); var stub = false;
         var thread = new Thread(() =>
@@ -91,7 +118,7 @@ static class Compare
             foreach (var type in types)
                 try
                 {
-                    var t = files.Select(a => a.GetType(type)).FirstOrDefault(t => t != null);
+                    var t = Same(type, files, mine);
                     if (t == null) { s.Append(" | no type ").Append(type); continue; }
                     foreach (var q in t.GetFields(Statics).Where(q => !q.IsLiteral).OrderBy(q => q.Name, StringComparer.Ordinal))
                     {
@@ -118,7 +145,9 @@ static class Compare
         };
         var first = new Side(originals);
         var mine = Directory.GetFiles(originals, "*.dll").Select(first.LoadFromAssemblyPath).ToArray();
-        var types = mine.SelectMany(a => a.GetTypes()).Where(t => !t.ContainsGenericParameters && !t.FullName.Contains('<')).Select(t => t.FullName).OrderBy(n => n, StringComparer.Ordinal).ToArray();
+        var types = mine.SelectMany(a => a.GetTypes()).Where(t => !t.ContainsGenericParameters && !t.FullName.Contains('<'))
+            .Concat(mine.SelectMany(Closed).Distinct().Where(t => mine.Contains(t.Assembly) && !t.ToString().Contains('<'))).OrderBy(t => t.ToString(), StringComparer.Ordinal).ToArray();
+        var known = mine.ToHashSet();
         var main = Path.Combine(originals, "Assembly-CSharp.dll");
         var entries = mine.Select(a => a.GetType("T")).First(t => t != null).GetMethods(Statics)
             .Where(m => Regex.IsMatch(m.Name, @"^M\d+$") && m.GetParameters().Select(p => p.ParameterType).SequenceEqual(new[] { typeof(int) }))
@@ -134,9 +163,9 @@ static class Compare
             foreach (var k in inputs)
             {
                 o.WriteLine($"IN original k={k}"); o.Flush();
-                var (want, _) = Call(main, originals, types, name, k);
+                var (want, _) = Call(main, originals, types, known, name, k);
                 o.WriteLine($"IN recovered k={k}"); o.Flush();
-                var (got, reached) = Call(dll, libs, types, name, k);
+                var (got, reached) = Call(dll, libs, types, known, name, k);
                 hung = want == Hung || got == Hung;
                 if (reached) stub = true;
                 else if (got != want || hung || want.StartsWith(TooMuch))

@@ -1,8 +1,9 @@
 """Checks that need no game: python -m unittest discover tests
 
 Everything here is made up on the spot. Tests that need ffmpeg are skipped without it."""
-import io, json, random, re, shutil, struct, subprocess, sys, tarfile, tempfile, unittest, zlib
+import collections, io, json, random, re, shutil, struct, subprocess, sys, tarfile, tempfile, unittest, zlib
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -696,6 +697,22 @@ MonoBehaviour:
         self.assertIn('  shaders:\n    blitPS: {fileID: 4800000, guid: c17132b1f77d20942aa75f8429c0f8bc', text)
         self.assertNotIn('tileDepthInfoPS', text)
         self.assertTrue(text.endswith('type: 3}\n  m_OpaqueLayerMask:\n    m_Bits: 55\n'))
+
+    def test_shaders_of_a_used_package_are_not_copied(self):
+        import pipeline
+        lit = '933532a4fcc9baf4fa0491de14d08ed7'
+        def shader(name, *props):
+            return {'m_ParsedForm': {'m_Name': name, 'm_PropInfo': {'m_Props': [{'m_Name': p} for p in props]}}}
+        trees = {1: shader('Universal Render Pipeline/Lit', '_BaseMap', '_Cutoff'), 2: shader('Universal Render Pipeline/Unlit', '_BaseMap', '_Mine'), 3: shader('Mine/Toon', '_BaseMap')}
+        for packages, left in ((['com.unity.render-pipelines.universal'], ['b', 'c']), (['com.unity.timeline'], ['a', 'b', 'c'])):
+            sf = SimpleNamespace(objects={k: SimpleNamespace(read_typetree=lambda t=t: t, type=SimpleNamespace(name='Shader'), path_id=k) for k, t in trees.items()})
+            files = {g: SimpleNamespace(rel=f'Assets/Shader/{g}.shader', kind='raw', guid=g, objects=[('x', n, 4800000)]) for n, g in enumerate('abc', 1)}
+            r = SimpleNamespace(files=files, taken={f.rel.lower() for f in files.values()}, at={('x', n): (4800000, g, 3) for n, g in enumerate('abc', 1)}, stats=collections.Counter(), notes=collections.defaultdict(list),
+                                b=SimpleNamespace(side=SimpleNamespace(env=SimpleNamespace(get_cab=lambda n: None), file=lambda n: sf)), code=SimpleNamespace(packages=dict.fromkeys(packages), table={}))
+            pipeline.use_packages(r)
+            self.assertEqual(sorted(r.files), left)
+            self.assertEqual(r.at[('x', 1)][1], lit if len(left) == 2 else 'a')
+            self.assertEqual(r.notes['shader differs from the one in its package, recovered copy used'], ['Universal Render Pipeline/Unlit'] if len(left) == 2 else [])
 
     def test_the_guid_the_old_class_had(self):
         import scripts

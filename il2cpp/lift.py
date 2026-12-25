@@ -1722,7 +1722,7 @@ class Lifter:
         terms, off = self.split(addr)
         if not terms:
             return 'fixed', None, None, off & mc.MASK[64]
-        bases = [(x, k) for x, k in terms if k == 1 and (x.op in ('klass', 'statics', 'sp', 'usage', 'rgctx', 'method', 'objklass', 'local', 'unbox', 'kfield', 'helper', 'fixed') or x.t is not None and (self.s.reference(x.t) or self.s.pointer(x.t)))]
+        bases = [(x, k) for x, k in terms if k == 1 and (x.op in ('klass', 'statics', 'sp', 'usage', 'rgctx', 'method', 'objklass', 'local', 'unbox', 'kfield', 'helper', 'fixed', 'bounds') or x.t is not None and (self.s.reference(x.t) or self.s.pointer(x.t)))]
         if not bases and len([x for x, k in terms if x.op == 'phi' and x.w == 64]) == 1 and len(terms) == 1:
             return 'loose', terms[0][0], None, off
         if len(bases) != 1:
@@ -1735,7 +1735,7 @@ class Lifter:
                 self.by_ways(rest, 'a computed place on the stack')
                 raise Unknown('a computed place on the stack')
             return 'stack', None, None, base.a + off
-        if base.op in ('klass', 'statics', 'usage', 'rgctx', 'method', 'objklass', 'kfield', 'helper'):
+        if base.op in ('klass', 'statics', 'usage', 'rgctx', 'method', 'objklass', 'kfield', 'helper', 'bounds'):
             return base.op, base, rest, off
         if base.op == 'local':
             return 'local', base.a[0], base.t.plain(), off
@@ -1763,9 +1763,11 @@ class Lifter:
                     index = binary('add', binary('mul', as_int(x), const(k // size, 64)), index)
                 base = E('at', (base, index, of), 64, False, Type('ptr', of=of))
             return 'ref', base, of, off
-        if t.kind == 'array' and (off >= 4 * self.p.w or rest):
+        if t.kind == 'array' and (not 0 <= off < 4 * self.p.w or rest):            # a negative place is an index the check before it never lets through
             size = self.s.measure(t.of)[0]
             at, inner = divmod(off - 4 * self.p.w, size)
+            if t.rank > 1:
+                return 'elem', base, self.indices(base, rest, at, size), inner
             index = const(at, 32)
             for x, k in rest:
                 if k % size:
@@ -1790,6 +1792,53 @@ class Lifter:
             if not k.value:
                 return 'obj', base, k, off
         return 'obj', base, None, off
+
+    def indices(self, base, rest, at, size):
+        """The indices into an array of several dimensions out of the one place in memory they were made into: (i * length 1 + j) * length 2 + k."""
+        if any(k % size for _, k in rest):
+            raise Unknown('an array index of another size')
+        terms, out = [(x, k // size) for x, k in rest], []
+        for d in range(base.t.rank - 1, 0, -1):
+            inner, outer, more = [], [], 0
+            for x, k in terms:
+                factors, todo = [], [x]
+                while todo:
+                    y = real(todo.pop())
+                    if y.op == 'mul':
+                        todo += y.a[::-1]
+                    else:
+                        factors.append(y)
+                n = next((i for i, y in enumerate(factors) if self.length_of(y, base) == d), None)
+                if n is None:
+                    inner.append((x, k))
+                    continue
+                left = factors[:n] + factors[n + 1:]
+                if not left:
+                    more += k
+                    continue
+                y = left[0]
+                for z in left[1:]:
+                    y = binary('mul', y, z)
+                parts, c = self.split(y)
+                outer += [(z, q * k) for z, q in parts]
+                more += c * k
+            out.append(self.index_of(inner, at))
+            terms, at = outer, more
+        return E('indices', (self.index_of(terms, at), *out[::-1]), 32)
+
+    def index_of(self, terms, at):
+        index = const(at, 32)
+        for x, k in terms:
+            i = as_int(x)
+            i = real(i.a[0]) if i.op in ('zx', 'sx') and i.a[0].w == 32 else tr(i, 32)
+            index = binary('add', binary('mul', i, const(k, 32)), index)
+        return index
+
+    def length_of(self, x, base):
+        """Which dimension of this array a 64-bit number is the length of."""
+        x = real(x)
+        x = real(x.a[0]) if x.op == 'zx' else x
+        return x.a[1] if x.op == 'len' and len(x.a) == 2 and (real(x.a[0]) is base or self.equal(x.a[0], base)) else None
 
     def count_bytes(self, x, k, size):
         """A loop that counts bytes, not elements: the next pass knows."""
@@ -1878,12 +1927,20 @@ class Lifter:
             return E('kfield', (x, off), 8 * n)
         if kind == 'helper':
             return E('kfield', (x, off), 8 * n)
+        if kind == 'bounds':
+            d, inner = divmod(off, 2 * w)
+            if y or inner or n not in (4, w) or not 0 <= d < real(x.a[0]).t.rank:
+                raise Unknown('the bounds of an array')
+            e = self.emit(E('len', (real(x.a[0]), d), 32, False, INT))
+            return e if n == 4 else zx(e, 64)
         if kind == 'char':
             return self.emit(E('call', (self.library('System.String', 'get_Chars'), Type('def', 'System.String', self.p.find['System.String']), (), (x, y), False), 16, False, prim('char')))
         if kind == 'obj' and off == 0 and n == w:
             return E('objklass', (x,), 64)
         if kind == 'elem' or kind == 'obj' and x.t.kind == 'array':
             if kind == 'obj':
+                if off == 2 * w and n == w and x.t.rank > 1:
+                    return E('bounds', (x,), 64)
                 if off == 3 * w:
                     e = self.emit(E('len', (x,), 32, False, INT))
                     return e if n == 4 else zx(e, 64)
@@ -1903,10 +1960,9 @@ class Lifter:
                 raise Unknown('parts of several array elements')
             return self.gather([(o, size, self.load(binary('add', addr, const(o)), size)) for o in range(0, n, size)], 0, n)
         got = []
-        for o, size, path, t in self.cells(kind, x, y):
-            if o < off + n and off < o + size:
-                width, f = self.natural(t)
-                got.append((o, size, self.emit(E('load', (kind, x, y, path), width, f, t))))
+        for o, size, path, t in self.s.near(self.cells(kind, x, y), off, n):
+            width, f = self.natural(t)
+            got.append((o, size, self.emit(E('load', (kind, x, y, path), width, f, t))))
         if not got:
             why = f'no field at {off:#x} of {x.t.name if isinstance(x, E) and x.t else kind}'
             self.other_class(x, why)
@@ -2086,7 +2142,7 @@ class Lifter:
             for o in range(0, n, size):
                 self.store(binary('add', addr, const(o)), self.slice(value, o, size, n), size)
             return
-        cells = [c for c in self.cells(kind, x, y) if c[0] < off + n and off < c[0] + c[1]]
+        cells = self.s.near(self.cells(kind, x, y), off, n)
         if not cells:
             why = f'no field at {off:#x} to write'
             self.other_class(x, why)
@@ -2298,8 +2354,7 @@ class Lifter:
             leaves = self.s.leaves(t) if t.value else ()
             if len(leaves) < 2:
                 continue
-            want, got = {(*path[:cut], *p) for _, _, p, _ in leaves}, {}
-            names = {p[-1][0] for p in want}
+            (below, names), front, got = self.s.below(t), path[:cut], {}
             here = lambda q: q.a[0] == kind and (q.a[1] is x or isinstance(x, E) and isinstance(q.a[1], E) and self.equal(q.a[1], x) or q.a[1] == x) and (q.a[2] is y or not isinstance(y, E) or isinstance(q.a[2], E) and self.equal(q.a[2], y))
             seen = []
             for q in reversed(self.b.stmts[-80:]):
@@ -2309,19 +2364,19 @@ class Lifter:
                     continue
                 if q.op != 'store':
                     break
-                inside = [p for p in want if p[:len(q.a[3])] == q.a[3]] if len(q.a[3]) > cut else ()
+                inside = below.get(q.a[3][cut:]) if len(q.a[3]) > cut and q.a[3][:cut] == front else None
                 if inside and here(q):
                     for p in inside:
                         got.setdefault(p, q)
-                    if len(got) == len(want):
+                    if len(got) == len(leaves):
                         break
                 elif len(q.a[3]) <= cut and here(q):
                     break
                 elif q.a[3] and q.a[3][-1][0] in names:
                     break
-            if len(got) < len(want):
+            if len(got) < len(leaves):
                 continue
-            leaf = {p: self.inner(q.a[4], p[len(q.a[3]):]) for p, q in got.items()}
+            leaf = {p: self.inner(q.a[4], p[len(q.a[3]) - cut:]) for p, q in got.items()}
             if any(v is None or v.op == 'undef' for v in leaf.values()):
                 continue
             vals = [*leaf.values(), *(real(q.a[4]) for q in got.values())]
@@ -2331,11 +2386,11 @@ class Lifter:
             keep = list(self.b.stmts)
             for q in {id(q): q for q in got.values()}.values():
                 self.b.stmts.remove(q)
-            v = self.build(t, [(p, leaf[(*path[:cut], *p)]) for _, _, p, _ in leaves])
+            v = self.build(t, [(p, leaf[p]) for _, _, p, _ in leaves])
             if v.op == 'make' and not self.hides(t):
                 self.b.stmts[:] = keep
                 continue
-            self.emit(E('store', (kind, x, y, path[:cut], v), 0, False, t))
+            self.emit(E('store', (kind, x, y, front, v), 0, False, t))
             return
 
     def inner(self, v, path):
@@ -3367,6 +3422,12 @@ class Lifter:
             self.clobber()
             self.b.defs[self.conv.result[0]] = E('text', text, 64, False, prim('string'))
             return None
+        if args[0].op == 'klass' and args[0].t.kind == 'array' and args[0].t.rank > 1 and args[1].op == 'sp' and isinstance(args[1].a, int):
+            sizes = [tr(as_int(self.stack_load(args[1].a + o * self.p.w, self.p.w)), 32) for o in range(args[0].t.rank)]
+            e = self.emit(E('newarr', tuple(sizes), 64, False, args[0].t))       # the only thing made out of these two: the array
+            self.clobber()
+            self.b.defs[self.conv.result[0]] = e
+            return e
         self.look_into(a, f'a function of the runtime at {a:#x}')
         e = self.emit(E('helper', (a, tuple(args)), 64))
         self.clobber()
