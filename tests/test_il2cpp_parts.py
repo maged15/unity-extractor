@@ -381,6 +381,27 @@ class SharedRethrow(unittest.TestCase):
         self.assertEqual(x.thrown(t_in, 'r15').op, 'lost')
 
 
+class LoopsAroundFinally(unittest.TestCase):
+    """A loop goes on with a new value: it is written before the try block is left, so before the finally block runs."""
+    def edge(self, says, same_try=False):
+        t = SimpleNamespace()
+        inside, after, last = Block(1), Block(2), Block(3)
+        phi, other = (E('phi', {'at': (2, r), 'of': (), 'kind': 'whole', 'args': []}, 64) for r in ('rbx', 'rsi'))
+        last.stmts, last.term = [E('store', ('local', 0, prim('long'), (), says(phi, other)), 0)], ('endfinally',)
+        w = object.__new__(il.Writer)
+        w.finals, w.phis, w.home = {t: {last}}, {}, {id(phi): 4, id(other): 5}
+        w.place = lambda b: ((t, 0),) if b is inside or same_try else ()
+        w.after_finally(inside, after, {4})
+
+    def test_the_old_value_is_still_read(self):
+        with self.assertRaisesRegex(Unknown, 'what a variable was before'):
+            self.edge(lambda phi, other: E('mul', (phi, E('const', 3, 64)), 64))
+
+    def test_nothing_is_lost(self):
+        self.edge(lambda phi, other: E('mul', (other, E('const', 3, 64)), 64))
+        self.edge(lambda phi, other: E('mul', (phi, E('const', 3, 64)), 64), same_try=True)
+
+
 class ObjectsAndNumbers(unittest.TestCase):
     def writer(self):
         w = object.__new__(il.Writer)

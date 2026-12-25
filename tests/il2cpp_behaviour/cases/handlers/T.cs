@@ -306,4 +306,18 @@ public static class T
         catch (Exception e) { log += e.GetType().Name + e.Message; }
         return r;
     }
+
+    // the finally block works on a variable that the loop goes on with
+    public static long M0030(int k)
+    {
+        long l = 71; int n = 0;
+        using (var e = ((IEnumerable<int>)new[] { k & 7, 2, 5 }).GetEnumerator()) while (e.MoveNext()) { int at = e.Current; try { object o = k == 8 ? (object)"no" : (object)k; n += (int)o; } finally { l = unchecked(l * 1000003L); } }
+        return l;
+    }
+    public static int M0031(int k)
+    {
+        int a = 1, b = k, i = 0; log = "";
+        while (i < 4) { try { if (i == k) throw new Bad(k); log += b; } catch (Bad e) { log += "x" + e.code; } finally { int c = a + b; a = b; b = c; i++; } }
+        return a * 100 + b;
+    }
 }

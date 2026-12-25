@@ -2057,6 +2057,8 @@ class Writer:
             if v.op == 'klass' and v.a is None:
                 raise Unknown('a value from the runtime\'s own data')
             rows.append((e, v))
+        if rows and self.finals:
+            self.after_finally(b, n, {self.home[id(e)] for e, _ in rows if id(e) in self.home})
         self.way = b, n
         for e, v in rows:
             self.push_as(v, self.type_for(e))
@@ -2064,6 +2066,26 @@ class Writer:
         for e, _ in rows[::-1]:
             self.stloc(self.home[id(e)])
         return bool(rows)
+
+    def after_finally(self, b, n, written):
+        """Variables get their new values before the try block is left, so before its finally block runs: that must not read the old ones."""
+        inside = [t for t, part in self.place(b) if t in self.finals and not part and (t, 0) not in [(u, p) for u, p in self.place(n)]]
+        todo, seen = [], set()
+        for t in inside:
+            for q in self.finals[t]:
+                todo += [*q.stmts, *q.term[1:2], *(v for e in self.phis.get(q.index, ()) for _, v in e.a['args'])]
+        while todo:
+            x = todo.pop()
+            if isinstance(x, E):
+                x = real(x)
+                if self.home.get(id(x)) in written:
+                    raise Unknown('a finally block that reads what a variable was before')
+                if x.op == 'phi' or id(x) in seen:
+                    continue
+                seen.add(id(x))
+                todo.append(x.a)
+            elif isinstance(x, (tuple, list)):
+                todo += x
 
     @staticmethod
     def within(e, rows):
