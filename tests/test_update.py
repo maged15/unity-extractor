@@ -221,6 +221,14 @@ class InPlace(Folder):
 
 
 class Export(Folder):
+    def test_an_export_that_fails_leaves_no_package(self):
+        self.file('Assets/A.txt', 'text')
+        with patch.object(tarfile.TarFile, 'addfile', side_effect=OSError('disk full')), self.assertRaisesRegex(OSError, 'disk full'):
+            self.exported('Assets/A.txt')
+        self.assertFalse((self.root / 'p.unitypackage').exists())
+        self.assertEqual(self.exported('Assets/A.txt')[0], ['Assets/A.txt'])
+        self.assertEqual([p.name for p in self.root.glob('p.unitypackage*')], ['p.unitypackage'])
+
     def exported(self, *assets):
         out = self.root / 'p.unitypackage'
         out.unlink(missing_ok=True)

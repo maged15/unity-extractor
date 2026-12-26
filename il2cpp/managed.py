@@ -60,7 +60,7 @@ def write(work):
     p, recovery, out = JOB
     image = p.m.images[i]
     name = p.m.string(image.name)
-    name = name if name.lower().endswith('.dll') else name + '.dll'
+    name = re.sub(r'[\\/:]', '_', name if name.lower().endswith('.dll') else name + '.dll')            # a name in somebody else's file must not lead out of the folder
     recovery.good, recovery.bad, recovery.reasons = 0, {}, collections.Counter()
     plain = recovery.machine is None or ENGINE.match(name[:-4]) is not None
     bodies = None if plain else Bodies(recovery)

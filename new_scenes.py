@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import editor_forms as ef, game_settings, project_files as pf, recover  # noqa: E401,E402
+import broken, editor_forms as ef, game_settings, project_files as pf, recover  # noqa: E401,E402
 from merge_assets import Merge  # noqa: E402
 from pairing import Build, Hierarchy  # noqa: E402
 
@@ -31,7 +31,11 @@ class NewScenes(recover.Recover):
         links = pickle.load(open(run / 'links.pkl', 'rb'))['links']
         self.index = pickle.load(open(run / 'project-index.pkl', 'rb'))
         self.at = {n: links[o] for n, o in d['pairs'].items() if o in links} | d['made']
-        self.taken = {rel.lower() for rel in self.index.values()} | {str(p.relative_to(out)).lower() for p in out.rglob('*')}
+        self.taken = {rel.lower() for rel in self.index.values()} | {p.relative_to(out).as_posix().lower() for p in out.rglob('*')}
+        self.code, self.codeless, self.loops, self.folders = None, False, set(), {}      # the project has its code already; looping clips are assets
+        for rel in self.index.values():                                     # its folders keep their spelling
+            for at in (i for i, c in enumerate(rel) if c == '/'):
+                self.folders.setdefault(rel[:at].lower(), rel[:at])
         self.m = m = Merge.__new__(Merge)                                   # knows which project file a script is
         m.new, m.project, m.index, m.scripts = new, project, self.index, {}
 
@@ -70,10 +74,12 @@ def main():
         rel = p.relative_to(out)
         if (project / rel).exists() and (out / str(rel)[:-5]).is_dir():
             p.unlink()
-    (run / 'new-scenes.json').write_text(json.dumps([[i, s, g] for i, s, g in added], indent=1))
+    (run / 'new-scenes.json').write_text(json.dumps([[i, s, g] for i, s, g in added], indent=1), encoding='utf-8')
     print(dict(r.stats))
+    r.notes['object not readable'] += [line for _, line in broken.take()]
     for k, v in r.notes.items():
-        print(len(v), k, v[:3])
+        if v:
+            print(len(v), k, v[:3])
     print('references without a project file:', sum(r.missing.values()), dict(r.missing.most_common(25)))
 
 

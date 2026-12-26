@@ -661,7 +661,7 @@ def read(source):
     else:
         raise SystemExit(f'{source.name}: a release is a .unitypackage, a .zip or a folder')
     for p in files:
-        if p.startswith(('/', '\\')) or '\\' in p or ':' in p or '..' in p.split('/'):
+        if pf.leads_out(p):
             raise SystemExit(f'{source.name}: the path {p} leads out of the project')
     tops = {p.split('/', 1)[0] for p in files}
     if source.suffix.lower() != '.unitypackage' and len(tops) == 1 and 'Assets' not in tops and all('/' in p for p in files):

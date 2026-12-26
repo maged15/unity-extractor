@@ -459,7 +459,7 @@ def main():
                 collect(built, built.bundle_files, sb, args.prefix), report)
         report['bundles']['unreadable'] = {'vanilla': dict(sv), 'build': dict(sb)}
         if args.out:
-            args.out.write_text(json.dumps(report, indent=1, default=str))
+            args.out.write_text(json.dumps(report, indent=1, default=str), encoding='utf-8')
         return
     lv, lb = listing(van), listing(built)
     if lv != lb:
@@ -480,9 +480,9 @@ def main():
         van.unload(lvl)
         built.unload(lvl)
         if args.out:
-            args.out.write_text(json.dumps(report, indent=1, default=str))
+            args.out.write_text(json.dumps(report, indent=1, default=str), encoding='utf-8')
     if args.out:
-        args.out.write_text(json.dumps(report, indent=1, default=str))
+        args.out.write_text(json.dumps(report, indent=1, default=str), encoding='utf-8')
 
 
 if __name__ == '__main__':

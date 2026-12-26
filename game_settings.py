@@ -319,8 +319,8 @@ def loose(r):
     streaming, own, made = data / 'StreamingAssets', bool(r.catalog), written_by_packages(w.root)
     for f in sorted(streaming.rglob('*')) if streaming.exists() else ():
         rel = f.relative_to(streaming)
-        if f.is_file() and not (own and rel.parts[0] == 'aa') and str(rel) not in made:
-            to = f'Assets/StreamingAssets/{rel}'
+        if f.is_file() and not (own and rel.parts[0] == 'aa') and rel.as_posix() not in made:
+            to = f'Assets/StreamingAssets/{rel.as_posix()}'
             w.folder(Path(to).parent)
             shutil.copyfile(f, w.root / to)
             Path(f'{w.root / to}.meta').write_text(pf.default(pf.guid_for(to)), encoding='utf-8', newline='\n')
@@ -328,10 +328,10 @@ def loose(r):
     plugins, bundles = plugin_folder(data), set()
     for f in native_files(data, r.skip_plugins):
         rel = f.relative_to(plugins)
-        to = f'Assets/Plugins/{rel}'
+        to = f'Assets/Plugins/{rel.as_posix()}'
         bundle = next((p for p in reversed(rel.parents) if p.suffix == '.bundle'), None)
         if bundle:                                                  # macOS: a folder that Unity takes for one plugin, with one .meta
-            whole = f'Assets/Plugins/{bundle}'
+            whole = f'Assets/Plugins/{bundle.as_posix()}'
             (w.root / to).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(f, w.root / to)
             if bundle not in bundles:

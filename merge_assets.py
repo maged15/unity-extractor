@@ -8,7 +8,7 @@
   - the placeholders in the staged scene edits are resolved, and the scenes written.
 Nothing is written into the project: results go to <out>, laid out like the project.
 Usage: merge_assets.py <old game> <new game> <reftypes> <ExportedProject> <run dir> <out dir> [--no-scenes] [--paths overrides.json]
-overrides.json picks the project path of new assets: {"Files": {"<file or CAB name>": {"<path id>": "Assets/..."}}}
+overrides.json picks the project path of new assets: {"<file or CAB name>/<path id>": "Assets/..."}
 """
 import collections, hashlib, json, pickle, re, sys, time, zlib
 from pathlib import Path
@@ -169,7 +169,7 @@ class Merge:
         """Project path of a new root asset: its original path when a bundle recorded it, else type folder + name."""
         obj = sf.objects[pid]
         t = obj.type.name
-        chosen = self.paths.get(sf.name.lower(), {}).get(str(pid))
+        chosen = self.paths.get(f'{sf.name}/{pid}'.lower())
         if chosen:
             if chosen.lower() in self.taken:
                 raise SystemExit(f'path override {chosen} is already used by another asset')
@@ -179,7 +179,7 @@ class Merge:
         if (sf.name, pid) in containers:
             rel = containers[(sf.name, pid)]
         else:
-            name = re.sub(r'[\\/:*?"<>|]', '_', (self.new.ident(sf, pid)[1] or t)).strip()
+            name = pf.file_name(self.new.ident(sf, pid)[1] or '') or t
             rel = f'Assets/{t}/{name}{ext}' if not bundle else f'Assets/AssetBundles/{bundle}/{t}/{name}{ext}'
         stem, n = rel[:-len(Path(rel).suffix)], 0
         while rel.lower() in self.taken:
@@ -235,7 +235,7 @@ class Merge:
                     for path, info in o.read_typetree()['m_Container']:
                         p = info['asset']
                         if not p['m_FileID'] and '.' in path.rsplit('/', 1)[-1]:
-                            containers[(sf.name, p['m_PathID'])] = f"Assets/AssetBundles/{newfolder.get(sf.name, 'new')}/" + re.sub('^assets/', '', path, flags=re.I)
+                            containers[(sf.name, p['m_PathID'])] = pf.inside(f"Assets/AssetBundles/{newfolder.get(sf.name, 'new')}/" + re.sub('^assets/', '', path, flags=re.I))
         self.inner = {(sf.name, p) for sf in self.shared for q, o in sf.objects.items() if o.type.name == 'AnimatorController'
                       for p in self.behaviours(self.new, sf, self.new.tree(sf, q))}
         for sf in self.shared:
@@ -279,11 +279,11 @@ class Merge:
                     if t in raw_files.EXTENSION:
                         ext = raw_files.EXTENSION[t](self.new, sf, q)
                     if ext and name:                                   # its file comes from another tool: fix path and GUID now
-                        rel = f"Assets/{t}/{re.sub(r'[/:]', '_', name)}{ext}"
-                        n = 0
+                        stem = f'Assets/{t}/{pf.file_name(name) or t}'
+                        rel, n = f'{stem}{ext}', 0
                         while rel.lower() in self.taken:
                             n += 1
-                            rel = f"Assets/{t}/{re.sub(r'[/:]', '_', name)}_{n}{ext}"
+                            rel = f'{stem}_{n}{ext}'
                         self.taken.add(rel.lower())
                         guid = pf.guid_for(rel)
                         self.made[(sf.name, q)] = (fid, guid, 3)
@@ -520,16 +520,16 @@ class Merge:
         for guid, (name, q, rel) in self.native.items():
             sf = self.new.side.env.get_cab(name) or self.new.side.file(name)
             to = Path(rel).with_suffix('.asset')
-            if (self.project / to).exists() or str(to).lower() in self.taken:
+            if (self.project / to).exists() or to.as_posix().lower() in self.taken:
                 to = to.with_name(to.stem + '_texture.asset')
-            self.taken.add(str(to).lower())
+            self.taken.add(to.as_posix().lower())
             path = self.out / to
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(ut.HEADER + self.new_docs(sf, q, 2800000, guid)[0][1], encoding='utf-8', newline='\n')
             Path(f'{path}.meta').write_text(f'fileFormatVersion: 2\nguid: {guid}\nNativeFormatImporter:\n  externalObjects: {{}}\n  mainObjectFileID: 2800000\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n', encoding='utf-8', newline='\n')
-            replaced.append({'guid': guid, 'old': rel, 'new': str(to)})
+            replaced.append({'guid': guid, 'old': rel, 'new': to.as_posix()})
             self.stats['textures made native'] += 1
-        (self.run / 'replaced-files.json').write_text(json.dumps(replaced, indent=1))
+        (self.run / 'replaced-files.json').write_text(json.dumps(replaced, indent=1), encoding='utf-8')
 
     def whole(self, guid):
         """Every object of a binary project file again, as text, from the new build and with its file ids."""
@@ -573,7 +573,7 @@ def main():
     m = Merge(Build(old_game, reftypes, True), Build(new_game, reftypes, True), Path(project), Path(run), Path(out))
     say = lambda s: print(f'[{time.time() - t0:.0f}s] {s}', flush=True)
     if '--paths' in sys.argv:
-        m.paths = {k.lower(): v for k, v in json.loads(Path(sys.argv[sys.argv.index('--paths') + 1]).read_text(encoding='utf-8-sig'))['Files'].items()}
+        m.paths = pf.chosen_paths(sys.argv[sys.argv.index('--paths') + 1])
     m.pair()
     say(f'{len(m.pairs)} objects paired; {dict(m.stats)}')
     m.assign()

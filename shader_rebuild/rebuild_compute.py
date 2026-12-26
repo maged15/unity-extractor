@@ -193,16 +193,16 @@ def rebuild_compute(tree: dict, target: Path, assets: Path, stamp: str | None) -
         at = lines.index('') + 1
         lines[at:at] = ['#pragma use_dxc', '#pragma require ' + ' '.join(sorted(needs))]
     folder.mkdir(parents=True, exist_ok=True)
-    rel_folder = str(folder.relative_to(assets))
-    (folder.parent / (folder.name + '.meta')).write_text(rebuild.meta_folder(rebuild.guid_for(rel_folder)))
+    rel_folder = folder.relative_to(assets).as_posix()
+    (folder.parent / (folder.name + '.meta')).write_text(rebuild.meta_folder(rebuild.guid_for(rel_folder)), encoding='utf-8', newline='\n')
     for existing in folder.glob('*.hlsl'):
         if existing.name not in files:
             existing.unlink()
             existing.with_name(existing.name + '.meta').unlink(missing_ok=True)
     for fname, text in files.items():
-        (folder / fname).write_text(text)
-        (folder / (fname + '.meta')).write_text(rebuild.meta_include(rebuild.guid_for(f'{rel_folder}/{fname}')))
-    target.write_text('\n'.join(lines) + '\n')
+        (folder / fname).write_text(text, encoding='utf-8', errors='surrogateescape', newline='\n')
+        (folder / (fname + '.meta')).write_text(rebuild.meta_include(rebuild.guid_for(f'{rel_folder}/{fname}')), encoding='utf-8', newline='\n')
+    target.write_text('\n'.join(lines) + '\n', encoding='utf-8', errors='surrogateescape', newline='\n')
     report['programs'] = len(files)
     if any(widened):
         report['precision_widened'] = True
