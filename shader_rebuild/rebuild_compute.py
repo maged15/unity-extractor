@@ -21,6 +21,7 @@ sys.path.insert(0, str(HERE))
 import cross  # noqa: E402
 import dxil  # noqa: E402
 import naming  # noqa: E402
+import plan  # noqa: E402
 import rebuild  # noqa: E402
 import spirv  # noqa: E402
 import unity_shader as us  # noqa: E402
@@ -127,21 +128,17 @@ def rebuild_compute(tree: dict, target: Path, assets: Path, stamp: str | None) -
     folder_name = f'{target.stem}_kernels'
     folder = target.parent / folder_name
     files, lines, report, widened, needs, refused = {}, [], {'name': name, 'kernels': []}, [], set(), []
-    keywords = sorted({k for kernel in variant['kernels'] for k in kernel['globalKeywords'] + kernel['localKeywords']})
-    local = sorted({k for kernel in variant['kernels'] for k in kernel['localKeywords']})
+    local = {k for kernel in variant['kernels'] for k in kernel['localKeywords']}
     lines += [f'// {name}: rebuilt from the shipped game. Every kernel is the shipped {"DXIL" if usable[0] in newer else language}',
               '// turned back into HLSL, with its reflection names restored.', '']
     for kernel in variant['kernels']:
         lines.append(f'#pragma kernel {kernel["name"]} KERNEL_{kernel["name"]}')
-    groups = {}
-    for kernel in variant['kernels']:
-        for combo, _ in kernel['variantIndices']:
-            for k in combo.split():
-                groups.setdefault('local' if k in local else 'global', set()).add(k)
-    # the shipped compute keywords are exclusive per kernel (MicroVerse's _COUNT_n)
-    for scope, kws in sorted(groups.items()):
-        directive = '#pragma multi_compile_local' if scope == 'local' else '#pragma multi_compile'
-        lines.append(f'{directive} _ ' + ' '.join(sorted(kws)))
+    # One line can turn on one of its keywords: those that are on together in a shipped program go to lines of their own.
+    combos = {frozenset(combo.split()) for kernel in variant['kernels'] for combo, _ in kernel['variantIndices']}
+    used = set().union(*combos)
+    for directive, kws in (('#pragma multi_compile', used - local), ('#pragma multi_compile_local', used & local)):
+        for group in plan.groups({c & kws for c in combos}, kws):
+            lines.append(f'{directive} _ ' + ' '.join(sorted(group)))
     lines.append('')
     for i, kernel in enumerate(variant['kernels']):
         lines.append(f'#{"if" if i == 0 else "elif"} defined(KERNEL_{kernel["name"]})')

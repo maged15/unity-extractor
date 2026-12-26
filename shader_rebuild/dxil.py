@@ -247,7 +247,6 @@ SCALARS = {1: 'float', 2: 'float2', 3: 'float3', 4: 'float4'}
 CLIP = {3: 'SV_ClipDistance', 4: 'SV_CullDistance'}
 WAVE = {349: 'Sum', 350: 'Sum', 351: 'Product', 352: 'Product', 353: 'Min', 354: 'Min', 355: 'Min', 356: 'Max', 357: 'Max', 358: 'Max', 359: 'BitAnd', 360: 'BitOr', 361: 'BitXor'}
 WIDE = ('double', 'int64_t', 'uint64_t', 'float16_t', 'int16_t', 'uint16_t')
-UNORDERED = {181: ('<', '||', '>'), 185: '>=', 187: '<=', 189: '>', 191: '<'}         # true for what is not a number, which HLSL says by turning the opposite over
 NEEDS = {'wavebasic': r'WaveIsFirstLane|WaveGetLane|IsHelperLane', 'wavevote': 'WaveActiveAll|WaveActiveAny', 'waveballot': 'WaveActiveBallot|WaveReadLaneFirst', 'waveshuffle': 'WaveReadLaneAt',
          'wavemath': r'WaveActive(?:Sum|Product|Min|Max|Bit|Count)|WavePrefix(?:Sum|Product|Count)', 'quadshuffle': r'Quad(?:Read|Any|All)',
          'int64': 'u?int64_t', 'native16bit': r'(?:float|int|uint)16_t'}
@@ -781,14 +780,8 @@ class Dxil(Vulkan):
             return self.give(a[1], E('gl_FragCoord.w', num('float')), simple=True)
         if op in (213, 214):                                         # what `ddx` compiles to
             return self.give(a[1], E(f'{"ddx" if op == 213 else "ddy"}({self.use(a[2]).text})', self.typed(a[0])))
-        if op in (181, 182, 185, 187, 189, 191):
-            x, y = self.use(a[2]), self.use(a[3])
-            if op in (181, 182):
-                e = E(f'{"!" if op == 181 else ""}({x.p} < {y.p} || {x.p} > {y.p})' if x.t.n == 1 else '', num('bool'))
-                if not e.text:
-                    raise Unsupported('ordered comparison of vectors')
-                return self.give(a[1], e)
-            return self.give(a[1], E(f'!({x.p} {UNORDERED[op]} {y.p})', self.typed(a[0]), False))
+        if op == 182:
+            return self.give(a[1], self.apart(self.use(a[2]), self.use(a[3])))
         if op in (113, 114, 115):
             x, t = self.use(a[2]), self.typed(a[0])
             if op != 115 and x.t.low:                                # the sign of the narrow number counts
