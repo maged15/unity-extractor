@@ -1,6 +1,7 @@
 """Original releases in place of library DLLs. Everything here is made up on the spot."""
 import io, json, sys, tarfile, tempfile, unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import libraries as L  # noqa: E402
@@ -107,6 +108,31 @@ def run(*calls, name='Run'):
     return cls('Toy.C', method(name, *(f'call instance void Toy.E::{c}()' for c in calls)))
 
 
+class Inlining(unittest.TestCase):
+    def library(self, calls):
+        t = L.Type('T', 'class')
+        for name, to in calls.items():
+            m = L.Method(name, ((), 'void', 0), frozenset())
+            m.body, m.calls = True, {('T', x, 0) for x in to}
+            t.methods.append(m)
+        return L.Bodies([{'T': t}])
+
+    def test_many_ways_to_one_method_are_followed_once(self):
+        """Each way was gone anew, which took for ever, and a long one was too deep for Python."""
+        many = self.library({f'm{i}': [f'm{j}' for j in (i + 1, i + 2) if j < 90] for i in range(90)})
+        self.assertIsNone(many.vanishes(('T', 'm0', 0), set()))
+        chain = {f'm{i}': [f'm{i + 1}'] for i in range(3000)}
+        self.assertEqual(self.library(chain).vanishes(('T', 'm0', 0), set()), 'not found')
+        self.assertIsNone(self.library(chain).vanishes(('T', 'm0', 0), {('m3000', 0)}))
+        self.assertIsNone(self.library({'a': ['b'], 'b': ['a']}).vanishes(('T', 'a', 0), set()))
+
+    def test_an_array_of_two_dimensions_is_one_parameter(self):
+        m = L.Method('x', ((), 'void', 0), frozenset())
+        for n, call in enumerate(('Fill(int32[0..., 0...], int32)', 'Fill(int32[])', 'Fill()', 'Fill(class Toy.B`2<int32, string>, int32[0..., 0..., 0...])')):
+            L._instruction(m, f'IL_000{n}: call void Toy.A::{call}')
+        self.assertEqual(m.calls, {('Toy.A', 'Fill', n) for n in (0, 1, 2)})
+
+
 class Outside(unittest.TestCase):
     def test_another_call_into_the_engine_is_a_difference(self):
         e = engine('Toy.E', icall('Get'), icall('TryGet'))
@@ -198,6 +224,60 @@ class Releases(unittest.TestCase):
         self.assertTrue(L.in_range('2020.3.18f1', '2019.1'))
         self.assertFalse(L.in_range('1.5.0', '[2.0,3.0)'))
         self.assertTrue(L.holds('!A || B', {'A', 'B'}))
+        have = L.defines('6000.2.7f2', True, True)
+        self.assertEqual([x for x in have if x.startswith('UNITY_6000') and x.endswith('NEWER')], ['UNITY_6000_0_OR_NEWER', 'UNITY_6000_1_OR_NEWER', 'UNITY_6000_2_OR_NEWER'])
+        self.assertIn('NET_STANDARD_2_1', have)
+        self.assertNotIn('UNITY_6000_0_OR_NEWER', L.defines('2023.2.1f1', True))
+        self.assertNotIn('NET_STANDARD_2_1', L.defines('2021.1.9f1', True, True))
+
+    def test_a_broken_file_of_a_release_costs_only_itself(self):
+        """One stopped the whole recovery."""
+        good, said = {'Assets/A/A.asmdef': b'{"name": "A", "references": null}', 'Assets/A/package.json': b'{"version": "1.0",}', 'Assets/A/version.txt': b'2.5'}, []
+        bad = {'Assets/B/B.asmdef': b'{"name": "B",,}', 'Assets/C/C.asmdef': b'{}', 'Assets/D/D.asmdef': b'[]', 'Assets/E/E.asmref': b'nothing'}
+        a, = L.definitions('toy.zip', {**good, **bad}, said.append)
+        self.assertEqual((a.name, a.data['references'], len(said)), ('A', [], 3))
+        self.assertIn('toy.zip: Assets/B/B.asmdef cannot be read as an assembly definition', said[0])
+        self.assertEqual(L.Originals.about(None, a), ('2.5', None))
+
+    def test_two_releases_of_one_name_are_both_read(self):
+        with tempfile.TemporaryDirectory() as d:
+            for v in '12':
+                Path(d, v, 'Toy').mkdir(parents=True)
+                Path(d, v, 'Toy', 'Toy.asmdef').write_text('{"name": "Toy"}')
+            Path(d, 'Other').mkdir()
+            Path(d, 'Other', 'Other.asmdef').write_text('{"name": "Other"}')
+            Path(d, 'Other', '.git').mkdir()
+            Path(d, 'Other', '.git', 'x').write_text('history')
+            o = L.Originals(SimpleNamespace(editor=Path(d), managed=Path(d), log=print), [Path(d, '1', 'Toy'), Path(d, '2', 'Toy'), Path(d, 'Other')])
+            self.assertEqual(sorted(o.releases), sorted([Path(d, '1/Toy').as_posix(), Path(d, '2/Toy').as_posix(), 'Other']))
+            self.assertEqual(sorted(x.name for x in o.definitions), ['Other', 'Toy', 'Toy'])
+            self.assertEqual(list(o.releases['Other']), ['Assets/Other.asmdef'])
+
+    def test_a_library_that_was_refused_but_is_there_as_source_is_still_referred_to(self):
+        files = {'Assets/A/A.asmdef': b'{"name": "A", "references": ["GUID:%s", "C"]}' % (b'7' * 32), 'Assets/B/B.asmdef': b'{"name": "B"}', 'Assets/B/B.asmdef.meta': b'guid: ' + b'7' * 32, 'Assets/C/C.asmdef': b'{"name": "C"}'}
+        with tempfile.TemporaryDirectory() as d:
+            o = object.__new__(L.Originals)
+            o.code = SimpleNamespace(managed=Path(d), w=pf.Writer(Path(d, 'project')), refs={}, fate={'A': 'original', 'B': 'own', 'C': 'own'}, monos=[])
+            o.definitions, o.weavers = L.definitions('toy.zip', files), {}
+            o.result = {x.name: (x if x.name == 'A' else None, None, []) for x in o.definitions}
+            read = lambda: json.loads((o.code.w.root / 'Assets/A/A.asmdef').read_text())['references']
+            o.install()
+            self.assertEqual(read(), [])
+            o.code.fate.update(B='source', C='library')                      # known only after the code of the others was tried
+            o.finish()
+            self.assertEqual(read(), ['B'])
+
+    def test_the_editors_assemblies_are_found_where_newer_versions_have_them(self):
+        for old, new, name, uses in ('MonoBleedingEdge/lib/mono/4.7.1-api', 'UnityReferenceAssemblies/unity-4.8-api', 'mscorlib', True), ('NetStandard/ref/2.0.0', 'NetStandard/ref/2.1.0', 'netstandard', False):
+            for there, want in ((old,), old), ((new,), new), ((old, new), new):
+                with tempfile.TemporaryDirectory() as d:
+                    for f in there:
+                        Path(d, f).mkdir(parents=True)
+                        Path(d, f, f'{name}.dll').touch()
+                    o = object.__new__(L.Originals)
+                    o.editor, o.code = Path(d), SimpleNamespace(managed=Path(d, 'none'), fate={}, framework=lambda: uses)
+                    refs, standard = o.framework_refs()
+                    self.assertEqual((refs, standard), ({name: Path(d, want, f'{name}.dll')}, not uses))
 
     def test_the_release_goes_into_the_project_with_its_guids(self):
         asmdef = json.dumps({'name': 'Toy', 'references': ['Missing', 'GUID:' + '9' * 32]}).encode()

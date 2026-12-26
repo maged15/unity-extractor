@@ -43,6 +43,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 - A game whose Addressables catalog is in the newer binary form is said to have one that this tool cannot read, instead of
   nothing being said. One bundle that lies in no folder no longer costs the whole catalog.
 - An export to a `.unitypackage` that fails leaves no half-written file that looks finished.
+- Own copies of packages (`--originals`): a folder with a `.git` in it was read with its whole history; one `package.json` or
+  assembly definition that cannot be read stopped everything; two versions whose folders have one name counted as one. A method
+  with `int[,]` among its parameters was never found. A package with long chains of small methods could take for ever, or stop
+  with an error. Newer editors' reference assemblies were not found, and symbols like `UNITY_6000_1_OR_NEWER` and `NETSTANDARD2_1`
+  were not set, so that such packages were refused. A definition no longer names an assembly that is not in the project.
 - The window recovered the whole game when "Only scenes" held something other than numbers, such as `0;3`. It now says so and does
   not start. It also warns before an export replaces a file whose name was typed without `.unitypackage`.
 

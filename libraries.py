@@ -12,7 +12,7 @@ from pathlib import Path, PurePosixPath
 import project_files as pf
 from package_table import SPACE, TYPE
 from package_versions import order
-from scripts import find_editor, hubs, language
+from scripts import find_editor, full_references, hubs, language
 
 # what compilers add by themselves: never part of the comparison, their methods belong to whoever uses them
 MADE = re.compile(r'(^|[./+])\'?<|^<|__JobReflectionRegistrationOutput|^UnitySourceGenerated|\$BurstDirectCall|^Microsoft\.CodeAnalysis\.|'
@@ -186,7 +186,7 @@ def _instruction(method, s):
         if at >= 0:
             owner = t[:at].rsplit(' ', 1)[-1]
             name, _, rest = t[at + 2:].partition('(')
-            count = 0 if rest.startswith(')') else rest.count(',') + 1
+            count = 0 if rest.startswith(')') else re.sub(r'\[[^\]]*\]', '', rest).count(',') + 1               # int32[0..., 0...] is one
             method.calls.add((owner, name, count))
             if number is not None and count and not op.startswith('ld'):
                 method.sinks.add((f'{owner}::{name}', number))
@@ -315,26 +315,26 @@ class Bodies:
                     todo += self.own(t, m)[1]
         return out
 
-    def vanishes(self, call, have, seen=frozenset()):
+    def vanishes(self, call, have):
         """None when inlining explains that a call is not in the machine code: everything it calls in turn is among `have`.
         Otherwise why not: 'outside' for a function of the engine or a plugin, which cannot be put in place, else why it is open."""
-        found = self.targets(call)
-        if not found:
-            return 'not found'
-        for t, m in found:
+        todo, seen = [call], set()
+        while todo:                                                 # each call once, however many ways lead to it
+            call = todo.pop()
             if call in seen:
                 continue
-            if 'virtual' in m.flags or 'abstract' in m.flags:
-                return 'virtual'
-            if not m.body:
-                return 'part of the runtime' if t.startswith('System.') else 'outside'
-            if m.unread:
-                return 'body not recovered'
-            for x in self.own(t, m)[1]:
-                if (x[1], x[2]) not in have:
-                    why = self.vanishes(x, have, seen | {call})
-                    if why:
-                        return why
+            seen.add(call)
+            found = self.targets(call)
+            if not found:
+                return 'not found'
+            for t, m in found:
+                if 'virtual' in m.flags or 'abstract' in m.flags:
+                    return 'virtual'
+                if not m.body:
+                    return 'part of the runtime' if t.startswith('System.') else 'outside'
+                if m.unread:
+                    return 'body not recovered'
+                todo += sorted((x for x in self.own(t, m)[1] if (x[1], x[2]) not in have), reverse=True)
         return None
 
 
@@ -638,10 +638,15 @@ def hidden(path):
 
 
 def read(source):
-    """{project path: bytes} of a .unitypackage, a .zip or a folder; .meta files are files of their own."""
+    """{project path: bytes} of a .unitypackage, a .zip or a folder; .meta files are files of their own. What lies in a folder
+    whose name begins with a dot is left out: in a cloned repository its whole history is in one."""
     source, files = Path(source), {}
     if source.is_dir():
-        files = {p.relative_to(source).as_posix(): p.read_bytes() for p in sorted(source.rglob('*')) if p.is_file() and not p.is_symlink()}
+        for at, folders, names in os.walk(source):
+            folders[:] = sorted(x for x in folders if not x.startswith('.'))
+            for p in (Path(at, n) for n in sorted(names)):
+                if p.is_file() and not p.is_symlink():
+                    files[p.relative_to(source).as_posix()] = p.read_bytes()
     elif source.suffix.lower() == '.zip':
         with zipfile.ZipFile(source) as z:
             files = {i.filename: z.read(i) for i in z.infolist() if not i.is_dir()}
@@ -689,17 +694,30 @@ class Definition:
         self.sources, self.scripts = [], []                            # .cs it compiles, everything in its folder
 
 
-def definitions(release, files):
+def data_of(files, path):
+    """What a JSON file holds; {} for one that cannot be read, which is as good as none."""
+    try:
+        data = json.loads(decode(files[path]))
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def definitions(release, files, log=lambda text: None):
     """The assembly definitions of a release, each with its files."""
     out = {}
-    for p, d in files.items():
+    for p in files:
         if p.endswith('.asmdef') and not hidden(p):
-            x = Definition(release, files, p, json.loads(decode(d)))
+            data = data_of(files, p)
+            if not isinstance(data.get('name'), str):
+                log(f'scripts: {release}: {p} cannot be read as an assembly definition and is left out')
+                continue
+            x = Definition(release, files, p, {**data, 'references': data.get('references') or []})
             out[x.folder] = x
     refs = {}
-    for p, d in files.items():
+    for p in files:
         if p.endswith('.asmref') and not hidden(p):
-            to = json.loads(decode(d)).get('reference', '')
+            to = data_of(files, p).get('reference', '')
             owner = next((x for x in out.values() if to in (x.name, f'GUID:{x.guid}')), None)
             refs[p.rsplit('/', 1)[0] + '/'] = owner
     for p in files:
@@ -724,7 +742,8 @@ def defines(version, il2cpp, netstandard=False):
     out = [f'UNITY_{major}', f'UNITY_{major}_{minor}', f'UNITY_{major}_{minor}_{patch}', 'UNITY_STANDALONE', 'UNITY_STANDALONE_WIN', 'UNITY_64', 'CSHARP_7_3_OR_NEWER',
            'ENABLE_IL2CPP' if il2cpp else 'ENABLE_MONO', 'ENABLE_LEGACY_INPUT_MANAGER']
     out += ['NET_STANDARD_2_0', 'NET_STANDARD'] if netstandard else ['NET_4_6']
-    releases = [(5, n) for n in range(3, 7)] + [(y, n) for y in range(2017, 2024) for n in range(1, 5 if y < 2020 else 4)] + [(6000, 0)]
+    out += ['NET_STANDARD_2_1', 'NETSTANDARD', 'NETSTANDARD2_1'] if netstandard and (major, minor) >= (2021, 2) else []
+    releases = [(5, n) for n in range(3, 7)] + [(y, n) for y in range(2017, 2024) for n in range(1, 5 if y < 2020 else 4)] + [(6000, n) for n in range(minor + 1 if major == 6000 else 1)]
     return out + [f'UNITY_{a}_{b}_OR_NEWER' for a, b in releases if (a, b) <= (major, minor)]
 
 
@@ -767,10 +786,12 @@ class Originals:
     def __init__(self, code, sources):
         """code: the scripts.Scripts of the game."""
         self.code, self.result, self.built, self.shipped, self.details = code, {}, {}, {}, {}
-        self.releases = {Path(s).name: read(s) for s in sources}
+        self.unsure, self.names = [], set()
+        names = collections.Counter(Path(s).name for s in sources)
+        self.releases = {Path(s).name if names[Path(s).name] == 1 else Path(s).as_posix(): read(s) for s in sources}       # two versions can have one name
         self.texts, self.outside = {}, None
         self.editor = code.editor or installed_editor()
-        self.definitions = [d for name, files in self.releases.items() for d in definitions(name, files)]
+        self.definitions = [d for name, files in self.releases.items() for d in definitions(name, files, code.log)]
         self.il2cpp = any(UNREAD.encode('utf-16-le') in p.read_bytes() for p in code.managed.glob('*.dll'))
         self.weavers = {d: d.data.get('references', []) for d in self.definitions if any(re.search(r':\s*ILPostProcessor\b', decode(d.files[p])) for p in d.scripts if p.endswith('.cs'))}
 
@@ -790,8 +811,9 @@ class Originals:
         if not e:
             return game, False
         standard = not self.code.framework()
-        folders = ['NetStandard/ref/2.0.0', 'NetStandard/compat/2.0.0/shims/netfx'] if standard else ['MonoBleedingEdge/lib/mono/4.7.1-api', 'MonoBleedingEdge/lib/mono/4.7.1-api/Facades']
-        full = {p.stem: p for d in folders + ['Managed/UnityEngine'] for p in sorted((e / d).glob('*.dll'))}
+        full = full_references(e, 'standard' if standard else 'framework')
+        if not full:
+            return game, False
         return {**{a: p for a, p in game.items() if self.code.fate.get(a) != 'engine' and a not in ('mscorlib', 'netstandard') and not a.startswith('System')}, **full}, standard
 
     def symbols(self, d, refs_standard):
@@ -1029,7 +1051,7 @@ class Originals:
                         code.refs[(a, ns, c)] = '{fileID: 11500000, guid: %s, type: 3}' % meta_guid(d.files, have[(ns, c)])
                         if o:
                             orders[have[(ns, c)]] = o
-        written, beside = set(), self.beside(installed)
+        written, beside, self.names = set(), self.beside(installed), names
         for d in installed:
             extra = [p for p in d.files if not p.endswith('.meta') and not hidden(p) and (
                 re.match(r'(?i)(licen[cs]e|copying|notice|readme|version|package)\b', PurePosixPath(p).name) and d.folder.startswith(p.rsplit('/', 1)[0] + '/')
@@ -1057,8 +1079,13 @@ class Originals:
                     if m:
                         (code.w.root / f'{folder}.meta').write_bytes(m)
                     folder = folder.parent
-        self.installed = [d.name for d in installed]
+        self.installed, self.unsure = [d.name for d in installed], [d for d in installed if d.path in written and any(x and x.name not in names for x in map(self.reference, d.data.get('references') or []))]
         self.native = sorted({PurePosixPath(p).name for d in installed for p in written & d.files.keys() if native(p, d.files[p])})
+
+    def finish(self):
+        """Once it is known what became of the other assemblies: a refused one can still be in the project, from its DLL's own code."""
+        for d in self.unsure:
+            self.code.w.put(d.path, self.asmdef(d, self.names))
 
     def beside(self, installed):
         """{release: native plugins in it that lie outside the folders of its assemblies and that the installed code names}"""
@@ -1077,8 +1104,10 @@ class Originals:
         keep, data = [], dict(d.data)
         for r in data.get('references') or []:
             x = self.reference(r)
-            known = x.name in names if x else r.startswith('GUID:') or r.startswith('Unity') or code.fate.get(r) in ('source', 'package')
-            if known:
+            there = lambda a: code.fate.get(a) in ('source', 'package')
+            if x and x.name not in names:
+                keep += [x.name] * there(x.name)                    # by name: the GUID is the one of the release's own definition
+            elif x or r.startswith('GUID:') or r.startswith('Unity') or there(r):
                 keep.append(r)
         if keep == (data.get('references') or []):
             return d.files[d.path]
@@ -1095,7 +1124,7 @@ class Originals:
                 if not licence and re.match(r'(?i)(licen[cs]e|copying)\b', n):
                     licence = p
                 if not version and n.lower() == 'package.json':
-                    version = json.loads(decode(d.files[p])).get('version')
+                    version = data_of(d.files, p).get('version')
                 if not version and re.match(r'(?i)version(\.txt)?$', n):
                     m = re.search(r'\d+(\.\d+)+', decode(d.files[p]))
                     version = m and m[0]
