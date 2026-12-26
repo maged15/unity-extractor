@@ -138,6 +138,8 @@ class Vulkan(Writer):
                 self.points = a[2]
             elif op == 16 and self.stage in ('hull', 'domain') and a[1] in TESSELLATION:
                 self.tess.update([TESSELLATION[a[1]]])
+            elif op == 16 and a[1] == 9:
+                self.early = True
             elif op == 16 and a[1] == 17:
                 self.group = tuple(a[2:5])
             elif op == 5:

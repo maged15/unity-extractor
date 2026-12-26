@@ -25,6 +25,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 
 ### Fixed
 
+- Shaders from Direct3D 11, the code of nearly every Windows game: **code could be lost.** Where a `switch` or an `if` held a loop
+  that ends in two places (its condition and a `break`), what follows it was written into the `break` alone, so every other way
+  through the program skipped it, without an error. In other places the same fault refused the shader ("control flow did not
+  structure"). The fix is in the shader decompiler: who runs from source has to build d3dasm again (`docs/d3dasm.md`). Found with
+  537 made-up compute programs: 6 came back wrong and 23 not at all before, none now.
+- Shaders marked `[earlydepthstencil]` lost it, on every graphics API. Pixels behind something else then write to buffers as well.
 - Shaders from Vulkan and OpenGL, found by running made-up programs and what came back of them side by side on a software GPU:
   - Vulkan: a `continue` in a loop that counts on at its end did not skip the rest of the turn.
   - Vulkan compiled by DXC (`#pragma use_dxc vulkan`): values handed from one block to the next were often wrong or read too

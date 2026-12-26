@@ -761,6 +761,20 @@ class PackedRegisters(unittest.TestCase):
         for part in ('uint2 o3;', '_vertex.o3.x = ', '_vertex.o3.y = ', '_emit._o1zw = (_vertex.o1.zw);', '_emit._o3y = asint(_vertex.o3.y);'):
             self.assertIn(part, text)
 
+    def test_code_behind_a_loop_with_two_exits_runs_after_both(self):
+        text = self.read(d3d11_samples.TWO_EXITS)
+        self.assertEqual(text.count('return;'), 1)
+        self.assertEqual(text.count('_stored = '), 1)
+        depth = lambda word: text[text.index('void main('):text.index(word)].count('{') - text[text.index('void main('):text.index(word)].count('}')
+        self.assertEqual(depth('_stored = '), 2)          # the program's block and the store's own: neither the loop nor the branch around it
+        self.assertGreater(depth('break;'), 2)
+
+    def test_early_depth_tests_stay(self):
+        self.assertTrue(rebuild.early_depth(d3d11_samples.EARLY_DEPTH))
+        for other in (d3d11_samples.TWO_EXITS, d3d11_samples.HULL, d3d11_samples.GEOMETRY):
+            self.assertFalse(rebuild.early_depth(other))
+        self.assertIn('[earlydepthstencil]\nvoid main(', self.read(d3d11_samples.EARLY_DEPTH))
+
     def test_the_patch_function_is_not_precise_outside_direct3d(self):
         head, tail = 'HsInput main(InputPatch<HsInput, 3> patch)\n{\n    precise float r0;\n}\n', 'HsConstants constants(InputPatch<HsInput, 3> patch)\n{\n    precise int r0;\n}\n'
         text = rebuild.loose_patch_function(head + tail)
@@ -1290,6 +1304,17 @@ class Lookups(unittest.TestCase):
         for call, wanted in (('textureOffset(_Tex, uv.xy, ivec2(1, -2), uv.w)', '_Tex.SampleBias(sampler_Tex, uv.xy, uv.w, int2(1, -2))'), ('textureOffset(_Tex, uv.xy, ivec2(1, -2))', '_Tex.Sample(sampler_Tex, uv.xy, int2(1, -2))'),
                              ('textureLodOffset(_Tex, uv.xy, 2.0, ivec2(3, 1))', '_Tex.SampleLevel(sampler_Tex, uv.xy, 2.0, int2(3, 1))')):
             self.assertIn(wanted, self.fragment(call).replace('in_uv', 'uv'))
+
+    def test_early_depth_tests_stay(self):
+        wanted = '[earlydepthstencil]\nStageOut frag('
+        text = GLSL.replace('#ifdef FRAGMENT\n#version 310 es\n', '#ifdef FRAGMENT\n#version 310 es\nlayout(early_fragment_tests) in;\n')
+        self.assertIn(wanted, cross.opengl(text)['fragment'].finish())
+        self.assertNotIn('earlydepth', cross.opengl(GLSL)['fragment'].finish())
+        for mark in ('[[early_fragment_tests]]\nfragment ', 'fragment [[early_fragment_tests]] '):
+            self.assertIn(wanted, cross.Metal(METAL.replace('fragment ', mark), 'fragment').finish())
+        module = assembled((15, 4, 1, *string('main'), 9), (16, 1, 7), (16, 1, 9), (19, 2), (33, 3, 2), (22, 5, 32), (23, 6, 5, 4), (32, 7, 3, 6), (59, 7, 9, 3), (71, 9, 30, 0), (43, 5, 8, 0), (44, 6, 10, 8, 8, 8, 8),
+                           (54, 2, 1, 0, 3), (248, 11), (62, 9, 10), (253,), (56,))
+        self.assertIn(wanted, spirv.Vulkan(module, spirv.Names(us.Parameters())).finish())
 
     def test_a_shadow_in_another_level_is_refused(self):
         for zero in ('textureLod(_Tex, uv.xyz, 0.0)', 'textureGrad(_Tex, uv.xyz, vec2(0.0), vec2(0.0, 0.0))'):
