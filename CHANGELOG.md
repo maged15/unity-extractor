@@ -20,6 +20,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 - Compute shaders from Direct3D 11 code: a signed minimum or maximum in a buffer of single numbers counted without its sign when
   the recovered shader was run on OpenGL. Such buffers are now declared as plain numbers.
 - Compute shaders from OpenGL code: a texture read with an inline comparison sampler got a name of its own and stayed empty.
+- A recovery waited for ever when one of its processes was ended from outside: by Linux when the memory ran out, or by a crash in
+  a library. What that process was doing is now done again, with fewer processes if the memory ran out. A scene, asset or
+  Il2Cpp assembly that ends its process a second time is left out and named in the report.
 
 ### Tested
 

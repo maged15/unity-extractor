@@ -3,12 +3,12 @@
 Every assembly is written again as a .NET DLL: the types come from global-metadata.dat, the method bodies from the
 machine code. Methods that cannot be recovered throw a NotImplementedException that says why; none is guessed.
 """
-import collections, json, multiprocessing, os, re, sys, time, traceback
+import collections, json, os, re, sys, time, traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.append(str(Path(__file__).resolve().parent.parent))
-import assembly, il, memory, program  # noqa: E402
+import assembly, il, memory, processes, program  # noqa: E402
 from metadata import READS  # noqa: E402, F401
 
 ENGINE = re.compile(r'(UnityEngine(\..*Module|\.SharedInternals.*)?|mscorlib|netstandard|System(\..*)?|Mono\..*|Microsoft\.Win32\..*|I18N.*|WindowsBase|Accessibility)$')
@@ -88,7 +88,7 @@ def start(metadata, library, out, closed=None):
     global WRONG
     try:
         opened(metadata, library, out, closed)[1].prepare()
-    except Exception:  # noqa: BLE001 -- a pool would start it again and again: its first assembly says why
+    except Exception:  # noqa: BLE001 -- the first assembly that this worker gets says why
         WRONG = traceback.format_exc()
 
 
@@ -103,18 +103,19 @@ def rebuild(metadata, library, out, jobs=4, log=print, only=None, closed=None):
     size = {i: sum(p.m.types[t].methodCount for t in range(m.typeStart, m.typeStart + m.typeCount)) for i, m in enumerate(p.m.images)}
     todo = sorted((i for i in size if not only or p.m.string(p.m.images[i].name) in only), key=lambda i: -size[i])
     result, problems = {}, []
-    pool, fresh = None, os.environ.get('UNITY_EXTRACTOR_WORKERS') == 'spawn'
+    crew, fresh = None, os.environ.get('UNITY_EXTRACTOR_WORKERS') == 'spawn'
     if jobs > 1 and recovery.machine is not None:
-        if 'fork' in multiprocessing.get_all_start_methods() and sys.platform != 'darwin' and not fresh:
+        if processes.forks() and not fresh:
             recovery.prepare()                                        # once, for all workers to share
-            pool = multiprocessing.get_context('fork').Pool(jobs, maxtasksperchild=8)
+            crew = processes.Crew('fork', jobs, 8, log=log)
         elif fresh or len(p.m.methods) > 20000:                       # below that, one process is done before fresh ones have read the code
             fit, need = memory.fitting(jobs, 2)                       # more than now, as the machine code is not taken apart yet
             if fit < jobs:
                 log(f'Il2Cpp: {fit} of {jobs} processes at once: each needs about {need / (1 << 30):.1f} GB of memory')
-            pool = multiprocessing.get_context('spawn').Pool(min(fit, len(todo)), start, (metadata, library, out, closed), maxtasksperchild=30)
+            crew = processes.Crew('spawn', min(fit, len(todo)), 30, start, (metadata, library, out, closed), log)
     try:
-        run = lambda work: pool.imap_unordered(write, work) if pool else map(write, work)
+        name_of = lambda work: p.m.string(p.m.images[work[0] if isinstance(work, tuple) else work].name).removesuffix('.dll')
+        run = lambda work: crew.run(write, work, False, lambda x, why: (name_of(x), None, why, ())) if crew else map(write, work)
         wanted = collections.defaultdict(lambda: (set(), set()))
         for name, got, problem, asked in run(todo):
             if problem:
@@ -131,8 +132,8 @@ def rebuild(metadata, library, out, jobs=4, log=print, only=None, closed=None):
         if wanted:
             log(f'Il2Cpp: {sum(len(items) for items, _ in wanted.values())} members of {len(wanted)} libraries are internal instead of private, as the build has them inside other code')
     finally:
-        if pool:
-            pool.terminate()
+        if crew:
+            crew.close()
     good, bad = (sum(r[k] for r in result.values()) for k in ('recovered', 'not recovered'))
     if good + bad:
         log(f'Il2Cpp: {good} of {good + bad} methods recovered ({100 * good / (good + bad):.1f} %)')

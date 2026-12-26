@@ -4,16 +4,16 @@ Where the system can fork, a worker is a copy of this process and shares everyth
 macOS only unreliably: a worker starts from nothing there. It opens the game itself and is handed the plan as a file, in which
 the game's files and objects are only named. The workers stay, and read the plan again whenever it has changed.
 """
-import atexit, contextlib, multiprocessing, os, pickle, shutil, sys, tempfile, traceback
+import atexit, contextlib, os, pickle, shutil, tempfile, traceback
 from pathlib import Path
 
-import broken, memory
+import broken, memory, processes
 
 R = None                    # the planned recovery, in a worker
 READ = None                 # the plan file it was read from
 WRONG = None                # why this worker could not open the game
 FRESH = os.environ.get('UNITY_EXTRACTOR_WORKERS') == 'spawn'            # for tests: as on Windows
-FORK = 'fork' in multiprocessing.get_all_start_methods() and sys.platform != 'darwin' and not FRESH          # macOS has it, but its own libraries do not survive it
+FORK = processes.forks() and not FRESH
 SMALL = 40 << 20            # bytes: a smaller game is done before fresh workers have opened it
 
 
@@ -54,7 +54,7 @@ def start(opened):
         R = object.__new__(cls)
         vars(R).update(state)
         R.open()
-    except Exception:  # noqa: BLE001 -- a pool would start a worker that fails here again and again: its first piece of work says why
+    except Exception:  # noqa: BLE001 -- the first piece of work that this worker gets says why
         WRONG = traceback.format_exc()
 
 
@@ -84,7 +84,7 @@ def call(job):
 class Workers:
     """The processes of one recovery."""
     def __init__(self, r):
-        self.r, self.pool, self.folder, self.number, self.fit = r, None, None, 0, None
+        self.r, self.crew, self.folder, self.number, self.fit, self.most = r, None, None, 0, None, r.a.jobs
 
     def alone(self):
         if self.r.a.jobs < 2 or not (FORK or FRESH) and self.r.size < SMALL:
@@ -96,39 +96,44 @@ class Workers:
         return not FORK and self.fit < 2
 
     def fresh(self):
-        """The pool of fresh workers and the plan they are to use."""
+        """The fresh workers and the plan they are to use."""
         r = self.r
-        if self.pool is None:
+        if self.crew is None:
             self.folder = self.folder or Path(tempfile.mkdtemp(prefix='recover-plan-'))
             atexit.register(self.close)
             opened = pickle.dumps((type(r), {k: getattr(r, k) for k in r.OPENED}), 5)
-            self.pool = multiprocessing.get_context('spawn').Pool(self.fit, start, (opened,), maxtasksperchild=200)
+            self.crew = processes.Crew('spawn', self.fit, 200, start, (opened,), r.log)
         self.number += 1
         plan = self.folder / f'{self.number}.plan'
         with open(plan, 'wb') as f:
             Planned(r, f).dump(({k: v for k, v in vars(r).items() if k not in ('b', 'w', 'workers', 'by_number')}, broken.bad))
-        return self.pool, str(plan)
+        return self.crew, str(plan)
 
     @contextlib.contextmanager
-    def run(self, func, items, ordered=True, lifetime=20):
-        """An iterator over (func(recovery, item), objects that could not be read) for every item."""
+    def run(self, func, items, ordered=True, lifetime=20, lost=None):
+        """An iterator over (func(recovery, item), objects that could not be read) for every item. lost(item, why) stands in for
+        an item whose process ends every time; without it the run stops there."""
         global R
         items = list(items)
+        instead = lost and (lambda job, why: (lost(job[2], why), ()))
         if self.alone() or not items:
             yield ((func(self.r, i), ()) for i in items)
         elif FORK:
             R = self.r
-            with multiprocessing.get_context('fork').Pool(self.r.a.jobs, maxtasksperchild=lifetime) as pool:
-                yield (pool.imap if ordered else pool.imap_unordered)(call, [(None, func, i) for i in items])
+            crew = processes.Crew('fork', self.most, lifetime, log=self.r.log)
+            try:
+                yield crew.run(call, [(None, func, i) for i in items], ordered, instead)
+            finally:
+                self.most = crew.jobs                   # fewer from now on, if the memory ran out
+                crew.close()
         else:
-            pool, plan = self.fresh()
-            yield (pool.imap if ordered else pool.imap_unordered)(call, [(plan, func, i) for i in items])
+            crew, plan = self.fresh()
+            yield crew.run(call, [(plan, func, i) for i in items], ordered, instead)
             os.unlink(plan)
 
     def close(self):
-        if self.pool:
-            self.pool.terminate()
-            self.pool.join()
-            self.pool = None
+        if self.crew:
+            self.crew.close()
+            self.crew = None
         if self.folder:
             shutil.rmtree(self.folder, True)

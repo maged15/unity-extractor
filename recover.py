@@ -734,19 +734,32 @@ class Recover:
                     groups[f.source].append(g)
             for source, l in groups.items():
                 todo += [('files', l[i:i + 150]) for i in range(0, len(l), 150)]
-        done, last = 0, time.time()
-        self.step(0.4, f'Writing files, 0 of {len(todo)} parts')
-        with self.workers.run(Recover.apart if self.workers.alone() else Recover.job, todo, False, 40) as results:
-            for (kind, what, took, missing, stats, notes), _ in results:
-                done += 1
-                self.step(0.4 + 0.57 * done / len(todo), f'Writing files, {done} of {len(todo)} parts')
-                self.missing.update(missing)
-                self.stats.update(stats)
-                for k, v in notes.items():
-                    self.notes[k] += v
-                if time.time() - last > 20:
-                    self.log(f'{done} of {len(todo)} parts written')
-                    last = time.time()
+        done, count, last, single = 0, len(todo), time.time(), []
+
+        def lost(item, why):
+            """The result of a part whose process ends every time. Its files are tried again one by one, so that only the one it is about is missing."""
+            kind, what = item
+            if kind == 'files' and len(what) > 1:
+                single.extend((kind, [g]) for g in what)
+                notes = {}
+            else:
+                notes = {'scene not written': [f'{self.scenes[what]}: {why}']} if kind == 'scene' else {'asset not written': [f'{self.files[what[0]].rel}: {why}']}
+            return kind, what if kind == 'scene' else len(what), 0, collections.Counter(), collections.Counter(), notes
+        self.step(0.4, f'Writing files, 0 of {count} parts')
+        while todo:
+            with self.workers.run(Recover.apart if self.workers.alone() else Recover.job, todo, False, 40, lost) as results:
+                for (kind, what, took, missing, stats, notes), _ in results:
+                    done += 1
+                    self.step(0.4 + 0.57 * done / (count + len(single)), f'Writing files, {done} of {count + len(single)} parts')
+                    self.missing.update(missing)
+                    self.stats.update(stats)
+                    for k, v in notes.items():
+                        self.notes[k] += v
+                    if time.time() - last > 20:
+                        self.log(f'{done} of {count + len(single)} parts written')
+                        last = time.time()
+            todo, single = single[:], []
+            count += len(todo)
         if n := self.stats.pop(MOVED_BODY, 0):
             self.notes['works differently in a newer Unity'].append(f'{n} Rigidbody components interpolate: Unity 2022.3 ignores a new transform.position that a script gives such an object '
                                                                     'in the frame it is made in, which 2019.4 does not. Set Rigidbody.position there too, or stay with the version of the game')
