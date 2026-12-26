@@ -3974,6 +3974,23 @@ class Lifter:
                     out.add(x.a[1][0])
         return out
 
+    def only_fit(self, fits):
+        """A method called on a place on the stack that nothing is known about yet, such as a constructor: the only one that can take
+        these arguments. No description where one would be is what a method without type parameters gets."""
+        for k, cls, own in fits:
+            owner, ts, back = self.signature(k, cls, own)
+            places, _ = self.conv.arguments([*ts, prim('System.IntPtr')], back)
+            try:
+                o, mark = self.read(places[0][0][2]), real(self.read(places[-1][0][2]))
+            except Unknown:
+                return []
+            if self.m.methods[k].flags & 0x10 or not owner.value or o.op != 'sp' or mark.op != 'const' or mark.a:
+                return []
+        left = [f for f in fits if self.looks(f[0])]
+        told = left and any(self.s.reference(t) and real(self.read(at[0][2])).t is not None for k in (left[0][0],) for t, at in
+                            zip(self.signature(k)[1][1:], self.conv.arguments(self.signature(k)[1], self.signature(k)[2])[0][1:]))
+        return left if len(left) == 1 and told else []
+
     def choose(self, rows):
         """Which of the methods that share this code is meant: the last argument says so, or the object it is called on."""
         fits, hidden = [], []
@@ -4031,7 +4048,7 @@ class Lifter:
                         better.append((k, cls, own))
                 elif o.t is not None and (o.t.plain() == owner or self.s.reference(o.t) and self.s.derives(o.t, owner)):
                     better.append((k, cls, own))
-            fits = better or maybe or [f for f in fits if self.m.methods[f[0]].flags & 0x10]
+            fits = better or maybe or self.only_fit(fits) or [f for f in fits if self.m.methods[f[0]].flags & 0x10]
             if len(fits) > 1:                                              # the linker keeps one copy of equal code: any of these does the same
                 order = lambda k: (self.slots is not None and self.waits(k), self.nameless(k), self.unset(k), *self.rank(k))
                 fits = sorted((f for f in fits if self.looks(f[0])), key=lambda f: order(f[0]))

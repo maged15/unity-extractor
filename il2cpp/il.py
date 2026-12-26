@@ -31,6 +31,7 @@ GETTERS = {'UnityEngine.Matrix4x4': {'identityMatrix': 'get_identity', 'zeroMatr
 MAKERS = {'System.Nullable`1': (('value',), ('hasValue', 'has_value')), 'System.Collections.Generic.KeyValuePair`2': (('key',), ('value',)), 'System.ArraySegment`1': (('_array',), ('_offset',), ('_count',)),
           'UnityEngine.Ray': (('m_Origin',), ('m_Direction',))}      # what their constructors take
 
+SPANS = {'System.ReadOnlySpan`1': 'CreateReadOnlySpan', 'System.Span`1': 'CreateSpan'}     # the public way to make one of a place and a length
 VECTORS = {'UnityEngine.Vector2', 'UnityEngine.Vector3', 'UnityEngine.Vector4', 'UnityEngine.Quaternion', 'UnityEngine.Color'}
 KEPT_BY = {('MemoryPack.MemoryPackFormatterProvider/Check`1', 'registered'): 'IsRegistered'}          # what a generic method of the enclosing class returns
 STAND_INS = {('UnityEngine.Quaternion', 'Internal_FromEulerRad'): ('EulerRotation', True), ('UnityEngine.Quaternion', 'Internal_ToEulerRad'): ('ToEuler', False)}
@@ -218,7 +219,38 @@ class Writer:
         for e in self.need.values():
             if e.op == 'math' and e.a[0] == '%1' and self.uses[id(e)] != harmless[id(e)]:
                 raise Unknown('the part behind the point, of what may be an endless number')
+        self.places()
         self.enclose()
+
+    def places(self):
+        """Where a span starts is a place that the garbage collector knows, and so is what lies some elements further on, or a
+        variable that only ever holds such places or null."""
+        known, found = {}, True
+        for e in self.need.values():
+            path = e.a[3] if e.op == 'load' else e.a[1] if e.op == 'part' else ()
+            if self.span_start(path):
+                known[id(e)] = path[-2][1].args[0].ref()
+            elif e.op == 'call' and e.t is not None and e.t.byref and self.m.string(self.m.methods[e.a[0]].name) == 'GetRawStringData':
+                known[id(e)] = e.t
+        if not known:
+            return
+        while found:
+            found = False
+            for e in self.need.values():
+                if id(e) in known or e.w != 64 or e.f or e.t is not None:
+                    continue
+                if e.op == 'add':
+                    t = known.get(id(real(e.a[0])))
+                    if t is not None and id(real(e.a[1])) not in known:
+                        known[id(e)], found = t, True
+                elif e.op == 'phi':
+                    vals = [real(v) for q, v in e.a['args'] if real(v) is not e]
+                    kinds = {known[id(v)] for v in vals if id(v) in known}
+                    if len(kinds) == 1 and all(id(v) in known or isc(v, 0) for v in vals):
+                        known[id(e)], found = kinds.pop(), True
+        for e in self.need.values():
+            if id(e) in known:
+                e.t = known[id(e)]
 
     def demands(self):
         """Checks that nothing afterwards repeats: an object that is never used again, or a loop that ends in an error."""
@@ -986,6 +1018,48 @@ class Writer:
             return
         self.token((0x7f if address else 0x7e) if static else 0x7c if address else 0x7b, self.asm.field_token(f, owner))
 
+    def span_start(self, path):
+        """True for the place a span starts at, which it keeps in a struct of its own."""
+        return len(path) > 1 and path[-2][1].name in SPANS and path[-1][1].name == 'System.ByReference`1'
+
+    def of_span(self, name, t):
+        """A public method that takes a span, or that makes one out of a place and a length."""
+        i = self.p.find.get('System.Runtime.InteropServices.MemoryMarshal')
+        fits = lambda d: self.p.type(self.m.params[d.parameterStart].type).name == t.name if name == 'GetReference' else d.parameterCount == 2
+        k = next((k for k in self.x.methods_of(Type('def', '', i)) if self.m.string(self.m.methods[k].name) == name and fits(self.m.methods[k])), None) if i is not None else None
+        if k is None:
+            raise Unknown(f'{name} for a span, which this build does not have')
+        self.token(0x28, self.asm.method_token(k, None, t.args))
+
+    def as_span(self):
+        """MemoryExtensions.AsSpan(string)."""
+        i = self.p.find.get('System.MemoryExtensions')
+        for k in self.x.methods_of(Type('def', '', i)) if i is not None else ():
+            d = self.m.methods[k]
+            if self.m.string(d.name) == 'AsSpan' and d.parameterCount == 1 and self.p.type(self.m.params[d.parameterStart].type) == prim('string'):
+                return k
+        raise Unknown('AsSpan, which this build does not have')
+
+    def make_span(self, t, rows):
+        """A span out of the place it starts at and its length: what its own constructors do once they have checked both."""
+        start = size = None
+        for path, v in rows:
+            v = real(v)
+            if len(path) == 1 and v.op == 'make' and v.t is not None and v.t.name == 'System.ByReference`1' and len(v.a[1]) == 1:
+                start = v.a[1][0][1]
+            elif self.span_start(path):
+                start = v
+            elif len(path) == 1 and self.s.simple(self.x.type_of_path(t, path)):
+                size = v
+            else:
+                raise Unknown('a span made of something else')
+        if start is None or size is None:
+            raise Unknown('half of a span')
+        at = t.args[0]
+        self.push_as(start, Type(at.kind, at.name, at.index, at.args, at.of, at.rank, True, at.value, at.attrs))
+        self.push_as(size, prim('int'))
+        self.of_span(SPANS[t.name], t)
+
     def buffer(self, owner, value=False):
         """The memory of a native array whose address (or itself) is pushed."""
         i = self.p.find.get('Unity.Collections.LowLevel.Unsafe.NativeArrayUnsafeUtility')
@@ -998,6 +1072,9 @@ class Writer:
 
     def write_load(self, e):
         kind, x, y, path = e.a
+        if self.span_start(path):
+            self.write_load(E('load', (kind, x, y, path[:-2]), 0, False, path[-2][1]))
+            return self.of_span('GetReference', path[-2][1])
         if path and (kind != 'statics' or len(path) > 1) and not self.reach(path[-1][0]):
             rows = self.cover(*path[-1])
             hole = None if rows else self.hole(path)
@@ -1244,6 +1321,9 @@ class Writer:
         elif op == 'part':
             if not a[1]:
                 return self.push(a[0])
+            if self.span_start(a[1]):
+                self.push(E('part', (a[0], a[1][:-2]), 0, False, a[1][-2][1]) if a[1][:-2] else a[0])
+                return self.of_span('GetReference', a[1][-2][1])
             rows = None if self.reach(a[1][-1][0]) else self.cover(*a[1][-1])
             if rows:                                                       # a hidden number made of open ones
                 f, owner = a[1][-1]
@@ -1396,6 +1476,10 @@ class Writer:
                 self.push(y)
                 self.number(31 if e.w <= 32 else 63)
                 self.op(0x5f)
+        elif op == 'add' and e.t is not None and e.t.byref and x.t == e.t:       # a place some elements further on
+            self.push(x)
+            self.push(y)
+            self.op(0xd3)
         elif op == 'add' and isc(y) and mc.SIGN(y.a, y.w) < 0 and e.w in (32, 64):
             self.push(x)
             self.push(const(-y.a, y.w))
@@ -1610,6 +1694,8 @@ class Writer:
         rows = more
         if t.name in MAKERS:
             return self.make_known(t, rows)
+        if t.name in SPANS and not all(self.nothing(v) for _, v in rows):
+            return self.make_span(t, rows)
         k, order = self.rec.maker(t, [p for p, _ in rows])
         if k is None:
             rows = self.gathered(t, rows)
@@ -1833,6 +1919,16 @@ class Writer:
                     self.push_as(v, ts[0])
                 self.token(0x28, self.asm.member(self.asm.token(owner), 'Clamp', b'\x00\x03' + 4 * self.asm.sig(own[0])))
                 return self.op(0x26)
+            if owner.name == 'System.String' and self.m.string(d.name) == 'GetRawStringData' and self.m.image_of[owner.index] is not self.m.image_of[self.x.d.declaring]:
+                self.push_as(args[0], ts[0])                                  # inside AsSpan: that gives the same place, and the length's getter the same error for null
+                self.op(0x25)
+                self.token(0x6f, self.asm.method_token(self.library('System.String', 'get_Length'), owner))
+                self.op(0x26)
+                span = Type('inst', 'System.ReadOnlySpan`1', self.p.find['System.ReadOnlySpan`1'], (prim('char'),), value=True)
+                self.token(0x28, self.asm.method_token(self.as_span(), None))
+                self.of_span('GetReference', span)
+                n = self.home.get(id(e))
+                return self.stloc(n) if n is not None else self.op(0x26)
             if self.m.string(d.name) == 'IsEqualUsingDot' and len(args) == 2:
                 for v in args:
                     self.push_as(v, owner)
