@@ -53,10 +53,12 @@ class GameFolders(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             a, to = Path(d, 'data.unity3d'), Path(d, 'to')
             to.mkdir()
-            a.write_bytes(unity_fs({'../outside': b'x'}))
-            with self.assertRaisesRegex(ValueError, 'unsafe name'):
-                unpack.archive(a, to)
+            for name in '../outside', '/outside', '\\outside', 'C:outside', 'C:\\outside', 'in\\..\\..\\outside', '':          # those of Windows on every system
+                a.write_bytes(unity_fs({name: b'x'}))
+                with self.assertRaisesRegex(ValueError, 'unsafe name', msg=name):
+                    unpack.archive(a, to)
             self.assertFalse(Path(d, 'outside').exists())
+            self.assertEqual(list(to.iterdir()), [])
 
 
 class OwnAssetBundles(unittest.TestCase):
@@ -211,7 +213,7 @@ class NativeFilesTest(unittest.TestCase):
             w = project_files.Writer(Path(d) / 'project')
             r = types.SimpleNamespace(data=data, w=w, catalog=None, skip_plugins={'left.bundle'}, stats=collections.Counter())
             game_settings.loose(r)
-            made = {str(p.relative_to(w.root / 'Assets/Plugins')) for p in (w.root / 'Assets/Plugins').rglob('*') if p.is_file()}
+            made = {p.relative_to(w.root / 'Assets/Plugins').as_posix() for p in (w.root / 'Assets/Plugins').rglob('*') if p.is_file()}
             self.assertEqual(made, {'libsound.dylib', 'libsound.dylib.meta', 'store.bundle.meta', 'store.bundle/Contents/MacOS/store', 'store.bundle/Contents/Info.plist'})
             self.assertEqual(r.stats['native plugins'], 2)
             meta = (w.root / 'Assets/Plugins/store.bundle.meta').read_text()

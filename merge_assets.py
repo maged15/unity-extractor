@@ -8,16 +8,17 @@
   - the placeholders in the staged scene edits are resolved, and the scenes written.
 Nothing is written into the project: results go to <out>, laid out like the project.
 Usage: merge_assets.py <old game> <new game> <reftypes> <ExportedProject> <run dir> <out dir> [--no-scenes] [--paths overrides.json]
-overrides.json picks the project path of new assets: {"Files": {"<file or CAB name>": {"<path id>": "Assets/..."}}}
+overrides.json picks the project path of new assets: {"<file or CAB name>/<path id>": "Assets/..."}
 """
 import collections, hashlib, json, pickle, re, sys, time, zlib
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pairing import *  # noqa: E402,F403
 from link_assets import YAML  # noqa: E402
 from binary_asset import is_binary  # noqa: E402
-import editor_forms as ef  # noqa: E402
+import broken, catalog, editor_forms as ef  # noqa: E401,E402
 import project_files as pf, raw_files, words  # noqa: E401,E402
 from UnityPy.helpers.ResourceReader import get_resource_data  # noqa: E402
 
@@ -60,7 +61,7 @@ class Merge:
         self.files = collections.defaultdict(lambda: {'set': {}, 'add': [], 'del': [], 'whole': []})
         self.copies, self.planned, self.native = set(), {}, {}
         self.fresh, self.stats, self.todo, self.missing = {}, collections.Counter(), collections.defaultdict(list), collections.Counter()
-        self.scripts, self.paths = {}, {}
+        self.scripts, self.paths, self.own, self.own_at = {}, {}, None, {}
 
     # ---- pairing -------------------------------------------------------------------------------
     def pair(self):
@@ -137,7 +138,7 @@ class Merge:
         """Project text for a reference to object `pid` of new-build file `name`; home = GUID of the file being written."""
         key = (name, pid)
         o = self.pairs.get(key)
-        link = self.links.get(o) if o else None
+        link = self.links.get(o) if o else self.own_at.get(key)
         if link is None:
             link = self.made.get(key)
         if link is None:
@@ -165,28 +166,35 @@ class Merge:
         return f
 
     # ---- new assets ----------------------------------------------------------------------------
-    def place(self, sf, pid, bundle, containers):
-        """Project path of a new root asset: its original path when a bundle recorded it, else type folder + name."""
-        obj = sf.objects[pid]
-        t = obj.type.name
-        chosen = self.paths.get(sf.name.lower(), {}).get(str(pid))
+    def place(self, sf, pid, ext, bundle=None, name=''):
+        """Project path of a new root asset: the one the game records for it, else type folder + name."""
+        k, t = (sf.name, pid), sf.objects[pid].type.name
+        chosen = self.paths.get(f'{sf.name}/{pid}'.lower())
         if chosen:
             if chosen.lower() in self.taken:
                 raise SystemExit(f'path override {chosen} is already used by another asset')
             self.taken.add(chosen.lower())
             return chosen
-        ext = '.prefab' if t == 'GameObject' else FOLDER_EXT.get(t, '.asset')
-        if (sf.name, pid) in containers:
-            rel = containers[(sf.name, pid)]
+        name = name or self.new.ident(sf, pid)[1] or ''
+        if k in self.given:
+            rel = pf.with_capitals(self.given[k], name) + ext
         else:
-            name = re.sub(r'[\\/:*?"<>|]', '_', (self.new.ident(sf, pid)[1] or t)).strip()
-            rel = f'Assets/{t}/{name}{ext}' if not bundle else f'Assets/AssetBundles/{bundle}/{t}/{name}{ext}'
-        stem, n = rel[:-len(Path(rel).suffix)], 0
+            rel = f'Assets/{f"AssetBundles/{bundle}/" if bundle else ""}{t}/{pf.file_name(name) or t}{ext}'
+        return self.free(rel)
+
+    def free(self, rel):
+        rel = first = pf.spelled(rel, self.folders)
+        n = 0
         while rel.lower() in self.taken:
             n += 1
-            rel = f'{stem}_{n}{ext}'
+            rel = pf.numbered(first, n)
         self.taken.add(rel.lower())
         return rel
+
+    def guid(self, k, rel):
+        """The GUID the developers gave a new asset when the game's catalog has it, else one made from its path."""
+        g = self.rows.get(k, {}).get('guid')
+        return g if g and not any(g in x for x in (self.index, self.fresh, self.planned)) else pf.guid_for(rel)
 
     def content(self, sf, pid):
         """Digest of an asset's complete data, references included as what they point at."""
@@ -215,10 +223,52 @@ class Merge:
                 return self.links[self.pairs[(other.name, q)]]
         return seen.setdefault((me, self.content(sf, pid)), (sf.name, pid))
 
+    def own_meshes(self):
+        """Objects of merged meshes that need one of their own, in a project where they have them (see patch_scenes.own_meshes): what
+        it is made from. Those of new scenes count too."""
+        found = [pickle.load(open(f, 'rb')) for f in sorted((self.run / 'patches').glob('*.pkl'))]
+        flags = [d['apart'] for d in found if d['apart'] is not None]
+        if not (any(flags) if flags else not any(Path(rel).name.startswith('Combined Mesh') for rel in self.index.values())):
+            return
+        rows, self.still = [x for d in found for x in d['cut']], {k for d in found for k in d['still']}
+        before = {line.split(':', 1)[1] for line in (self.run / 'scenes-old.txt').read_text(encoding='utf-8').splitlines()}
+        listed = next(o for o in self.new.side.file('globalgamemanagers').objects.values() if o.type.name == 'BuildSettings').read_typetree()['scenes']
+        try:
+            import separate
+        except (ImportError, KeyError):                                      # nothing was cut out then either
+            return
+        for i, s in enumerate(listed):
+            if s not in before:
+                rows += separate.scene(SimpleNamespace(b=self.new), i)
+        self.still |= {x[4] for x in rows if x[5] and x[4]}
+        r = self.own = SimpleNamespace(b=self.new, shared=self.shared, version=game_settings.unity_version(self.new.side.data), a=SimpleNamespace(text=False), files={}, w=pf.Writer(self.out),
+                                       log=print, stats=self.stats, free=self.free, refs=self.ref_text, map=lambda f, items: [f(r, x) for x in items],
+                                       same={k for k, o in self.pairs.items() if o not in self.links})        # those have no file to refer to
+        separate.decide(r, rows)
+
+    def write_own(self):
+        if not self.own:
+            return
+        import separate
+        r = self.own
+        separate.place(r, lambda rel, guid, *_: SimpleNamespace(rel=rel, guid=guid))
+        for f in r.files.values():
+            separate.write(r, f)
+        for folder in r.w.folders:                                           # what the project has already keeps its GUID
+            if (self.project / f'{folder}.meta').exists():
+                (self.out / f'{folder}.meta').unlink(missing_ok=True)
+        for (level, p), c in r.batched.items():
+            if c[0] in ('mesh', 'rebuilt'):
+                self.own_at[(OWN_MESH.format(f'level{level}'), p)] = r.rebuilt_at[c[1]] if c[0] == 'rebuilt' else self.links.get(self.pairs.get(c[1:])) or self.made[c[1:]]
+
+    def merged(self, sf, q):
+        """A merged mesh that nothing in the project draws from."""
+        return self.own and sf.objects[q].type.name == 'Mesh' and (sf.name, q) not in self.still and self.new.ident(sf, q)[1].startswith('Combined Mesh')
+
     def assign(self):
         seen = {}
         """Give every new object its file, GUID and file id before anything is written."""
-        folder, containers = {}, {}
+        folder = {}
         for f, rel in ((k[0], self.index.get(v[1], '')) for k, v in self.links.items() if k[0].upper().startswith('CAB-')):
             m = re.match(r'Assets/AssetBundles/([^/]+)/', rel)
             if m:
@@ -229,13 +279,15 @@ class Merge:
             if of in folder:
                 newfolder.setdefault(nf, collections.Counter())[folder[of]] += 1
         newfolder = {f: c.most_common(1)[0][0] for f, c in newfolder.items()}
-        for sf in self.shared:
-            for o in sf.objects.values():
-                if o.type.name == 'AssetBundle':
-                    for path, info in o.read_typetree()['m_Container']:
-                        p = info['asset']
-                        if not p['m_FileID'] and '.' in path.rsplit('/', 1)[-1]:
-                            containers[(sf.name, p['m_PathID'])] = f"Assets/AssetBundles/{newfolder.get(sf.name, 'new')}/" + re.sub('^assets/', '', path, flags=re.I)
+        rows, unread = catalog.shipped(self.new.side.data)
+        for f, why in unread:
+            print(f'{f}: {why}. The addresses and original GUIDs of new assets are lost')
+        given, bare, self.rows = catalog.recorded(self.new, rows)
+        self.given = {k: rel for k, rel in given.items() if k in bare}          # what Resources.Load asks for
+        for k, rel in given.items():
+            if k not in bare and '.' in rel.rsplit('/', 1)[-1]:                 # a project that keeps its bundles apart gets them there
+                self.given[k] = pf.without_extension(f"Assets/AssetBundles/{newfolder.get(k[0], 'new')}/{rel[7:]}" if folder else rel)
+        self.folders = pf.spellings(self.index.values())
         self.inner = {(sf.name, p) for sf in self.shared for q, o in sf.objects.items() if o.type.name == 'AnimatorController'
                       for p in self.behaviours(self.new, sf, self.new.tree(sf, q))}
         for sf in self.shared:
@@ -262,15 +314,15 @@ class Merge:
                         guid = home[1]
                     else:
                         if r not in top:
-                            rel = self.place(sf, r, bundle, containers)
-                            top[r] = (pf.guid_for(rel), rel)
-                            self.fresh[top[r][0]] = rel
-                        guid = top[r][0]
+                            rel = self.place(sf, r, '.prefab', bundle)
+                            top[r] = self.guid((sf.name, r), rel)
+                            self.fresh[top[r]] = rel
+                        guid = top[r]
                     fid = int.from_bytes(hashlib.md5(f'{guid}/{sf.name}/{q}'.encode()).digest()[:8], 'little') >> 2 | 1 << 40
                     self.made[(sf.name, q)] = (fid, guid, 3)
-            for q in h.rest:
+            for q in sorted(h.rest, key=lambda q: {'MonoBehaviour': 0, 'Sprite': 2}.get(sf.objects[q].type.name, 1)):      # of several with one path, the main one first
                 t = sf.objects[q].type.name
-                if (sf.name, q) in self.pairs or (sf.name, q) in self.inner or sf.objects[q].type.value < 20 or t in ('ResourceManager', 'AssetBundleManifest'):
+                if (sf.name, q) in self.pairs or (sf.name, q) in self.inner or self.merged(sf, q) or sf.objects[q].type.value < 20 or t in ('ResourceManager', 'AssetBundleManifest'):
                     continue
                 if t in NEEDS_CONVERSION:
                     name = self.new.ident(sf, q)[1] or (self.new.tree(sf, q).get('m_ParsedForm') or {}).get('m_Name', '')
@@ -279,13 +331,8 @@ class Merge:
                     if t in raw_files.EXTENSION:
                         ext = raw_files.EXTENSION[t](self.new, sf, q)
                     if ext and name:                                   # its file comes from another tool: fix path and GUID now
-                        rel = f"Assets/{t}/{re.sub(r'[/:]', '_', name)}{ext}"
-                        n = 0
-                        while rel.lower() in self.taken:
-                            n += 1
-                            rel = f"Assets/{t}/{re.sub(r'[/:]', '_', name)}_{n}{ext}"
-                        self.taken.add(rel.lower())
-                        guid = pf.guid_for(rel)
+                        rel = self.place(sf, q, ext, None, name)
+                        guid = self.guid((sf.name, q), rel)
                         self.made[(sf.name, q)] = (fid, guid, 3)
                         self.copies.add((sf.name, q))
                         self.planned[guid] = rel
@@ -299,13 +346,13 @@ class Merge:
                         self.todo[f'{t}: {e}'].append((sf.name, q, self.new.ident(sf, q)[1]))
                         continue
                 twin = self.twin(sf, q, seen)
-                if twin and twin != (sf.name, q):
+                if twin and twin != (sf.name, q) and (sf.name, q) not in bare:          # one that Resources.Load asks for keeps a file of its own
                     self.made[(sf.name, q)] = twin if len(twin) == 3 else self.made[twin]
                     self.copies.add((sf.name, q))
                     self.stats['duplicates joined'] += 1
                     continue
-                rel = self.place(sf, q, bundle, containers)
-                guid = pf.guid_for(rel)
+                rel = self.place(sf, q, FOLDER_EXT.get(t, '.asset'), bundle)
+                guid = self.guid((sf.name, q), rel)
                 self.fresh[guid] = rel
                 self.made[(sf.name, q)] = (sf.objects[q].type.value * 100000, guid, 2)
 
@@ -451,7 +498,7 @@ class Merge:
             t0, before = time.time(), collections.Counter(self.stats)
             for q, obj in sf.objects.items():
                 t = obj.type.name
-                if t in IGNORED or (sf.name, q) in self.inner:
+                if t in IGNORED or (sf.name, q) in self.inner or self.merged(sf, q):
                     continue
                 o = self.pairs.get((sf.name, q))
                 if o is None:
@@ -520,16 +567,16 @@ class Merge:
         for guid, (name, q, rel) in self.native.items():
             sf = self.new.side.env.get_cab(name) or self.new.side.file(name)
             to = Path(rel).with_suffix('.asset')
-            if (self.project / to).exists() or str(to).lower() in self.taken:
+            if (self.project / to).exists() or to.as_posix().lower() in self.taken:
                 to = to.with_name(to.stem + '_texture.asset')
-            self.taken.add(str(to).lower())
+            self.taken.add(to.as_posix().lower())
             path = self.out / to
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(ut.HEADER + self.new_docs(sf, q, 2800000, guid)[0][1], encoding='utf-8', newline='\n')
             Path(f'{path}.meta').write_text(f'fileFormatVersion: 2\nguid: {guid}\nNativeFormatImporter:\n  externalObjects: {{}}\n  mainObjectFileID: 2800000\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n', encoding='utf-8', newline='\n')
-            replaced.append({'guid': guid, 'old': rel, 'new': str(to)})
+            replaced.append({'guid': guid, 'old': rel, 'new': to.as_posix()})
             self.stats['textures made native'] += 1
-        (self.run / 'replaced-files.json').write_text(json.dumps(replaced, indent=1))
+        (self.run / 'replaced-files.json').write_text(json.dumps(replaced, indent=1), encoding='utf-8')
 
     def whole(self, guid):
         """Every object of a binary project file again, as text, from the new build and with its file ids."""
@@ -573,10 +620,12 @@ def main():
     m = Merge(Build(old_game, reftypes, True), Build(new_game, reftypes, True), Path(project), Path(run), Path(out))
     say = lambda s: print(f'[{time.time() - t0:.0f}s] {s}', flush=True)
     if '--paths' in sys.argv:
-        m.paths = {k.lower(): v for k, v in json.loads(Path(sys.argv[sys.argv.index('--paths') + 1]).read_text(encoding='utf-8-sig'))['Files'].items()}
+        m.paths = pf.chosen_paths(sys.argv[sys.argv.index('--paths') + 1])
     m.pair()
     say(f'{len(m.pairs)} objects paired; {dict(m.stats)}')
+    m.own_meshes()
     m.assign()
+    m.write_own()
     say(f'{len(m.made)} new objects in {len(m.fresh)} new files')
     m.compare()
     say(f'{dict(m.stats)}')
@@ -593,7 +642,10 @@ def main():
         print(' ', v, k)
     for k, v in m.todo.items():
         print('still to convert:', k, len(v), v[:5])
-    pickle.dump({'pairs': m.pairs, 'made': m.made, 'fresh': m.fresh, 'planned': m.planned, 'todo': dict(m.todo), 'missing': dict(m.missing), 'stats': dict(m.stats)},
+    for _, line in broken.take():
+        print('not readable:', line)
+    pickle.dump({'pairs': m.pairs, 'made': m.made, 'fresh': m.fresh, 'planned': m.planned, 'todo': dict(m.todo), 'missing': dict(m.missing), 'stats': dict(m.stats),
+                 'own': (m.own.batched, m.own.rebuilt_at, m.own.unmerged - m.still) if m.own else ({}, [], set())},
                 open(Path(run) / 'merge.pkl', 'wb'))
 
 

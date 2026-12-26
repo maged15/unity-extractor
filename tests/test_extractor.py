@@ -6,8 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
-import animation_clips, animation_names, audio_clips, avatar_masks, binary_writer, catalog, controllers, project_files, raw_files, three_way, unity_fileid, words  # noqa: E401,E402
+sys.path[:0] = [str(ROOT), str(ROOT / 'tests')]
+import animation_clips, animation_names, audio_clips, avatar_masks, binary_writer, catalog, catalogs, controllers, project_files, raw_files, three_way, unity_fileid, words  # noqa: E401,E402
 import editor_forms as ef, unity_text as ut  # noqa: E401,E402
 
 crc = lambda s: zlib.crc32(s.encode())
@@ -164,6 +164,37 @@ class Sound(unittest.TestCase):
         self.assertTrue(all(0 <= q <= 1 and re.fullmatch(r'\d+/[12]/[0-9a-f]{8}', k) for k, q in raw_files.QUALITY.items()))
 
 
+class Adpcm(unittest.TestCase):
+    def one_by_one(self, data, ch, samples):
+        """The decoder as it is written down: one value after the other."""
+        out = [[] for _ in range(ch)]
+        for at in range(0, len(data) - 36 * ch + 1, 36 * ch):
+            for c in range(ch):
+                v, i = struct.unpack_from('<hB', data, at + 4 * c)
+                i, mine = min(i, 88), [v]
+                for g in range(8):
+                    for x in data[at + 4 * ch + (g * ch + c) * 4:][:4]:
+                        for n in (x & 15, x >> 4):
+                            s = raw_files.IMA_STEP[i]
+                            d = (s >> 3) + (s if n & 4 else 0) + (s >> 1 if n & 2 else 0) + (s >> 2 if n & 1 else 0)
+                            v = max(-32768, min(32767, v - d if n & 8 else v + d))
+                            i = max(0, min(88, i + raw_files.IMA_INDEX[n & 7]))
+                            mine.append(v)
+                out[c] += mine[:64]
+        n = min(samples, len(out[0]))
+        return struct.pack(f'<{n * ch}h', *(out[c][k] for k in range(n) for c in range(ch)))
+
+    def test_all_blocks_at_once_give_the_same_as_one_by_one(self):
+        rnd = random.Random(7)
+        for ch in 1, 2, 6:
+            for blocks, more in (0, 5), (1, 0), (40, 36 * ch - 1):
+                data = rnd.randbytes(36 * ch * blocks + more)
+                for samples in 0, 1, 64 * blocks - 3, 64 * blocks + 9:
+                    self.assertEqual(raw_files.ima(data, ch, max(samples, 0)), self.one_by_one(data, ch, max(samples, 0)), (ch, blocks, samples))
+        loud = struct.pack('<hBx', 32767, 88) + b'\x77\x77\xff\xff' * 8                  # against both limits
+        self.assertEqual(raw_files.ima(loud, 1, 64), self.one_by_one(loud, 1, 64))
+
+
 class Files(unittest.TestCase):
     def test_binary_assets_read_back(self):
         import UnityPy
@@ -191,8 +222,33 @@ class Files(unittest.TestCase):
         d |= {k: base64.b64encode(v).decode() for k, v in (('m_KeyDataString', keys), ('m_BucketDataString', buckets), ('m_EntryDataString', entries))}
         with tempfile.TemporaryDirectory() as t:
             p = Path(t, 'catalog.json')
-            p.write_text(json.dumps(d))
-            self.assertEqual(catalog.decode(p), [{'internal': 'Assets/Tank.prefab', 'address': 'tank', 'bundle': 'units_assets_all.bundle', 'group': 'units', 'guid': 'a' * 32, 'labels': ['units']}])
+            for bundle in 'x/units_assets_all.bundle', 'x\\units_assets_all.bundle', 'units_assets_all.bundle':        # the last in no folder
+                p.write_text(json.dumps({**d, 'm_InternalIds': ['Assets/Tank.prefab', bundle]}))
+                self.assertEqual(catalog.decode(p), [{'internal': 'Assets/Tank.prefab', 'address': 'tank', 'bundle': 'units_assets_all.bundle', 'group': 'units', 'guid': 'a' * 32, 'labels': ['units']}])
+
+    def test_a_binary_catalog_says_the_same_as_a_json_one(self):
+        pack = ('{Addressables.RuntimePath}\\StandaloneWindows64\\units_assets_all_' + 'c' * 32 + '.bundle', catalogs.BUNDLE, 'units.bundle', None)
+        shared = ('aa/shared.bundle', catalogs.BUNDLE, 'shared.bundle', None)
+        tank, wood = ('Assets/Units/Heavy/Tank.prefab', catalogs.ASSET, 'Units/Heavy/Tank', 77), ('Assets/Units/Bäume/Eiche.prefab', catalogs.ASSET, 'eiche', 'units.bundle')
+        keys = {'units.bundle': [pack], 'shared.bundle': [shared], 77: [pack, shared], 0: [shared], 'Units/Heavy/Tank': [tank], 'a' * 32: [tank], 'eiche': [wood], 'b' * 32: [wood], 'on-every_level.of,it': [tank, wood], '木': [wood]}
+        row = lambda internal, address, guid, *labels: {'internal': internal, 'address': address, 'bundle': f'units_assets_all_{"c" * 32}.bundle', 'group': 'units', 'guid': guid * 32, 'labels': list(labels)}
+        want = [row(tank[0], tank[2], 'a', 'on-every_level.of,it'), row(wood[0], 'eiche', 'b', 'on-every_level.of,it', '木')]
+        self.assertEqual(catalog.parse(catalogs.as_json(keys, ['Assets/Units', 'aa'])), want)
+        for version in (1, 2, 3):
+            data = catalogs.as_binary(keys, version)
+            self.assertEqual(catalog.parse(data), want, version)
+            self.assertNotIn(tank[0].encode(), data)                    # it is there in parts
+            self.assertRaises(Exception, catalog.parse, data[:len(data) // 2])
+        with self.assertRaisesRegex(ValueError, 'version 4 of the binary form'):
+            catalog.parse(data[:4] + struct.pack('<i', 4) + data[8:])
+
+    def test_a_binary_catalog_with_a_text_that_never_ends_is_refused(self):
+        data = bytearray(catalogs.as_binary({'x/y/z/longer/text/here': [('i', catalogs.ASSET, 'a', None)]}))
+        last = data.index(struct.pack('<I', 3) + b'x/y') + 4
+        link = data.index(struct.pack('<II', last, catalogs.NONE))
+        struct.pack_into('<I', data, link + 4, link)
+        with self.assertRaisesRegex(ValueError, 'no end'):
+            catalog.parse(bytes(data))
 
     def test_package_brings_what_an_asset_needs(self):
         with tempfile.TemporaryDirectory() as t:

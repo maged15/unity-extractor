@@ -15,14 +15,91 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   test game's macOS build was recovered, opened in Unity and built for macOS again, with the same plugins and only the usual
   differences.
 
+- Addressables catalogs in the binary form of newer versions (`catalog.bin`), and catalogs packed into a bundle
+  (`catalog.bundle`): the assets get their recorded paths, addresses, groups, labels and the developers' GUIDs, as from
+  `catalog.json`. Tested with made-up catalogs in the three known versions of the form; none that Unity wrote was at hand.
+
+### Changed
+
+- Sounds compressed as ADPCM are decoded about 40 times faster, to the same bytes.
+- Il2Cpp: divisions by a constant come back as divisions in many more cases: `a / 7`, `a % 360`, `a / 2`, `a % 8`, `a % 7 == 0`
+  and the like were right but written as the products and shifts that compilers make of them. Tables of floats and floats that
+  meet from several ways are written as floats, no longer as whole numbers read through a pointer.
+- Il2Cpp: methods that divide 8- and 16-bit numbers, or keep only the lower part of a 64-bit division, are recovered.
+
 ### Fixed
 
+- Shaders from Direct3D 11, the code of nearly every Windows game: **code could be lost.** Where a `switch` or an `if` held a loop
+  that ends in two places (its condition and a `break`), what follows it was written into the `break` alone, so every other way
+  through the program skipped it, without an error. In other places the same fault refused the shader ("control flow did not
+  structure"). The fix is in the shader decompiler: who runs from source has to build d3dasm again (`docs/d3dasm.md`). Found with
+  537 made-up compute programs: 6 came back wrong and 23 not at all before, none now.
+- Shaders marked `[earlydepthstencil]` lost it, on every graphics API. Pixels behind something else then write to buffers as well.
+- Shaders from Vulkan and OpenGL, found by running made-up programs and what came back of them side by side on a software GPU:
+  - Vulkan: a `continue` in a loop that counts on at its end did not skip the rest of the turn.
+  - Vulkan compiled by DXC (`#pragma use_dxc vulkan`): values handed from one block to the next were often wrong or read too
+    late, and every second loop was refused. The program flow is now written the way it already was for Direct3D 12.
+  - `sign(x)` came back as the bits of an integer (`1.4e-45` for `1`) where its register also holds integers.
+  - Comparisons with the result of `findMSB` and `findLSB` went wrong for negative numbers.
+  - Recovered code that does not compile: constant tables whose values share a register with integers, tables that are changed
+    later, `mod` of vectors, bits of a reduced precision (`mediump`) result, bit fields of a literal, `discard` at the end of a
+    `switch` case.
+  - Programs with an empty array, or a loop of a single block, were refused or never finished.
+  - OpenGL: `textureOffset` with a bias had its last two arguments the wrong way round, and a shadow lookup with a bias or
+    gradients lost them without a word. The first is right now, the second is refused.
+- Shaders from Metal: `ctz` and `clz` of signed numbers gave results that later comparisons read without their sign, and bit
+  fields of a literal did not compile.
+- Compute shaders: keywords that the game turns on together were declared in one `multi_compile` line, which can only turn on one
+  of them. Those programs were never built. They are declared apart now, as for other shaders.
+- Shaders from Direct3D 11: an array element was named although only a part of its index was scaled (`a + b * 4`) or the index
+  changed again before it was used. Such reads go by register now.
 - Compute shaders from Direct3D 11 code: a signed minimum or maximum in a buffer of single numbers counted without its sign when
   the recovered shader was run on OpenGL. Such buffers are now declared as plain numbers.
 - Compute shaders from OpenGL code: a texture read with an inline comparison sampler got a name of its own and stayed empty.
+- A recovery waited for ever when one of its processes was ended from outside: by Linux when the memory ran out, or by a crash in
+  a library. What that process was doing is now done again, with fewer processes if the memory ran out. A scene, asset or
+  Il2Cpp assembly that ends its process a second time is left out and named in the report.
+- Updating a project of another tool failed whenever the new build had a new scene. Its step had fallen behind the code it
+  shares with a recovery from scratch. Objects of a new scene that cannot be read are now named in its log.
+- `--paths` with such a project took only an older form of the file, not the one in the documentation, and stopped with an error.
+  Both forms work everywhere now, and a mistake in the file is named before anything is done.
+- Paths that a game's data records could lead out of the new project, and on Windows an archive's could too: a prepared "game"
+  could write anywhere. They stay inside now. Two scenes from outside `Assets` with one name no longer overwrite each other.
+- After a run that was stopped, or refused for a wrong scene number, the same folder was called "not empty".
+- Windows: the unpacked copy of a game that ships in one archive stayed in the project's `.unity-extractor` folder, because its
+  files were still open when it was to be deleted.
+- Assets named like a Windows device (`aux`, `con`, `nul`) get an underscore; Windows cannot write such files.
+- Windows: updating a project of another tool looked for its files under paths written with `\`, which it does not have; folders
+  and streaming files got other GUIDs than on Linux and macOS; run from source, a shader with a name outside the Windows code
+  page came back as a property list only.
+- One bundle that lies in no folder no longer costs the whole Addressables catalog.
+- Updating a project of another tool: new prefabs and textures of a bundle could be written under the name of the original
+  file (`.fbx`, `.png`), which Unity cannot import. New assets that code loads by their Resources path did not go into a
+  `Resources` folder. New assets now also get the folders, capitals and GUIDs that the game's catalog records.
+- Updating a project of another tool whose static objects have meshes of their own again: the mesh of one object was
+  overwritten with the whole merged mesh of the new build, others drew the wrong part of theirs, and new objects got the
+  mesh of another one. Now an object keeps its mesh unless the developers changed it, and new and changed ones get theirs
+  cut out of the merged mesh, in new scenes too.
+- A merged mesh that is stored in the scene itself no longer stays there once every object has its own mesh.
+- An export to a `.unitypackage` that fails leaves no half-written file that looks finished.
+- Il2Cpp: some methods came back with other results than the game's. A division by a constant was made of products that only look
+  like one, or lost upper bits; half of a register that was already overwritten got its old value back where two ways meet; 8- and
+  16-bit shifts by more than the width kept bits. Methods with more than 32 values at once on the stack could not run at all.
+- Il2Cpp: a table looked up with a byte was read as 256 entries, past its end, whatever the code before it had checked.
+- Own copies of packages (`--originals`): a folder with a `.git` in it was read with its whole history; one `package.json` or
+  assembly definition that cannot be read stopped everything; two versions whose folders have one name counted as one. A method
+  with `int[,]` among its parameters was never found. A package with long chains of small methods could take for ever, or stop
+  with an error. Newer editors' reference assemblies were not found, and symbols like `UNITY_6000_1_OR_NEWER` and `NETSTANDARD2_1`
+  were not set, so that such packages were refused. A definition no longer names an assembly that is not in the project.
+- The window recovered the whole game when "Only scenes" held something other than numbers, such as `0;3`. It now says so and does
+  not start. It also warns before an export replaces a file whose name was typed without `.unitypackage`.
 
 ### Tested
 
+- The Il2Cpp recovery of plain calculations, against the processor: `tests/il2cpp_fuzz/run.py` writes random methods, compiles them
+  with clang or gcc, recovers them and compares what both return. In the last runs none of about 25,000 recovered methods differed.
+  519 of them are kept with their machine code and run as unit tests. Objects, strings and calls are not part of this.
+- Whole recoveries and an update in place run as tests now, on small games that are made up on the spot.
 - Compute shaders from Unity 2020.3, with builds made by that version: all 21 test kernels come back, from Vulkan and from OpenGL
   code, and return what the shipped programs returned. Unity 2020.3 itself compiles `firstbithigh` for Vulkan and OpenGL to another
   number than later versions do, and does so again with the recovered code: a kernel that uses it gives the game's numbers in

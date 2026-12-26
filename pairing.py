@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compare_player_data as cpd, game_settings, layouts, project_text as pt, unity_text as ut  # noqa: E401,E402
 
 PLACE = '{{fileID: 0, guid: @@{}|{}@@, type: 0}}'
+OWN_MESH = 'own mesh in {}'     # stands for a file in PLACE: what an object of that scene drew from a merged mesh
 IGNORED = {'PreloadData', 'AssetBundle', 'AssetBundleManifest', 'MonoScript'}
 BUILTIN = {'unity default resources': '0000000000000000e000000000000000', 'unity_builtin_extra': '0000000000000000f000000000000000'}
 

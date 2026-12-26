@@ -14,9 +14,7 @@ The shipped keyword combinations of every rebuilt pass go to a whitelist the edi
 from __future__ import annotations
 
 import struct
-import argparse
 import hashlib
-import json
 import os
 import re
 import shutil
@@ -114,37 +112,22 @@ def without_names(dxbc: bytes) -> bytes:
     return dxbc[:24] + struct.pack(f'<II{len(kept)}I', at, len(kept), *offsets) + b''.join(kept)
 
 
-def plain_loops(text: str) -> str:
-    """Without the `continue`s after which nothing of the loop's turn is left anyway. Unity's translator to GLSL and SPIR-V writes
-    broken code for some of them; the program is the same without. Braces are on lines of their own, as d3dasm writes them."""
-    lines = text.split('\n')
-    code = [x.strip() for x in lines]
-    opened, stack = {}, []                              # line of a `}` -> line of its `{`
-    for i, x in enumerate(code):
-        if x == '{':
-            stack.append(i)
-        elif x.startswith('}') and stack:
-            opened[i] = stack.pop()
-    closes = {a: b for b, a in opened.items()}
-
-    def last(i):
-        j = i + 1
-        while j < len(code):
-            if not code[j]:
-                j += 1
-                continue
-            if j not in opened:
-                return False
-            head = code[opened[j] - 1]
-            if re.match(r'(\[\w+(\(\w+\))?\] )?(while|for)\b|do$', head):
-                return True
-            if not (head.startswith(('if', 'else')) or head == '{' or head.endswith((';', '}'))):
-                return False                            # a switch or one of its cases: it would fall through
-            j += 1
-            while j < len(code) and code[j].startswith('else'):     # the other ways of the same `if`
-                j = closes.get(j + 1, len(code)) + 1
-        return False
-    return '\n'.join(x for i, x in enumerate(lines) if code[i] != 'continue;' or not last(i))
+def early_depth(dxbc: bytes) -> bool:
+    """Whether a fragment program was marked `[earlydepthstencil]`: a pixel that the depth buffer hides then writes to no buffer
+    either. The mark is a flag at the start of the code, which d3dasm does not write."""
+    for at in struct.unpack_from(f'<{struct.unpack_from("<I", dxbc, 28)[0]}I', dxbc, 32):
+        if dxbc[at:at + 4] not in (b'SHEX', b'SHDR'):
+            continue
+        end, at = at + 8 + struct.unpack_from('<I', dxbc, at + 4)[0], at + 16
+        while at + 4 <= end:
+            token = struct.unpack_from('<I', dxbc, at)[0]
+            if token & 0x7ff == 106:
+                return bool(token >> 13 & 1)
+            size = struct.unpack_from('<I', dxbc, at + 4)[0] if token & 0x7ff == 53 else token >> 24 & 127        # 53: a table, with its length behind it
+            if not size:
+                break
+            at += 4 * size
+    return False
 
 
 def decompile(dxbc: bytes, stamp: str) -> str:
@@ -160,17 +143,18 @@ def decompile(dxbc: bytes, stamp: str) -> str:
         try:
             src.write_bytes(dxbc)
             result = subprocess.run([str(D3DASM), str(src), '--emit', 'hlsl', '-o', str(part)],
-                                    capture_output=True, text=True, timeout=120)
+                                    capture_output=True, encoding='utf-8', errors='replace', timeout=120)
             if result.returncode:
                 raise RebuildError(f'd3dasm failed on {sha}: {result.stderr[:300]}')
             os.replace(part, out)
         finally:
             src.unlink(missing_ok=True)
             part.unlink(missing_ok=True)
-    text = out.read_text()
+    text = out.read_text(encoding='utf-8')
     if 'not decompiled' in text:
         raise RebuildError(f'{sha[:12]}: ' + re.search(r'not decompiled: (.*)', text).group(1))
-    return plain_loops(text)
+    text = re.sub(r'^(?=\w+ main\()', '[earlydepthstencil]\n', text, count=1, flags=re.M) if early_depth(dxbc) else text
+    return cross.plain_loops(text)
 
 
 READ_MODE = re.compile(r'\b(nointerpolation|noperspective centroid|noperspective sample|noperspective|centroid|sample) \w+ _i\w+ : (\w+)')
@@ -436,18 +420,18 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
     lines.append('}')
 
     folder.mkdir(parents=True, exist_ok=True)
-    rel_folder = str(folder.relative_to(assets))
+    rel_folder = folder.relative_to(assets).as_posix()
     if visible:
-        (folder.parent / (folder.name + '.meta')).write_text(meta_folder(guid_for(rel_folder)))
+        (folder.parent / (folder.name + '.meta')).write_text(meta_folder(guid_for(rel_folder)), encoding='utf-8', newline='\n')
     for existing in folder.glob('*.hlsl'):
         if existing.name not in files:
             existing.unlink()
             existing.with_name(existing.name + '.meta').unlink(missing_ok=True)
     for fname, text in files.items():
-        (folder / fname).write_text(text)
+        (folder / fname).write_text(text, encoding='utf-8', errors='surrogateescape', newline='\n')
         if visible:
-            (folder / (fname + '.meta')).write_text(meta_include(guid_for(f'{rel_folder}/{fname}')))
-    shader_path.write_text('\n'.join(lines) + '\n')
+            (folder / (fname + '.meta')).write_text(meta_include(guid_for(f'{rel_folder}/{fname}')), encoding='utf-8', newline='\n')
+    shader_path.write_text('\n'.join(lines) + '\n', encoding='utf-8', errors='surrogateescape', newline='\n')
     whitelist['programs'] = len(files)
     whitelist['api'] = api
     return whitelist

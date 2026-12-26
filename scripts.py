@@ -44,6 +44,20 @@ def find_editor(version, given=None):
     return None
 
 
+FULL = {'standard': (['NetStandard/ref/2.1.0', 'NetStandard/compat/2.1.0/shims/netfx', 'NetStandard/compat/2.1.0/shims/netstandard', 'NetStandard/Extensions/2.0.0'],
+                     ['NetStandard/ref/2.0.0', 'NetStandard/compat/2.0.0/shims/netfx', 'NetStandard/compat/2.0.0/shims/netstandard']),
+        'framework': (['UnityReferenceAssemblies/unity-4.8-api', 'UnityReferenceAssemblies/unity-4.8-api/Facades'],
+                      ['MonoBleedingEdge/lib/mono/4.7.1-api', 'MonoBleedingEdge/lib/mono/4.7.1-api/Facades'])}
+
+
+def full_references(editor, kind):
+    """{assembly: DLL} of an editor's whole .NET Standard or Framework and engine; empty when it has none. Unity 2021.2 moved them."""
+    for folders in FULL[kind]:
+        if (editor / folders[0]).is_dir():
+            return {p.stem: p for d in [*reversed(folders), 'Managed/UnityEngine'] for p in sorted((editor / d).glob('*.dll')) if not p.stem.startswith('UnityEditor')}
+    return {}
+
+
 def link(path, to):
     """The file at a second place. Windows only lets administrators and developers make links; a copy does as well."""
     try:
@@ -68,7 +82,7 @@ def find_compiler(editor=None):
                 return [str(host), str(d / 'DotNetSdkRoslyn/csc.dll')]
     host = shutil.which('dotnet')
     if host:
-        r = subprocess.run([host, '--list-sdks'], capture_output=True, text=True, env={**os.environ, 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'})
+        r = subprocess.run([host, '--list-sdks'], capture_output=True, encoding='utf-8', errors='replace', env={**os.environ, 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'})
         rows = [m for m in re.finditer(r'^((\d+)\S*) \[(.*)\]$', r.stdout, re.M)]
         for m in sorted(rows, key=lambda m: order(m[1]), reverse=True):
             csc = Path(m[3]) / m[1] / 'Roslyn/bincore/csc.dll'
@@ -343,14 +357,8 @@ class Scripts:
         game = {p.stem: p for p in sorted(self.managed.glob('*.dll'))}
         if kind == 'game':
             return game
-        for folders in {'standard': (['NetStandard/ref/2.1.0', 'NetStandard/compat/2.1.0/shims/netfx', 'NetStandard/compat/2.1.0/shims/netstandard', 'NetStandard/Extensions/2.0.0'],
-                                     ['NetStandard/ref/2.0.0', 'NetStandard/compat/2.0.0/shims/netfx', 'NetStandard/compat/2.0.0/shims/netstandard']),
-                        'framework': (['UnityReferenceAssemblies/unity-4.8-api', 'UnityReferenceAssemblies/unity-4.8-api/Facades'],
-                                      ['MonoBleedingEdge/lib/mono/4.7.1-api', 'MonoBleedingEdge/lib/mono/4.7.1-api/Facades'])}[kind]:
-            if (self.near / folders[0]).is_dir():
-                full = {p.stem: p for d in [*reversed(folders), 'Managed/UnityEngine'] for p in sorted((self.near / d).glob('*.dll')) if not p.stem.startswith('UnityEditor')}
-                return {**{a: p for a, p in game.items() if a not in ('mscorlib', 'netstandard')}, **full}
-        return {}
+        full = full_references(self.near, kind)
+        return {**{a: p for a, p in game.items() if a not in ('mscorlib', 'netstandard')}, **full} if full else {}
 
     def kinds(self):
         """Which libraries to try, the most telling first. An Il2Cpp build leaves out so much that its own say little."""
@@ -643,6 +651,8 @@ class Scripts:
             self.why[a] = problem or '; '.join(notes)
             if a in refused:
                 self.why[a] = f'original not used: {refused[a]}; {self.why[a]}'
+        if self.releases:
+            self.releases.finish()
         self.renamed = [a for a in UNITYS_OWN if self.fate.get(a) == 'library']
         self.hiding = self.hidden()
         for a, f in self.fate.items():
@@ -659,6 +669,7 @@ class Scripts:
         return self
 
     originals, skip_plugins, native_files = (), (), ()      # releases of third-party libraries the user has, plugin files to leave out, native ones the game has
+    releases = None                        # the libraries.Originals made of them
     libraries = {}                         # {assembly replaced by its original: release, version, licence}
 
     def use_originals(self, own):
@@ -677,6 +688,7 @@ class Scripts:
                 refused[a] = problem
                 self.log(f'scripts: {a} stays as it is: {problem[:300]}')
         found.install(self.skip_plugins, self.native_files)
+        self.releases = found
         return refused
 
     def attempt(self, a):

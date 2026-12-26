@@ -144,7 +144,7 @@ def main():
         if wrong:
             sys.exit(f'{len(wrong)} files read back differently, e.g. {wrong[0]}')
     backup.mkdir(parents=True, exist_ok=True)
-    (backup / 'installed.json').write_text(json.dumps({'moved away': [s['old'] for s in swap], 'replaced': [p.relative_to(staged).as_posix() for p in saved], 'new': [p.relative_to(staged).as_posix() for p in files if p not in set(saved)]}, indent=0))
+    (backup / 'installed.json').write_text(json.dumps({'moved away': [s['old'] for s in swap], 'replaced': [p.relative_to(staged).as_posix() for p in saved], 'new': [p.relative_to(staged).as_posix() for p in files if p not in set(saved)]}, indent=0), encoding='utf-8')
     print(f'installed {len(files)} files, {len(saved)} old versions in {backup}')
 
 

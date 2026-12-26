@@ -1,5 +1,5 @@
 """Paths, GUIDs and .meta files of a recovered project."""
-import hashlib, re
+import hashlib, json, re
 from pathlib import Path
 
 TAIL = '  userData: \n  assetBundleName: \n  assetBundleVariant: \n'
@@ -11,11 +11,71 @@ def guid_for(rel):
     return hashlib.md5(('unity-extractor/' + rel).encode()).hexdigest()
 
 
+def leads_out(path):
+    """Whether a path in somebody else's file can leave the folder it is meant for, on whatever system it is read."""
+    return path.startswith(('/', '\\')) or '\\' in path or ':' in path or '..' in path.split('/')
+
+
+def inside(rel):
+    """A path recorded in a game's data, as one that stays in the project and that every system can write. Those of a real game stay as they are."""
+    return '/'.join(re.sub(r'[:*?"<>|\x00-\x1f]', '_', x) for x in re.split(r'[\\/]', rel) if x.strip('. '))
+
+
+def spelled(rel, folders):
+    """Folders whose names differ only in capitals are one folder to Unity: all paths use the spelling seen first, kept in `folders`.
+    What the game's data records is not followed out of the project."""
+    parts = inside(rel).split('/')
+    for n in range(1, len(parts)):
+        f = '/'.join(parts[:n])
+        parts[:n] = folders.setdefault(f.lower(), f).split('/')
+    return '/'.join(parts)
+
+
+def spellings(paths):
+    """The `folders` of spelled() for the files a project has."""
+    out = {}
+    for rel in paths:
+        for at in (i for i, c in enumerate(rel) if c == '/'):
+            out.setdefault(rel[:at].lower(), rel[:at])
+    return out
+
+
+def without_extension(rel):
+    end = Path(rel).suffix
+    return rel[:-len(end)] if re.fullmatch(r'\.\w{1,16}', end) else rel
+
+
+def with_capitals(stem, name):
+    """Many paths are recorded in lower case; the object knows the capitals of its own name."""
+    name, last = file_name(name.split('/')[-1]), Path(stem).name
+    return stem[:len(stem) - len(last)] + name if name and name.lower() == last.lower() else stem
+
+
 def file_name(text, limit=120):
     text = re.sub(r'[\s.]+$', '', re.sub(r'[\\/:*?"<>|\x00-\x1f]', '_', text).lstrip())
     while len(text.encode('utf-8', 'replace')) > limit:
         text = text[:-1]
-    return re.sub(r'[\s.]+$', '', text)
+    text = re.sub(r'[\s.]+$', '', text)
+    return re.sub(r'(?i)^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?=\s*(\.|$))', r'\1_', text)          # to Windows these are devices, with any extension
+
+
+def chosen_paths(file):
+    """{"<asset file>/<path id>" in lower case: project path} of what --paths names."""
+    try:
+        d = json.loads(Path(file).read_text(encoding='utf-8-sig'))
+    except OSError as e:
+        raise SystemExit(f'--paths: {file} cannot be read ({e.strerror})') from None
+    except ValueError as e:
+        raise SystemExit(f'--paths: {file} is not JSON ({e})') from None
+    if isinstance(d, dict) and isinstance(d.get('Files'), dict):                # an older form: {"Files": {asset file: {path id: path}}}
+        d = {f'{f}/{pid}': rel for f, x in d['Files'].items() for pid, rel in x.items()}
+    if not isinstance(d, dict) or not all(isinstance(rel, str) for rel in d.values()):
+        raise SystemExit(f'--paths: {file} has to be of the form {{"<asset file>/<path id>": "Assets/..."}}')
+    d = {k.lower(): rel.replace('\\', '/') for k, rel in d.items()}
+    for k, rel in d.items():
+        if not rel.startswith('Assets/') or inside(rel) != rel:
+            raise SystemExit(f'--paths: "{rel}" for {k} is not a path below Assets/ that every system can write')
+    return d
 
 
 def _split(rel):
@@ -152,8 +212,8 @@ class Writer:
         self.root, self.folders = Path(root), set()
 
     def put(self, rel, data, meta=None):
-        p = self.root / rel
         self.folder(Path(rel).parent)
+        p = self.root / rel
         if isinstance(data, str):
             p.write_text(data, encoding='utf-8', errors='surrogateescape', newline='\n')
         else:
@@ -163,10 +223,12 @@ class Writer:
 
     def folder(self, rel):
         rel = Path(rel)
+        if rel.anchor or '..' in rel.parts:
+            raise ValueError(f'{rel} is not in the project')
         (self.root / rel).mkdir(parents=True, exist_ok=True)
         while rel.parts and rel.parts[0] == 'Assets' and len(rel.parts) > 1 and rel not in self.folders:
             self.folders.add(rel)
             m = self.root / f'{rel}.meta'
             if not m.exists():
-                m.write_text(default(guid_for(str(rel)), True), encoding='utf-8', newline='\n')
+                m.write_text(default(guid_for(rel.as_posix()), True), encoding='utf-8', newline='\n')
             rel = rel.parent

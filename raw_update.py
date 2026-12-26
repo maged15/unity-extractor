@@ -32,10 +32,10 @@ class Update:
         print(f'[{time.time() - self.t0:.0f}s] {text}', flush=True)
 
     def free(self, rel):
-        p, n = Path(rel), 0
+        first, n = rel, 0
         while (self.project / rel).exists() or (self.out / rel).exists():
             n += 1
-            rel = str(p.with_name(f'{p.stem}_{n}{p.suffix}'))
+            rel = pf.numbered(first, n)
         return rel
 
 
@@ -116,8 +116,8 @@ def main():
         now, was = ((root / f.rel).with_name(Path(f.rel).stem + ('_programs' if r.visible_programs else '_programs~')) for root in (out, project))
         if f.rel in changed and (out / f.rel).exists() and now.is_dir() and was.is_dir():
             keep = {p.name.removesuffix('.meta') for p in now.iterdir()}
-            gone += [(f.rel, str(p.relative_to(project))) for p in sorted(was.iterdir()) if p.name.removesuffix('.meta') not in keep]
-    (run / 'removed-files.json').write_text(json.dumps(gone, indent=1))
+            gone += [(f.rel, p.relative_to(project).as_posix()) for p in sorted(was.iterdir()) if p.name.removesuffix('.meta') not in keep]
+    (run / 'removed-files.json').write_text(json.dumps(gone, indent=1), encoding='utf-8')
     for p in set(out.rglob('*.meta')) - had:                       # what the project has already keeps its GUID
         if (project / p.relative_to(out)).exists():
             p.unlink()
@@ -129,7 +129,7 @@ def main():
         every = {s['guid']: s for s in json.loads((project / VARIANTS).read_text(encoding='utf-8'))['shaders']}
         every.update({s['guid']: s for s in entries})
         (out / VARIANTS).parent.mkdir(parents=True, exist_ok=True)
-        (out / VARIANTS).write_text(json.dumps({'shaders': [every[g] for g in sorted(every)]}, indent=0))
+        (out / VARIANTS).write_text(json.dumps({'shaders': [every[g] for g in sorted(every)]}, indent=0), encoding='utf-8')
         at = Path('Assets/Resources/ShippedShaderVariants.shadervariants')
         text = raw_files.collection(every.values())
         if text and (project / at).exists():

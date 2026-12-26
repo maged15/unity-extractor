@@ -26,14 +26,14 @@ def project_index(project, cache):
     for m in (project / 'Assets').rglob('*.meta'):
         g = GUID.search(m.read_bytes())
         if g:
-            out[g[1].decode()] = str(m.relative_to(project))[:-5]
+            out[g[1].decode()] = m.relative_to(project).as_posix()[:-5]
     for top in ('Packages', 'Library/PackageCache'):
         for m in (project / top).rglob('*.meta'):
             rel = m.relative_to(project)
             if not any(p.endswith('~') or p.startswith('.') for p in rel.parts):
                 g = GUID.search(m.read_bytes())
                 if g:
-                    out.setdefault(g[1].decode(), str(rel)[:-5])
+                    out.setdefault(g[1].decode(), rel.as_posix()[:-5])
     pickle.dump(out, open(cache, 'wb'))
     return out
 

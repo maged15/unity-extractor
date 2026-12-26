@@ -48,6 +48,18 @@ def game_folder(path):
     return None, None
 
 
+def scene_list(text):
+    """The typed scene numbers as the command takes them ('' for all), or None when they are not written like 0,3,7-9."""
+    parts = [re.sub(r'\s', '', x) for x in text.split(',') if x.strip()]
+    return ','.join(parts) if all(re.fullmatch(r'\d+(-\d+)?', x) for x in parts) else None
+
+
+def package_file(text):
+    """The file that an export under this name writes, or None while there is no name yet."""
+    p = Path(text).expanduser()
+    return None if not p.name else p if p.suffix == '.unitypackage' else p.with_name(p.name + '.unitypackage')
+
+
 def look(path):
     """What can be said about a game without reading all of it."""
     folder, data = game_folder(path)
@@ -113,7 +125,7 @@ def dark():
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize') as k:
                 return not winreg.QueryValueEx(k, 'AppsUseLightTheme')[0]
         cmd = ['defaults', 'read', '-g', 'AppleInterfaceStyle'] if MAC else ['gsettings', 'get', 'org.gnome.desktop.interface', 'color-scheme']
-        return 'dark' in subprocess.run(cmd, capture_output=True, text=True, timeout=3).stdout.lower()
+        return 'dark' in subprocess.run(cmd, capture_output=True, encoding='utf-8', errors='replace', timeout=3).stdout.lower()
     except Exception:  # noqa: BLE001 -- a matter of taste only
         return False
 
@@ -353,8 +365,8 @@ class App:
         ttk.Button(row, image=self.t.icon('more', 'soft', 'card'), style='Flat.TButton', command=lambda: step(1)).pack(side='left')
         self.scenes = tk.StringVar(self.root)
         ttk.Entry(row, textvariable=self.scenes, width=12).pack(side='right')
-        ttk.Label(row, text='Only scenes (such as 0,3,7-9)', style='Card.TLabel').pack(side='right', padx=(0, px(8)))
-        self.scenes.trace_add('write', lambda *_: self.tell())
+        ttk.Label(row, text='Only scenes (0,3,7-9)', style='Card.TLabel').pack(side='right', padx=(0, px(8)))
+        self.scenes.trace_add('write', lambda *_: (self.tell(), self.later(self.check_recover)))
         self.words(left, "Use this only with games you own, and don't share what you extract.", 'PageSoft', side='bottom')
 
         self.start_recover = ttk.Button(right, text='Start', style='Main.TButton', command=self.go_recover)
@@ -373,11 +385,11 @@ class App:
 
     def recover_args(self):
         """What to add to `recover <game> <project>`, without what is so anyway."""
-        kind, jobs, scenes = CODE[self.code.current()][0], self.number(self.jobs.get()), self.scenes.get().strip()
+        kind, jobs, scenes = CODE[self.code.current()][0], self.number(self.jobs.get()), scene_list(self.scenes.get())
         args = ['--scripts', kind] if kind != 'auto' else []
         args += [flag for v, flag in self.flags.values() if v.get() == (flag == '--new-prefabs')]
         args += ['--jobs', jobs] if jobs != '4' else []
-        args += ['--scenes', scenes.replace(' ', '')] if re.fullmatch(r'[\d, -]+', scenes) else []
+        args += ['--scenes', self.scenes.get().strip() if scenes is None else scenes] if scenes != '' else []
         return args + (['--editor', self.kept['editor']] if self.kept.get('editor') else [])
 
     def tell(self):
@@ -399,7 +411,7 @@ class App:
         need = [re.split(r'[=<>]', l)[0].strip() for l in (HERE / 'requirements.txt').read_text(encoding='utf-8').splitlines() if l.strip()]
         code = 'import importlib.util as u, os, sys; sys.path += [p for p in [os.environ.get("UNITY_EXTRACTOR_NUMPY")] if p]; print(",".join(n for n in sys.argv[1:] if u.find_spec({"Pillow": "PIL"}.get(n, n)) is None))'
         try:
-            r = subprocess.run([self.python, '-c', code, *need], capture_output=True, text=True, timeout=60, **HIDDEN)
+            r = subprocess.run([self.python, '-c', code, *need], capture_output=True, encoding='utf-8', errors='replace', timeout=60, **HIDDEN)
             self.ready = [x for x in r.stdout.strip().split(',') if x] if r.returncode == 0 else need
         except (OSError, subprocess.SubprocessError):
             self.ready = need
@@ -462,13 +474,16 @@ class App:
             if inside:
                 self.say(self.out_note, 'Choose a place outside the game\'s own folder.', 'Bad')
                 ok = False
-            elif p.is_file() or p.is_dir() and any(p.iterdir()):
+            elif unpack.in_use(p):
                 self.say(self.out_note, 'This folder is not empty. Choose a new or empty one.', 'Bad')
                 ok = False
             else:
                 have, need = free(p), 2.5 * self.sizes.get(str(g['folder']), 0) if g else 0
                 self.say(self.out_note, f'{nice(have)} free' + (f'. A project can need about {nice(need)}, so this may not be enough.' if need > have else ''), 'Warn' if need > have else 'Soft')
         rows = []
+        if scene_list(self.scenes.get()) is None:                       # leaving them out would recover the whole game instead
+            rows.append(('Only scenes', 'Bad', '', 'Write their numbers like 0,3,7-9, or nothing for all scenes.', None))
+            ok = False
         if self.ready is None:
             rows.append(('Python packages', 'Soft', 'looking', '', None))
             self.root.after(300, lambda: self.page == 'recover' and self.check_recover())
@@ -539,7 +554,7 @@ class App:
     def done_recover(self, code, out):
         f = out / 'recovery-report.json'
         if code or not f.exists():
-            return self.finish('The recovery did not finish', 'The last lines below say why. ' + ('The folder keeps what was written so far; empty it before you try again.' if out.exists() and any(out.iterdir()) else ''), 'Bad', out)
+            return self.finish('The recovery did not finish', 'The last lines below say why. ' + ('The folder keeps what was written so far; empty it before you try again.' if unpack.in_use(out) else ''), 'Bad', out)
         r = json.loads(f.read_text(encoding='utf-8'))
         w, a = r['written'], collections_of(r['assemblies'])
         rows = [(w.get('scenes', 0), 'scenes'), (w.get('prefab files', 0), 'prefabs'), (w.get('native files', 0) + sum(v for k, v in w.items() if k.startswith('raw ')), 'asset files'), (w.get('shader programs decompiled', 0), 'shader programs'),
@@ -661,14 +676,12 @@ class App:
         real = bool(t) and (Path(t).expanduser() / 'Assets').is_dir()
         self.say(self.pack_note, 'Found' if real else 'This is not a Unity project: it has no Assets folder.' if t else '', 'Good' if real else 'Bad')
         out = self.vars['pack-out'].get().strip()
-        there = bool(out) and Path(out).expanduser().exists()
-        self.say(self.save_note, 'This file exists and will be replaced.' if there else '', 'Warn')
-        self.start_package.state(['!disabled' if real and out and self.picked() else 'disabled'])
+        to = package_file(out)
+        self.say(self.save_note, f'{to.name} exists and will be replaced.' if to and to.exists() else '', 'Warn')
+        self.start_package.state(['!disabled' if real and to and self.picked() else 'disabled'])
 
     def go_package(self):
-        out = Path(self.vars['pack-out'].get().strip()).expanduser()
-        if out.suffix != '.unitypackage':
-            out = out.with_name(out.name + '.unitypackage')
+        out = package_file(self.vars['pack-out'].get().strip())
         args = [self.python, HERE / 'unity_extractor.py', 'package', Path(self.vars['pack-project'].get().strip()).expanduser(), out, *self.picked()] + (['--alone'] if self.alone.get() else []) + ([] if self.code_too.get() else ['--no-scripts'])
         self.begin('Exporting assets', args, lambda code: self.finish('The package is ready' if code == 0 else 'The export did not finish', f'{out}   ·   {nice(out.stat().st_size)}' if code == 0 and out.exists() else 'The last lines below say why.', 'Good' if code == 0 else 'Bad', out.parent))
 
@@ -831,7 +844,7 @@ class App:
         self.kept.update({k: v.get() for k, v in self.vars.items()})
         try:
             KEEP.parent.mkdir(parents=True, exist_ok=True)
-            KEEP.write_text(json.dumps(self.kept, indent=1))
+            KEEP.write_text(json.dumps(self.kept, indent=1), encoding='utf-8')
         except OSError:
             pass
 

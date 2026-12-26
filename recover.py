@@ -71,11 +71,15 @@ class Recover:
         self.workers = workers.Workers(self)
         self.out = Path(a.project).resolve()
         self.shipped = Path(a.game).resolve()            # the game's own folder; self.game has its files unpacked
-        if self.out.exists() and any(self.out.iterdir()):
+        self.overrides = pf.chosen_paths(a.paths) if a.paths else {}             # what is wrong with the options is said before anything is done
+        scene_numbers(a.scenes or '')
+        temporary = self.out / '.unity-extractor/unpacked'
+        if self.out.exists() and not self.out.is_dir():
+            raise SystemExit(f'{self.out} is a file, not a folder')
+        if unpack.in_use(self.out):
             raise SystemExit(f'{self.out} is not empty')
         self.step(0.0, 'Opening the game')
-        temporary = self.out / '.unity-extractor/unpacked'
-        atexit.register(lambda pid=os.getpid(): os.getpid() == pid and shutil.rmtree(temporary, True))
+        atexit.register(self.tidy, temporary, os.getpid())
         self.game = unpack.loose(self.shipped, temporary)
         self.data = cpd.data_dir(self.game)
         self.name = unpack.game_name(self.data)
@@ -94,10 +98,19 @@ class Recover:
         self.at, self.files, self.taken, self.same = {}, {}, set(), {}
         self.folders = {f.lower(): f for f in ('Assets', 'Assets/Editor', 'Assets/Plugins', 'Assets/Resources', 'Assets/Scripts', 'Assets/StreamingAssets')}
         self.h, self.script_refs, self.words, self.field_names = {}, {}, {}, {}
-        self.overrides = {k.lower(): v for k, v in json.loads(Path(a.paths).read_text(encoding='utf-8-sig')).items()} if a.paths else {}
         self.names = ef.PathNames()
         self.skip_plugins = {x.strip().lower() for x in (a.skip_plugins or '').split(',') if x.strip()}
         self.ready()
+
+    def tidy(self, temporary, pid):
+        """At the end of the run the unpacked game goes. Windows deletes no file that is still mapped, so what was read from it goes first."""
+        if os.getpid() == pid and temporary.exists():
+            sys.last_exc = sys.last_value = sys.last_traceback = None            # an error that ended the run holds on to all it went through
+            vars(self).clear()
+            broken.forget()
+            gc.unfreeze()
+            gc.collect()
+            shutil.rmtree(temporary, True)
 
     def open(self):
         """Opens the game: here, and in every worker that does not share this process's memory."""
@@ -159,43 +172,15 @@ class Recover:
         listed = broken.tree(by['BuildSettings'])
         numbers = sorted(int(p.name[5:]) for p in self.data.glob('level*') if p.name[5:].isdigit())
         self.scenes = listed['scenes'] if listed else [f'Assets/Scenes/level{i}.unity' for i in numbers]         # their names are lost with that object
-        self.given = {}                       # (file, path id) -> path the game itself records
-        self.bare = set()                     # those of them that come without an extension
         self.variants = collections.defaultdict(list)       # shader -> its other copies
-        if 'ResourceManager' in by:
-            for path, p in (broken.tree(by['ResourceManager']) or {'m_Container': ()})['m_Container']:
-                t = self.b.target(ggm, p)
-                if t and t[1] is not None and (t[1].name, t[2]) not in self.given:
-                    self.given[(t[1].name, t[2])] = f'Assets/Resources/{path}'
-                    self.bare.add((t[1].name, t[2]))
-        self.catalog = []
-        for f in sorted((self.data / 'StreamingAssets').rglob('catalog*.json')) if (self.data / 'StreamingAssets').exists() else ():
-            try:
-                self.catalog += catalog.decode(f)
-            except Exception as e:  # noqa: BLE001
-                self.notes['addressables catalog not readable'].append(f'{f.name}: {type(e).__name__} {e}')
+        self.catalog, unread = catalog.shipped(self.data)
+        for f, why in unread:
+            self.notes['addressables catalog not readable'].append(f'{f}: {why}. Its assets come back from their bundles, but their addresses, labels and original GUIDs are lost')
         for rel, why in side.bundles_left:
             self.notes['asset bundle not read'].append(f'{rel}: {why}')
         for rel in side.own_bundles:
             self.notes['asset bundle also written as assets: the game still loads the shipped file, so changes to them show only once the bundle is built again'].append(rel)
-        entry = {r['internal'].lower(): r for r in self.catalog}
-        self.catalog_file = {}
-        for sf in side.bundle_files:
-            for o in sf.objects.values():
-                if o.type.name == 'AssetBundle':
-                    for path, info in (broken.tree(o) or {'m_Container': ()})['m_Container']:
-                        p = info['asset']
-                        if p['m_FileID'] or not p['m_PathID']:
-                            continue
-                        r = entry.get(path.lower())
-                        k = (sf.name, p['m_PathID'])
-                        rel = r['internal'] if r else path
-                        if not rel.lower().startswith('assets/'):
-                            rel = 'Assets/' + (rel if '.' in rel.rsplit('/', 1)[-1] else f'AssetBundles/{rel}')
-                        if k not in self.given:
-                            self.given[k] = 'Assets/' + rel[7:]
-                        if r and r['guid']:
-                            self.catalog_file.setdefault(k, r)
+        self.given, self.bare, self.catalog_file = catalog.recorded(self.b, self.catalog)
         self.shared = [side.file(p.name) for p in sorted(self.data.iterdir(), key=lambda p: (p.name != 'resources.assets', len(p.name), p.name)) if p.suffix == '.assets'] + list(side.bundle_files)
         self.log(f'{len(self.scenes)} scenes, {len(self.shared)} asset files, {len(self.given)} assets with a recorded path')
         self.picked()                                  # a wrong scene number is said now, not after minutes
@@ -211,8 +196,7 @@ class Recover:
             if k not in self.bare:                          # Resources paths are recorded in lower case: the others know the capitals
                 self.spell(rel)
         for i, rel in enumerate(self.scenes):
-            rel = self.spell(rel if rel.startswith('Assets/') else f'Assets/Scenes/{Path(rel).name}')
-            self.taken.add(rel.lower())
+            rel = self.free(rel if rel.startswith('Assets/') else f'Assets/Scenes/{Path(rel).name}')
             self.scene_files[i] = (rel, self.scene_guids.get(self.scenes[i]) or pf.guid_for(rel))
         if not self.a.no_join:
             joining.join(self)
@@ -246,16 +230,10 @@ class Recover:
     # ---- a file, GUID and file ID for every object ----------------------------------------------
     def stem(self, k):
         """The recorded path of an asset without its extension."""
-        rel = self.given[k]
-        return rel if k in self.bare or not re.fullmatch(r'\.\w{1,16}', Path(rel).suffix) else rel[:-len(Path(rel).suffix)]
+        return self.given[k] if k in self.bare else pf.without_extension(self.given[k])
 
     def spell(self, rel):
-        """Folders whose names differ only in capitals are one folder to Unity: all paths use the spelling seen first."""
-        parts = rel.split('/')
-        for n in range(1, len(parts)):
-            f = '/'.join(parts[:n])
-            parts[:n] = self.folders.setdefault(f.lower(), f).split('/')
-        return '/'.join(parts)
+        return pf.spelled(rel, self.folders)
 
     def free(self, rel):
         rel = first = self.spell(rel)
@@ -273,11 +251,7 @@ class Recover:
         if chosen:
             return self.free(chosen)
         if k in self.given:
-            stem = self.stem(k)
-            shown = pf.file_name(self.b.ident(sf, pid)[1].split('/')[-1]) if t != 'MonoScript' else ''
-            if shown and shown.lower() == Path(stem).name.lower():                      # Resources paths are recorded in lower case; the object knows its capitals
-                stem = stem[:len(stem) - len(Path(stem).name)] + shown
-            return self.free(stem + ext)
+            return self.free(pf.with_capitals(self.stem(k), self.b.ident(sf, pid)[1] if t != 'MonoScript' else '') + ext)
         i = self.b.ident(sf, pid)
         name = pf.file_name(i[1].split('/')[-1] if t == 'Shader' else i[1]) or t
         folder = t
@@ -629,7 +603,7 @@ class Recover:
             plain_ref, ref = ref, self.watched(ref, owner, asked)
         for pid, o in sorted(sf.objects.items()):
             t = o.type.name
-            if t in SKIP or pid in local or pid in owner or t in ENGINE:
+            if t in SKIP or pid in local or pid in owner or t in ENGINE or (sf.name, pid) in self.unmerged:
                 continue
             if t in ('RenderSettings', 'LightmapSettings'):
                 try:
@@ -734,19 +708,32 @@ class Recover:
                     groups[f.source].append(g)
             for source, l in groups.items():
                 todo += [('files', l[i:i + 150]) for i in range(0, len(l), 150)]
-        done, last = 0, time.time()
-        self.step(0.4, f'Writing files, 0 of {len(todo)} parts')
-        with self.workers.run(Recover.apart if self.workers.alone() else Recover.job, todo, False, 40) as results:
-            for (kind, what, took, missing, stats, notes), _ in results:
-                done += 1
-                self.step(0.4 + 0.57 * done / len(todo), f'Writing files, {done} of {len(todo)} parts')
-                self.missing.update(missing)
-                self.stats.update(stats)
-                for k, v in notes.items():
-                    self.notes[k] += v
-                if time.time() - last > 20:
-                    self.log(f'{done} of {len(todo)} parts written')
-                    last = time.time()
+        done, count, last, single = 0, len(todo), time.time(), []
+
+        def lost(item, why):
+            """The result of a part whose process ends every time. Its files are tried again one by one, so that only the one it is about is missing."""
+            kind, what = item
+            if kind == 'files' and len(what) > 1:
+                single.extend((kind, [g]) for g in what)
+                notes = {}
+            else:
+                notes = {'scene not written': [f'{self.scenes[what]}: {why}']} if kind == 'scene' else {'asset not written': [f'{self.files[what[0]].rel}: {why}']}
+            return kind, what if kind == 'scene' else len(what), 0, collections.Counter(), collections.Counter(), notes
+        self.step(0.4, f'Writing files, 0 of {count} parts')
+        while todo:
+            with self.workers.run(Recover.apart if self.workers.alone() else Recover.job, todo, False, 40, lost) as results:
+                for (kind, what, took, missing, stats, notes), _ in results:
+                    done += 1
+                    self.step(0.4 + 0.57 * done / (count + len(single)), f'Writing files, {done} of {count + len(single)} parts')
+                    self.missing.update(missing)
+                    self.stats.update(stats)
+                    for k, v in notes.items():
+                        self.notes[k] += v
+                    if time.time() - last > 20:
+                        self.log(f'{done} of {count + len(single)} parts written')
+                        last = time.time()
+            todo, single = single[:], []
+            count += len(todo)
         if n := self.stats.pop(MOVED_BODY, 0):
             self.notes['works differently in a newer Unity'].append(f'{n} Rigidbody components interpolate: Unity 2022.3 ignores a new transform.position that a script gives such an object '
                                                                     'in the frame it is made in, which 2019.4 does not. Set Rigidbody.position there too, or stay with the version of the game')

@@ -48,7 +48,7 @@ def main():
     names = [n for n, v in json.loads((HERE / 'package_scripts.json').read_text(encoding='utf-8')).items() if n.startswith('com.unity.') and not v.get('source')]
     with ThreadPoolExecutor(6) as ex:
         table = {n: v for n, v in ex.map(ask, names) if v}
-    (HERE / 'package_versions.json').write_text(json.dumps(table, indent=1, sort_keys=True) + '\n')
+    (HERE / 'package_versions.json').write_text(json.dumps(table, indent=1, sort_keys=True) + '\n', encoding='utf-8')
     print(f'{len(table)} packages')
 
 

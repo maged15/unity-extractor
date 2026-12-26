@@ -2,12 +2,20 @@
 import os, shutil, struct
 from pathlib import Path
 
+import project_files
+
 ARCHIVE = 'data.unity3d'
 LOOSE = ('globalgamemanagers', 'mainData')
 
 
 class NoGame(SystemExit):
     pass
+
+
+def in_use(out):
+    """Whether a folder holds something, other than the unpacked game that a stopped run left in it."""
+    own = out / '.unity-extractor'
+    return out.exists() and (not out.is_dir() or any(p not in (own, own / 'unpacked') for d in (out, own) if d.is_dir() for p in d.iterdir()))
 
 
 def is_data(p):
@@ -92,7 +100,7 @@ def archive(path, to):
         f.seek(start)
         files = {}
         for offset, length, name in nodes:
-            if '..' in Path(name).parts or Path(name).is_absolute():
+            if not name or project_files.leads_out(name):
                 raise ValueError(f'unsafe name {name} in {path.name}')
             (to / name).parent.mkdir(parents=True, exist_ok=True)
             if (to / name).is_symlink():                              # writing through a link would change the game's file

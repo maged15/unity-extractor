@@ -5,7 +5,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / 'shader_rebuild'), str(ROOT / 'tests')]
-import bits, cross, d3d11_samples, dxil, dxil_samples, naming, plan, rebuild, rebuild_compute, shaderlab, smolv, spirv, unity_shader as us  # noqa: E401,E402
+import bits, cross, d3d11_samples, dxil, dxil_samples, naming, plan, rebuild, rebuild_compute, shaderlab, smolv, spirv, spirv_samples, unity_shader as us  # noqa: E401,E402
 import gl_depth
 
 GLSL = '''#ifdef VERTEX
@@ -142,6 +142,13 @@ class ComputedConstants(unittest.TestCase):
         look = constants(192, _Ms=(0, 3, 4, 4))
         got, _ = self.read(look, 'cb0[(i * 4) + 2].xyz', 'cb0[(i * 4) + 5].x')
         self.assertEqual(got, ['_Ms[i]._m02_m12_m22', '_Ms[i + 1]._m01'])
+
+    def test_an_element_is_named_only_when_all_of_its_index_is_scaled(self):
+        look = constants(192, _Ms=(0, 3, 4, 4))
+        self.assertEqual(self.read(look, 'cb0[(k + i * 4) + 2].x')[0], ['_Look_at((k + i * 4) + 2).x'])
+        self.assertEqual(self.read(look, 'cb0[((k + i) * 4) + 2].x')[0], ['_Ms[(k + i)]._m02'])
+        for more, wanted in (('', '_Ms[i]._m02'), ('n = n + 1;', '_Look_at(n + 2).x'), ('n += 4;', '_Look_at(n + 2).x'), ('n++;', '_Look_at(n + 2).x'), ('if (n == 4) {}', '_Ms[i]._m02')):
+            self.assertEqual(self.read(look, f'0;\nn = i * 4;\n{more}\nx = cb0[n + 2].x')[0][-1], wanted, more)
 
     def place(self, text, i, rows):
         """The value (its number in the buffer) that a read of _M or _A names, worked out for one index."""
@@ -488,6 +495,20 @@ class RefusedKernel(unittest.TestCase):
         self.assertEqual(re.findall(r'#pragma kernel (\w+)', text), ['First', 'Second', 'Third'])            # their numbers stay the same
         self.assertRegex(text, r'KERNEL_Second\)\n\t// This kernel was not recovered: it does nothing.\n\t\[numthreads\(1, 1, 1\)\]\n\tvoid Second\(\) \{\}\n#elif defined\(KERNEL_Third')
 
+    def test_keywords_that_are_on_together_are_declared_apart(self):
+        combos = ['', 'FAST', 'LOW', 'HIGH', 'FAST LOW', 'FAST HIGH', 'BIG']
+        self.assertEqual(self.declared(combos, ['BIG']), ['multi_compile _ FAST', 'multi_compile _ HIGH LOW', 'multi_compile_local _ BIG'])
+        self.assertEqual(self.declared(['ONE', 'TWO', 'THREE'], []), ['multi_compile _ ONE THREE TWO'])
+
+    def declared(self, combos, local):
+        kernel = {'name': 'Run', 'uniqueVariants': [{**ComputeLayouts.PROGRAM, 'cbVariantIndices': [0]}], 'variantIndices': [(c, 0) for c in combos],
+                  'globalKeywords': sorted({k for c in combos for k in c.split()} - set(local)), 'localKeywords': local}
+        renderer = next(k for k, v in rebuild_compute.RENDERERS.items() if v == 'SPIR-V')
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(rebuild_compute, 'translate', lambda *_: 'void main() {}\n'):
+            target = Path(d) / 'Run.compute'
+            rebuild_compute.rebuild_compute({'m_Name': 'Run', 'variants': [{'targetRenderer': renderer, **ComputeLayouts.VARIANT, 'kernels': [kernel]}]}, target, target.parent, None)
+            return re.findall(r'#pragma (multi_compile.*)', target.read_text())
+
     def test_none_is_refused(self):
         self.assertEqual(self.shader()[0]['refused'], [])
 
@@ -740,6 +761,20 @@ class PackedRegisters(unittest.TestCase):
         for part in ('uint2 o3;', '_vertex.o3.x = ', '_vertex.o3.y = ', '_emit._o1zw = (_vertex.o1.zw);', '_emit._o3y = asint(_vertex.o3.y);'):
             self.assertIn(part, text)
 
+    def test_code_behind_a_loop_with_two_exits_runs_after_both(self):
+        text = self.read(d3d11_samples.TWO_EXITS)
+        self.assertEqual(text.count('return;'), 1)
+        self.assertEqual(text.count('_stored = '), 1)
+        depth = lambda word: text[text.index('void main('):text.index(word)].count('{') - text[text.index('void main('):text.index(word)].count('}')
+        self.assertEqual(depth('_stored = '), 2)          # the program's block and the store's own: neither the loop nor the branch around it
+        self.assertGreater(depth('break;'), 2)
+
+    def test_early_depth_tests_stay(self):
+        self.assertTrue(rebuild.early_depth(d3d11_samples.EARLY_DEPTH))
+        for other in (d3d11_samples.TWO_EXITS, d3d11_samples.HULL, d3d11_samples.GEOMETRY):
+            self.assertFalse(rebuild.early_depth(other))
+        self.assertIn('[earlydepthstencil]\nvoid main(', self.read(d3d11_samples.EARLY_DEPTH))
+
     def test_the_patch_function_is_not_precise_outside_direct3d(self):
         head, tail = 'HsInput main(InputPatch<HsInput, 3> patch)\n{\n    precise float r0;\n}\n', 'HsConstants constants(InputPatch<HsInput, 3> patch)\n{\n    precise int r0;\n}\n'
         text = rebuild.loose_patch_function(head + tail)
@@ -903,6 +938,12 @@ class MetalKernels(unittest.TestCase):
         with self.assertRaisesRegex(cross.Unsupported, 'more than one value'):
             self.body('Row[(u_xlatu1)] = as_type<uint>(u_xlat0); Row[(u_xlatu1)] = u_xlatu1;')
 
+    def test_counting_bits_of_a_signed_number(self):
+        text = self.body('int u_xlati2; u_xlati2 = ctz(int(u_xlatu1)); u_xlati2 = clz(u_xlati2); u_xlatu1 = clz(u_xlatu1); u_xlatu1 = bitFieldExtractU(0x5u, 0x9u, 0x3u); u_xlati2 = bitFieldExtractI(5, 9, 3);')
+        for line in ('u_xlati2 = (int)firstbitlow((uint)((int)u_xlatu1));', 'u_xlati2 = (int)(31 - firstbithigh((uint)u_xlati2));', 'u_xlatu1 = 31 - firstbithigh(u_xlatu1);',
+                     'u_xlatu1 = gl_field(0x5u, 0x9u, 0x3u);', 'u_xlati2 = gl_field(5, 9, (int)3);'):
+            self.assertIn(line, text)
+
     def test_counters_and_atomics(self):
         text = self.body("""u_xlatu1 = atomic_fetch_add_explicit(App_counter, 1, memory_order::memory_order_relaxed);
             u_xlatu1 = atomic_fetch_sub_explicit(App_counter, 1, memory_order::memory_order_relaxed) - 1;
@@ -1061,10 +1102,11 @@ void main()
             (62, 15, 32), (249, 25), (248, 25), (249, 19), (248, 19), (128, 6, 33, 21, 12), (62, 16, 33), (249, 17), (248, 18), (61, 6, 34, 15), (62, 3, 34), (253,),
             (56,))
         lines = [x.strip() for x in spirv.Vulkan(module, types.SimpleNamespace()).finish().split('\n')]
-        at = lines.index('leave2 = true;')
-        self.assertEqual([x for x in lines[at:] if x not in '{}'][:7], ['leave2 = true;', 'break;', 'if (leave2)', 'leave1 = true;', 'break;', 'i1 = i1 + 1;', 'break;'])
-        self.assertEqual(lines[lines.index('if (leave1)') + 2], 'break;')
-        self.assertLess(lines.index('leave1 = false;'), lines.index('switch (in_TEXCOORD10)'))
+        inner, outer = sorted({x.split()[0] for x in lines if x.endswith('_loop = true;')}, key=lambda x: -lines.index(f'{x} = false;'))
+        at = lines.index(f'{inner} = true;')
+        self.assertEqual([x for x in lines[at:] if x not in '{}'][:7], [f'{inner} = true;', 'break;', f'if ({inner})', f'{outer} = true;', 'break;', 'i1 = i1 + 1;', 'break;'])
+        self.assertEqual(lines[lines.index(f'if ({outer})') + 2], 'break;')
+        self.assertLess(lines.index(f'{outer} = false;'), lines.index('switch (in_TEXCOORD10)'))
 
 
 class SampledPrecision(unittest.TestCase):
@@ -1117,20 +1159,202 @@ class Loops(unittest.TestCase):
     def test_a_continue_at_the_end_of_a_turn_goes_and_others_stay(self):
         text = '\n'.join(['while (true)', '{', 'if (a)', '{', 'x = 1;', 'continue;', '}', 'else', '{', 'if (b)', '{', 'continue;', '}', 'y = 2;', 'continue;', '}', '}',
                           'while (true)', '{', 'switch (c)', '{', 'case 0:', '{', 'continue;', '}', '}', '}'])
-        out = rebuild.plain_loops(text).split('\n')
+        out = cross.plain_loops(text).split('\n')
         self.assertEqual(out.count('continue;'), 2)                  # the one before `y = 2;` and the one inside the switch
         self.assertEqual(out[out.index('if (b)') + 2], 'continue;')
 
 
 class PrecisionNamed(unittest.TestCase):
     def test_a_relaxed_result_that_comes_out_at_full_precision_is_noted(self):
-        program = types.SimpleNamespace(decor={9: {0: []}}, narrow=set(), constant=set(), widened=False, operands=[8], val={8: cross.E('a', cross.num('float')), 9: cross.E('a * a', cross.num('float'))})
+        program = types.SimpleNamespace(decor={9: {0: []}}, pending={}, narrow=set(), constant=set(), widened=False, operands=[8], val={8: cross.E('a', cross.num('float')), 9: cross.E('a * a', cross.num('float'))})
         spirv.Vulkan.precision(program, 9, 133)
         self.assertTrue(program.widened)
         low = cross.replace(cross.num('float'), low='min16float')
         program.widened, program.val[8] = False, cross.E('a', low)
         spirv.Vulkan.precision(program, 9, 133)                  # HLSL computes this at reduced precision by itself
         self.assertEqual((program.widened, 9 in program.narrow), (False, True))
+
+
+def run(text, given):
+    """What a recovered kernel stores, by place, when `given` is in its input: a runner for the statements and the unsigned
+    arithmetic that `spirv_samples.TURNS` needs. A `continue` inside a `switch` is an error, as it is in HLSL."""
+    lines = [x.strip() for x in text[text.index('void gl_main()'):text.index('[numthreads')].split('\n')[1:] if x.strip()]
+    lines = [x for x in lines if x != '[loop]' and not re.fullmatch(r'(static )?\w+ \w+;', x)]
+    out, at = [], 0
+
+    def value(e):
+        e = re.sub(r'\basint\(', '(', re.sub(r'\b(\d+)u\b', r'\1', e)).replace('&&', ' and ').replace('||', ' or ')
+        return re.sub(r'In\[0\]\.value\[(\d+)\]', r'given[\1]', re.sub(r'!(?!=)', ' not ', e)).strip()
+
+    def block(depth, inside):
+        nonlocal at
+        assert lines[at] == '{', lines[at]
+        at += 1
+        out.append(' ' * depth + 'pass')
+        while lines[at] != '}':
+            statement(depth, inside)
+        at += 1
+
+    def statement(depth, inside):
+        nonlocal at
+        x, pad = lines[at], ' ' * depth
+        at += 1
+        if m := re.fullmatch(r'(if|while) \((.*)\)', x):
+            out.append(f'{pad}{m[1]} {value(m[2])}:')
+            block(depth + 1, 'while' if m[1] == 'while' else inside)
+        elif x == 'else':
+            out.append(f'{pad}else:')
+            block(depth + 1, inside)
+        elif m := re.fullmatch(r'switch \((.*)\)', x):
+            out.extend([f'{pad}chosen = {value(m[1])}', f'{pad}while True:', f'{pad} if False:', f'{pad}  pass'])
+            at += 1
+            while lines[at] != '}':
+                labels = []
+                while y := re.fullmatch(r'case (-?\d+):|(default):', lines[at]):
+                    labels.append('True' if y[2] else f'chosen == {y[1]}')
+                    at += 1
+                out.append(f'{pad} elif {" or ".join(labels)}:')
+                block(depth + 2, 'switch')
+                assert out[-1].strip() == 'break' or 'if' in out[-2], 'a case that falls through'
+            at += 1
+            out.append(f'{pad} break')
+        elif m := re.fullmatch(r'(\w+) = (.*);', x):
+            out.append(f'{pad}{m[1]} = ({value(m[2])}) & 0xffffffff')
+        elif m := re.fullmatch(r'Out\[0\](?:\.value\[(\d+)\])? = (.*);', x):
+            out.append(f'{pad}stored[{m[1] or 0}] = ({value(m[2])}) & 0xffffffff')
+        else:
+            assert x in ('break;', 'continue;') and (x, inside) != ('continue;', 'switch'), x
+            out.append(pad + x[:-1])
+    block(0, '')
+    stored = {}
+    exec('\n'.join(out), {'given': given, 'stored': stored, 'true': True, 'false': False})
+    return [stored[k] for k in sorted(stored)]
+
+
+def turns(x, y):
+    """What `TURNS_SOURCE` computes."""
+    a, b = sum(i for i in range(8) if i & 3 != 2), 1
+    for i in range(9):
+        if i & 3 == 0 and a == 20:
+            continue
+        b = b * 3 if i & 3 == 1 else b + i if i & 3 > 1 and b <= 500 else b
+        a ^= b
+    while y:
+        x, y = y, x % y
+    i = 0
+    while True:
+        i += 1
+        t = i * x
+        if t > 30:
+            break
+        if t & 1 == 0:
+            continue
+        b += t
+        if i == 9:
+            break
+    return [a, b, x, i, t]
+
+
+def record():
+    """The names Unity keeps of the programs in spirv_samples.py."""
+    out = us.Parameters()
+    look = out.buffers['Look'] = us.ConstantBuffer('Look', 32)
+    look.params = {n: us.Param(name=n, offset=at, kind=kind, rows=1, cols=4, array=0, matrix=False) for n, at, kind in (('_Tone', 0, 'float'), ('_Steps', 16, 'int'))}
+    out.bindings['Look'], out.buffers_srv['In'], out.uavs['Out'] = 2, 0, 1
+    return out
+
+
+def vulkan(code):
+    return spirv.Vulkan(list(struct.unpack(f'<{len(code) // 4}I', code)), spirv.Names(record())).finish()
+
+
+class Turns(unittest.TestCase):
+    """Loops whose turns end early, counters that count on, and values handed from block to block."""
+
+    def test_the_recovered_program_computes_the_same(self):
+        for name, text in (('Vulkan', vulkan(spirv_samples.TURNS)), ('optimized', vulkan(spirv_samples.TURNS_OPTIMIZED))):
+            for given in ([12, 18], [35, 14], [7, 0], [30, 31]):
+                self.assertEqual(run(text, given), turns(*given), (name, given))
+
+    def test_a_loop_of_one_block_ends(self):
+        # block 10 is the loop's first, last and only one: it adds 1 to a value of its own until that is 5
+        module = assembled((15, 5, 1, *string('main'), 30), (16, 1, 17, 1, 1, 1), (71, 30, 34, 0), (71, 30, 33, 1), (71, 32, 3), (72, 32, 0, 35, 0), (71, 33, 6, 4), (72, 34, 0, 35, 0), (71, 35, 6, 4),
+                           (19, 2), (33, 3, 2), (21, 4, 32, 0), (20, 5), (43, 4, 6, 0), (43, 4, 7, 1), (43, 4, 8, 5), (28, 35, 4, 7), (30, 34, 35), (29, 33, 34), (30, 32, 33), (32, 31, 2, 32), (59, 31, 30, 2),
+                           (32, 36, 2, 4), (54, 2, 1, 0, 3), (248, 9), (249, 10), (248, 10), (245, 4, 11, 6, 9, 12, 10), (128, 4, 12, 11, 7), (176, 5, 13, 12, 8), (246, 14, 10, 0), (250, 13, 10, 14),
+                           (248, 14), (65, 36, 15, 30, 6, 6, 6, 6), (62, 15, 12), (253,), (56,))
+        self.assertEqual(run(spirv.Vulkan(module, spirv.Names(record())).finish(), []), [5])
+
+    def test_what_a_comparison_says_of_no_number(self):
+        for op, wanted in ((184, 'a < b'), (185, '!(a >= b)'), (187, '!(a <= b)'), (189, '!(a > b)'), (191, '!(a < b)'), (183, 'a != b'), (181, '!(a < b || a > b)')):
+            given = []
+            program = types.SimpleNamespace(typed=lambda t: cross.num('bool'), use=lambda x: cross.E(x, cross.num('float')), give=lambda i, e, simple=False: given.append(e.text), val={}, decor={}, narrow=set(), pending={})
+            program.apart = lambda x, y: spirv.Vulkan.apart(program, x, y)
+            program.cast = lambda e, base: e
+            program.sided = lambda *a: a[0]
+            spirv.Vulkan.instruction(program, op, [1, 2, 'a', 'b'])
+            self.assertEqual(given, [wanted])
+
+
+class Lookups(unittest.TestCase):
+    def fragment(self, call, kind='sampler2D'):
+        return cross.opengl('#ifdef FRAGMENT\n#version 420\nuniform ' + kind + ' _Tex;\nlayout(location = 0) in vec4 uv;\nlayout(location = 0) out vec4 SV_Target0;\n'
+                            f'void main()\n{{\n    SV_Target0 = vec4({call});\n    return;\n}}\n#endif\n')['fragment'].finish()
+
+    def test_an_offset_stands_before_the_bias(self):
+        for call, wanted in (('textureOffset(_Tex, uv.xy, ivec2(1, -2), uv.w)', '_Tex.SampleBias(sampler_Tex, uv.xy, uv.w, int2(1, -2))'), ('textureOffset(_Tex, uv.xy, ivec2(1, -2))', '_Tex.Sample(sampler_Tex, uv.xy, int2(1, -2))'),
+                             ('textureLodOffset(_Tex, uv.xy, 2.0, ivec2(3, 1))', '_Tex.SampleLevel(sampler_Tex, uv.xy, 2.0, int2(3, 1))')):
+            self.assertIn(wanted, self.fragment(call).replace('in_uv', 'uv'))
+
+    def test_early_depth_tests_stay(self):
+        wanted = '[earlydepthstencil]\nStageOut frag('
+        text = GLSL.replace('#ifdef FRAGMENT\n#version 310 es\n', '#ifdef FRAGMENT\n#version 310 es\nlayout(early_fragment_tests) in;\n')
+        self.assertIn(wanted, cross.opengl(text)['fragment'].finish())
+        self.assertNotIn('earlydepth', cross.opengl(GLSL)['fragment'].finish())
+        for mark in ('[[early_fragment_tests]]\nfragment ', 'fragment [[early_fragment_tests]] '):
+            self.assertIn(wanted, cross.Metal(METAL.replace('fragment ', mark), 'fragment').finish())
+        module = assembled((15, 4, 1, *string('main'), 9), (16, 1, 7), (16, 1, 9), (19, 2), (33, 3, 2), (22, 5, 32), (23, 6, 5, 4), (32, 7, 3, 6), (59, 7, 9, 3), (71, 9, 30, 0), (43, 5, 8, 0), (44, 6, 10, 8, 8, 8, 8),
+                           (54, 2, 1, 0, 3), (248, 11), (62, 9, 10), (253,), (56,))
+        self.assertIn(wanted, spirv.Vulkan(module, spirv.Names(us.Parameters())).finish())
+
+    def test_a_shadow_in_another_level_is_refused(self):
+        for zero in ('textureLod(_Tex, uv.xyz, 0.0)', 'textureGrad(_Tex, uv.xyz, vec2(0.0), vec2(0.0, 0.0))'):
+            self.assertIn('SampleCmpLevelZero(', self.fragment(zero, 'sampler2DShadow'))
+        for call in ('textureLod(_Tex, uv.xyz, 1.0)', 'textureGrad(_Tex, uv.xyz, uv.xy, vec2(0.0))', 'texture(_Tex, uv.xyz, 0.5)'):
+            with self.assertRaisesRegex(cross.Unsupported, 'shadow'):
+                self.fragment(call, 'sampler2DShadow')
+
+
+class Values(unittest.TestCase):
+    """What HLSL sees otherwise than GLSL and SPIR-V: `asuint` takes no reduced precision, `sign` is an integer, `firstbithigh`
+    has no sign, `mod` is no function."""
+
+    def test_vulkan(self):
+        text = vulkan(spirv_samples.VALUES)
+        self.assertRegex(text, r'static const uint4 r\d\[2\] = \{uint4\(.*\)\};\n')                  # read for its bits: the whole statement is still one
+        self.assertRegex(text, r'\n\tfloat r\d\[3\];\n')                                         # an element of this one is written: no constant
+        for line in (r' = asuint\(\(float\)sign\(_Tone\.y\)\);', r' = asuint\(\(float\)\(r\d\.x \* 1\.3\)\);', r' = asuint\(\(float\)r\d\.y\);',
+                     r'\(asint\(firstbithigh\(asint\(In\[0\]\.value\[4\]\)\)\) < i\d\.x\)', r'\nfloat2 gl_mod\(float2 a, float2 b\)', r' = gl_mod\(asfloat\(r\d\.xy\), _Tone\.xy\);'):
+            self.assertRegex(text, line)
+
+    def test_opengl(self):
+        text = cross.opengl(spirv_samples.VALUES_SOURCE)['compute'].finish()
+        for line in ('u_xlat0.y = asuint((float)sign(_Tone.y));', 'u_xlat0.z = asuint((float)(u_xlat16_2.x * 1.3));', '= asuint((float)u_xlat16_2.y);',
+                     '((int)firstbithigh((int)In[0].value[4])) < u_xlati3.x', 'u_xlat1 = gl_mod(asfloat(u_xlat0.xy), _Tone.xy);'):
+            self.assertIn(line, text)
+        self.assertNotIn('gl_full', text)
+
+    def test_the_mark_of_a_wider_value_stays_only_where_its_bits_are_read(self):
+        for text, plain in (('a = asuint(gl_full2(b.xy));', 'a = asuint((float2)b.xy);'), ('a = gl_full1(b + c);', 'a = b + c;'), ('a = d * gl_full1(b + c);', 'a = d * (b + c);'),
+                            ('a = c ? gl_full1(b) : d;', 'a = c ? b : d;'), ('a = max(gl_full1(b + c), d);', 'a = max(b + c, d);'), ('a = asuint(gl_full1(sign(b)));', 'a = asuint((float)sign(b));')):
+            self.assertEqual(cross.without_marks(text), plain)
+
+    def test_a_selection_of_both_precisions_says_so(self):
+        low = cross.E('l * 1.3', cross.replace(cross.num('float'), thin=True), False)
+        self.assertEqual(cross.chosen(cross.E('c', cross.num('bool')), low, cross.E('f', cross.num('float'))).text, 'c ? gl_full1(l * 1.3) : f')
+
+    def test_an_empty_array_is_made_of_zeros(self):
+        zero = spirv.Vulkan.zero
+        self.assertEqual(zero(types.SimpleNamespace(zero=lambda t: zero(None, t)), cross.T('float', 2, (2,))).text, '{(float2)0.0, (float2)0.0}')
 
 
 if __name__ == '__main__':

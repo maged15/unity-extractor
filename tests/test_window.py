@@ -1,5 +1,5 @@
 """The parts of the window that can be checked without a screen."""
-import base64, re, sys, unittest, zlib
+import base64, re, sys, types, unittest, zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
@@ -54,12 +54,29 @@ class Theme(unittest.TestCase):
 
 
 class Window(unittest.TestCase):
-    def test_version_comes_from_the_changelog(self):
+    def setUp(self):
         try:
             import app
         except SystemExit:
             self.skipTest('no window toolkit here')
-        self.assertRegex(app.version(), r'^\d+\.\d+\.\d+( and later changes)?$')
+        self.app = app
+
+    def test_version_comes_from_the_changelog(self):
+        self.assertRegex(self.app.version(), r'^\d+\.\d+\.\d+( and later changes)?$')
+
+    def test_scenes_that_cannot_be_read_are_not_left_out(self):
+        """They were, and then the whole game was recovered."""
+        for text, want in ('', ''), (' ', ''), ('0', '0'), ('0, 3,7 - 9', '0,3,7-9'), ('0,', '0'), ('0;3', None), ('all', None), ('3-', None), ('-3', None):
+            self.assertEqual(self.app.scene_list(text), want, text)
+            args = lambda: self.app.App.recover_args(types.SimpleNamespace(code=types.SimpleNamespace(current=lambda: 0), jobs=types.SimpleNamespace(get=lambda: '4'), number=str, flags={}, kept={},
+                                                                           scenes=types.SimpleNamespace(get=lambda: text)))
+            self.assertEqual(args(), [] if want == '' else ['--scenes', text if want is None else want])
+
+    def test_an_export_names_the_file_it_writes(self):
+        for text, want in ('a/Tank', 'Tank.unitypackage'), ('a/Tank.unitypackage', 'Tank.unitypackage'), ('a/Tank 1.2', 'Tank 1.2.unitypackage'):
+            self.assertEqual(self.app.package_file(text), Path('a') / want)
+        for text in '', '/', '.':                                           # what a path begins with while it is typed
+            self.assertIsNone(self.app.package_file(text))
 
 
 if __name__ == '__main__':

@@ -203,6 +203,9 @@ Work in progress. This list is meant to be complete; the [issues](https://github
   - from Metal: tessellation, and compute shaders that write a typed buffer with several values in each element
     (`RWBuffer<float4>`), because Unity's Metal code keeps only the last value, or that use one buffer for both signed and
     unsigned minima or maxima
+  - from Vulkan and OpenGL: programs with clip distances (`SV_ClipDistance`), and shadow lookups with a bias, gradients or a
+    chosen mip level
+  - from Vulkan code of the newer compiler (`#pragma use_dxc vulkan`): programs that read whole matrices
 - **Compute shaders of Unity 2020.3 that use `firstbithigh`:** that version compiles it for Vulkan and OpenGL to another number,
   and does it again with recovered code. They give the game's numbers in Unity 2022.3, not in 2020.3
 - **Shaders that can draw differently.** On the graphics API they come from, recovered shaders drew the same as their originals
