@@ -5,7 +5,7 @@ import finals
 import guards
 import machine as mc
 from assembly import Assembly, PROPERTIES, packed
-from machine import E, as_int, binary, compare, const, isc, known_bits, negate, real, tr, zx
+from machine import E, as_int, binary, compare, const, isc, negate, real, tr, zx
 from program import Type, prim
 from native import Border
 from shapes import BYTES, CAST, NULL, NoWay, RANGE, SIGNED, TooLong, Unknown
@@ -21,6 +21,11 @@ TEST = {'eq': (1, 0), 'ne': (1, 1), 'slt': (4, 0), 'sge': (4, 1), 'sgt': (2, 0),
         'feq': (1, 0), 'fne': (1, 1), 'flt': (4, 0), 'fnlt': (4, 1), 'fgt': (2, 0), 'fngt': (2, 1), 'fge': (5, 1), 'fnge': (5, 0), 'fle': (3, 1), 'fnle': (3, 0)}
 JUMP = {'eq': 0x3b, 'sge': 0x3c, 'sgt': 0x3d, 'sle': 0x3e, 'slt': 0x3f, 'ne': 0x40, 'uge': 0x41, 'ugt': 0x42, 'ule': 0x43, 'ult': 0x44,
         'feq': 0x3b, 'fge': 0x3c, 'fgt': 0x3d, 'fle': 0x3e, 'flt': 0x3f, 'fne': 0x40, 'fnlt': 0x41, 'fnle': 0x42, 'fngt': 0x43, 'fnge': 0x44}
+# what an instruction leaves on the stack less what it takes, where that is not one more; of a call it is not known here
+TAKES = {**dict.fromkeys((0x00, 0x27, *range(0x46, 0x51), 0x65, 0x66, *range(0x67, 0x6f), 0x71, *range(0x74, 0x77), *range(0x79, 0x7a), 0x7b, 0x7c, *range(0x82, 0x8f), 0x2a, 0x38, 0xa5, *range(0xb3, 0xbb), 0xc2, 0xc3, 0xc6,
+                          *range(0xd1, 0xd6), 0xdc, 0xdd, 0xe0, 0xfe07, 0xfe0f, 0xfe12, 0xfe13, 0xfe14, 0xfe16, 0xfe1a, 0xfe1d, 0xfe1e), 0),
+         **dict.fromkeys((*range(0x0a, 0x0e), 0x10, 0x13, 0x26, 0x39, 0x3a, 0x45, *range(0x58, 0x65), 0x7a, 0x80, *range(0x8f, 0x9b), 0xa3, *range(0xd6, 0xdc), *range(0xfe01, 0xfe06), 0xfe0b, 0xfe0e, 0xfe11, 0xfe15), -1),
+         **dict.fromkeys((*range(0x3b, 0x45), *range(0x51, 0x58), 0x70, 0x7d, 0x81, 0xdf), -2), **dict.fromkeys((*range(0x9b, 0xa3), 0xa4, 0xfe17, 0xfe18), -3)}
 GETTERS = {'UnityEngine.Matrix4x4': {'identityMatrix': 'get_identity', 'zeroMatrix': 'get_zero'}, 'System.Collections.Generic.List`1': {'_size': 'get_Count'}, 'System.Collections.Generic.Stack`1': {'_size': 'get_Count'}, 'System.Collections.Generic.Queue`1': {'_size': 'get_Count'}, 'System.Collections.Generic.LinkedList`1': {'count': 'get_Count'},
            'System.Collections.Generic.HashSet`1': {'_count': 'get_Count'}, 'System.Collections.Generic.LinkedListNode`1': {'item': 'get_Value'}, 'System.TimeSpan': {'_ticks': 'get_Ticks'},
            **{f'System.Collections.Generic.{x}/Enumerator': {'_current': 'get_Current', '_currentValue': 'get_Current', '_currentKey': 'get_Current', 'currentValue': 'get_Current', 'currentKey': 'get_Current', '_currentElement': 'get_Current'} for x in
@@ -42,6 +47,7 @@ class Writer:
         self.items, self.locals, self.home, self.labels = [], [], {}, 0
         self.temps, self.numbers, self.held, self.pinned = {}, set(), [], set()
         self.finals, self.seek_finals, self.rewritten = {}, True, False
+        self.level = set()                                                 # the items before which nothing is left on the stack
 
     # ---- output --------------------------------------------------------------------------------
     def op(self, code, operand=b''):
@@ -154,6 +160,7 @@ class Writer:
         self.awaited()
         self.demands()
         self.narrow()
+        self.complete()
         self.rewrite()
         self.merge_tests()
         self.collapse()
@@ -215,6 +222,18 @@ class Writer:
             if e.op == 'cmp' and e.a[0] in ('feq', 'fne'):
                 x, y = (mc.as_float(v) for v in e.a[1:])
                 harmless[id(x)] += y.op == 'fconst' and y.a != 0         # neither 0 nor NaN is that
+        read = collections.defaultdict(list)                                # a table of numbers that are only ever read as floats holds floats
+        for e in self.need.values():
+            if e.op == 'float' and real(e.a[0]).op == 'table' and len(real(e.a[0]).a) == 3:
+                read[id(real(e.a[0]))].append(e)
+        for i, floats in read.items():
+            if len(floats) == self.uses[i]:
+                table = self.need[i]
+                table.f, self.uses[i] = True, sum(self.uses[id(e)] for e in floats)
+                self.users[i] = set().union(*(self.users[id(e)] for e in floats))
+                for e in floats:
+                    del self.need[id(e)]
+                    e.op, e.a = 'same', table
         for e in self.need.values():
             if e.op == 'math' and e.a[0] == '%1' and self.uses[id(e)] != harmless[id(e)]:
                 raise Unknown('the part behind the point, of what may be an endless number')
@@ -520,6 +539,26 @@ class Writer:
             elif len(ts) == 1 and all(isc(v) or v.t is not None for v in vals) and self.x.natural(next(iter(ts))) == (e.w, False):
                 e.t = next(iter(ts))
         self.x.phis += made
+
+    def complete(self):
+        """Divisions of which only the lower half was worked out."""
+        seen, todo = set(), []
+        for b in self.blocks:
+            todo += [*b.stmts, *(v for v in b.term[1:2] if isinstance(v, E))]
+        todo += [v for e in self.x.phis if e.op == 'phi' for _, v in e.a['args']]
+        while todo:
+            e = real(todo.pop())
+            if id(e) in seen:
+                continue
+            seen.add(id(e))
+            if e.op in mc.ARITHMETIC and mc.halved(e):
+                v = mc.completed(e, e.w)
+                if v is not e and not mc.halved(v):
+                    mc.placed(v, e.block, e.seq)
+                    e.op, e.a = 'same', v
+                    continue
+            if e.op != 'phi':
+                todo += self.parts(e)
 
     def lowest(self, e, n):
         """The low n bits, without anything that has no part in them."""
@@ -1916,6 +1955,8 @@ class Writer:
         size = self.length(e.block, i)
         end, by = self.label(), {}
         rows = []
+        if not self.p.l.inside(start) or not self.p.l.inside(start + (size - 1) * scale):
+            raise Unknown('a table of unknown length')
         for k in range(size):
             v = int.from_bytes(self.p.l.bytes(start + k * scale, e.w // 8), 'little') if len(e.a) == 3 else self.p.usage(self.p.usages.get(self.p.l.fixed.get(start + k * scale), 0))
             if len(e.a) > 3 and (not v or v[0] != 'string'):
@@ -1924,7 +1965,7 @@ class Writer:
         self.push(i)
         self.items.append(('switch', b'\x45', rows))
         done = list(by.items())
-        made = lambda v: const(v, e.w) if len(e.a) == 3 else E('text', v[1], 64, False, e.t)
+        made = lambda v: (mc.as_float if e.f else real)(const(v, e.w)) if len(e.a) == 3 else E('text', v[1], 64, False, e.t)
         self.push(made(done[0][0]))
         self.stloc(n)
         self.jump(0x38, end)
@@ -1936,11 +1977,8 @@ class Writer:
         self.mark(end)
 
     def length(self, b, i):
-        """How far an index can go, from the comparison that guards it."""
-        if i.op == 'and' and isc(real(i.a[1])) and real(i.a[1]).a < 1024:
-            return real(i.a[1]).a + 1
-        if known_bits(i) <= 8:                                          # the answer of a comparison, say
-            return 1 << known_bits(i)
+        """How far an index can go: from the comparison that guards it, or from what it is worked out from."""
+        most = mc.largest(i) + 1
         for _ in range(12):
             preds = [q for q in b.preds if q.index in self.live and b in self.x.targets(q)]
             if len(preds) != 1:
@@ -1949,11 +1987,11 @@ class Writer:
             if q.term[0] == 'if' and q.term[2] is not q.term[3]:
                 c = real(q.term[1]) if q.term[2] is b else negate(q.term[1])
                 if c.op == 'cmp' and c.a[0] in ('ult', 'ule') and isc(real(c.a[2])) and (real(c.a[1]) is i or repr(real(c.a[1])) == repr(i)):
-                    n = real(c.a[2]).a + (c.a[0] == 'ule')
-                    if n <= 1024:
-                        return n
+                    most = min(most, real(c.a[2]).a + (c.a[0] == 'ule'))
             b = q
-        raise Unknown('a table of unknown length')
+        if most > 1024:
+            raise Unknown('a table of unknown length')
+        return most
 
     # ---- the method ----------------------------------------------------------------------------
     def write(self):
@@ -2007,6 +2045,7 @@ class Writer:
                 if fresh.pop(id(e), None) is None:
                     return
                 ready(e)
+                self.level.add(len(self.items))
                 n = self.home.pop(id(e))
                 self.table(e, n) if e.op == 'table' else (self.build(e), self.stloc(n))
                 self.home[id(e)] = n
@@ -2017,9 +2056,11 @@ class Writer:
                     for w in self.inside(v):
                         if id(w) in fresh:
                             settle(w)
+                self.level.add(len(self.items))
                 self.statement(q)
             for e in rows:
                 settle(e)
+            self.level.add(len(self.items))
             self.finish(b, after, marks)
         if self.over is not None:                                         # `return` is not possible inside a try block
             self.mark(self.over)
@@ -2519,6 +2560,7 @@ class Writer:
         self.items = out
 
     def encode(self):
+        stack = max(32, self.deepest())
         self.straight()
         at, where = 0, {}
         for it in self.items:
@@ -2537,7 +2579,25 @@ class Writer:
                 out += it[1] + struct.pack('<I', len(it[2])) + b''.join(struct.pack('<i', where[l] - end) for l in it[2])
         sig = b'\x07' + packed(len(self.locals)) + b''.join((b'\x45' if i in self.pinned else b'') + self.asm.sig(t) for i, t in enumerate(self.locals)) if self.locals else b''
         rows = tuple((kind, where[a], where[b] - where[a], where[c], where[d] - where[c], token) for kind, a, b, c, d, token in self.clauses)
-        return bytes(out), 32, sig, rows
+        return bytes(out), stack, sig, rows
+
+    def deepest(self):
+        """How many values can lie on the stack at once, or a little more: what a call takes from it is not counted, up to the end of a statement."""
+        at, now, most = collections.defaultdict(int), 0, 0
+        for i, it in enumerate(self.items):
+            if i in getattr(self, 'level', ()):
+                now = 0
+            if it[0] == 'mark':
+                now = max(now, at[it[1]])
+            else:
+                code = int.from_bytes(it[1], 'big')
+                now = max(now + TAKES.get(code, 1), 0)
+                most = max(most, now)
+                for label in () if it[0] == 'op' else (it[2],) if it[0] == 'jump' else it[2]:
+                    at[label] = max(at[label], now)
+                if code in (0x2a, 0x38, 0x7a, 0xdc, 0xdd):                     # nothing goes on behind these but what is jumped to
+                    now = 0
+        return min(most + (1 if self.clauses else 0), 0xffff)                  # a handler starts with the exception
 
 
 NOT_BUILT = 'the build lists no code for it, mostly because nothing in the game used it'

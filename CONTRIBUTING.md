@@ -69,6 +69,20 @@ leaves the generated C++ and a binary with symbols, to see that a case really co
 The original that runs is the C# source, not the Il2Cpp build. Where Il2Cpp itself behaves otherwise, a difference is not
 the tool's: it writes a NaN literal as the positive NaN, so a case takes NaN from its bits (`Int64BitsToDouble`).
 
+### Il2Cpp fuzz test
+
+`tests/il2cpp_fuzz/run.py` writes random methods, compiles them with `clang` or `gcc`, recovers them and compares what the
+machine code and the recovered code return. It needs 64-bit Linux and a compiler, but neither Unity nor .NET: the code around the
+methods, and what runs the recovered code, is in `tests/forged.py`. Run it after a change to `machine.py`, `x64.py`, `lift.py` or
+`il.py`; it covers numbers, branches, loops and tables, no objects, strings or calls:
+
+    python tests/il2cpp_fuzz/run.py 1 2000                      # seed and number of methods, clang -O2
+    python tests/il2cpp_fuzz/run.py 1 2000 --cc gcc --flags=-Os --divisions
+    python tests/il2cpp_fuzz/run.py --record                    # write tests/il2cpp_code.json again
+
+It exits with 1 on a difference. A method that went wrong belongs into `KNOWN`; `--record` then keeps its machine code for the
+unit tests, which need no compiler.
+
 ### Il2Cpp JIT test
 
 `tests/il2cpp_jit/run.py` compiles `Jit.cs` with a Unity editor's C# compiler into a temporary folder and has Unity's
