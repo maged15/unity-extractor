@@ -200,11 +200,11 @@ Work in progress. This list is meant to be complete; the [issues](https://github
   - from Direct3D 12 with shader model 6 (`use_dxc`, DXIL): ray tracing and ray queries, mesh shaders, arrays of textures or
     buffers and the descriptor heap, register spaces, 16 and 64 bit values in buffers, prefix operations over chosen lanes,
     sampler feedback, and gradients in a compute program. Programs compiled to DXBC, Unity's default, are read like Direct3D 11
-  - from Metal: tessellation, and compute shaders that write a typed buffer with several values in each element,
-    or use one buffer for both signed and unsigned minima or maxima
-  - Unity 2020.3 compiles `firstbithigh` for Vulkan and OpenGL to another number, and does it again with recovered code: such a
-    compute shader gives the game's numbers in Unity 2022.3, not in 2020.3
-    (`RWBuffer<float4>`), because Unity's Metal code keeps only the last value
+  - from Metal: tessellation, and compute shaders that write a typed buffer with several values in each element
+    (`RWBuffer<float4>`), because Unity's Metal code keeps only the last value, or that use one buffer for both signed and
+    unsigned minima or maxima
+- **Compute shaders of Unity 2020.3 that use `firstbithigh`:** that version compiles it for Vulkan and OpenGL to another number,
+  and does it again with recovered code. They give the game's numbers in Unity 2022.3, not in 2020.3
 - **Shaders that can draw differently.** On the graphics API they come from, recovered shaders drew the same as their originals
   in nearly every test. On another one there are limits:
   - ***Wrong without a note:*** compiled code does not say that `#if UNITY_UV_STARTS_AT_TOP` was in the source, so an effect

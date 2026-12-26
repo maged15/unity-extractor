@@ -160,6 +160,7 @@ def rebuild_compute(tree: dict, target: Path, assets: Path, stamp: str | None) -
                 elif language == 'DXBC':
                     hlsl = rebuild.decompile(code, stamp)
                     named, _ = naming.name_program(hlsl, params_for(variant, unique))
+                    named = cross.plain_elements(named)
                 else:
                     named = translate(variant, unique, language, wide)
                 header = (f'// {name}, kernel {kernel["name"]} for keywords [{combo}]\n'

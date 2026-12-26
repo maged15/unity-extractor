@@ -885,6 +885,8 @@ class MetalKernels(unittest.TestCase):
 
     def test_elements_of_one_number_are_declared_as_it(self):
         self.assertEqual(cross.only_values('Out[In[k].value[0]].value[(0 >> 2)] = In[Out[1].value[0]].value[0];', 'Out'), 'Out[In[k].value[0]] = In[Out[1]].value[0];')
+        text = cross.plain_elements('struct u0_element { int value[1]; };\nRWStructuredBuffer<u0_element> Out : register(u0);\nInterlockedMin(Out[i.x].value[0u >> 2u], v, old);\n')
+        self.assertEqual(text, 'RWStructuredBuffer<int> Out : register(u0);\nInterlockedMin(Out[i.x], v, old);\n')
         self.assertIsNone(cross.only_values('Item x = Out[3];', 'Out'))             # used as a whole: it stays a struct
 
     def test_a_table_of_constants(self):

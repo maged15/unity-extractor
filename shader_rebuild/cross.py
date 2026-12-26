@@ -938,6 +938,19 @@ SPACING = {'equal_spacing': 'integer', 'pow2': 'pow2', 'fractional_even_spacing'
 SM5 = re.compile(r'\b(StructuredBuffer|ByteAddressBuffer|RW\w+<|firstbit(?:low|high)|countbits|reversebits|f16tof32|f32tof16|mad|ddx_(?:fine|coarse)|ddy_(?:fine|coarse)|Gather\w*|CalculateLevelOfDetail\w*|SV_SampleIndex|SV_Coverage|InterlockedAdd)\b')
 
 
+def plain_elements(text):
+    """Buffers and group memory whose elements are one number in a struct are declared as that number: Unity's compiler for
+    OpenGL loses the sign of a minimum or maximum inside a struct."""
+    for whole, name, base in re.findall(r'(struct (\w+)\s*\{\s*(u?int|float) value\[1\];\s*\};\n)', text):
+        rest = text.replace(whole, '')
+        new = re.sub(rf'(StructuredBuffer<|groupshared ){name}\b', rf'\g<1>{base}', rest)
+        for held in re.findall(rf'(?:StructuredBuffer<{name}>|groupshared {name}) (\w+)', rest):
+            new = only_values(new, held)
+        if new and not re.search(rf'\b{name}\b', new):
+            text = new
+    return text
+
+
 def only_values(text, name):
     """`name[i].value[0]` becomes `name[i]`; None if an element is used as a whole."""
     if not text:
@@ -1012,7 +1025,7 @@ class Writer(Program):
         if self.stage == 'compute':
             sig = ', '.join(f'{p.t.text} {p.name}_in : {p.semantic}' for p in ins)
             wrap = [f'[numthreads({", ".join(map(str, self.group))})]', f'void {entry}({sig})', '{'] + [f'\t{p.name} = {p.name}_in;' for p in ins] + ['\tgl_main();', '}']
-            return self.plain_elements('\n'.join(head) + '\n\n' + body + '\n\n' + '\n'.join(wrap) + '\n')
+            return plain_elements('\n'.join(head) + '\n\n' + body + '\n\n' + '\n'.join(wrap) + '\n')
         member = lambda p, i: f'\t{p.how + " " if p.how else ""}{STORED.get(p.name) or p.t.text} m{i}{"".join(f"[{d}]" for d in p.t.dims)} : {p.semantic};'
         if self.stage in ('hull', 'domain'):
             return self.tessellation_file(head, body, ins, outs, own, made, member)
@@ -1029,22 +1042,6 @@ class Writer(Program):
         if outs:
             wrap += ['\tStageOut o;'] + [f'\to.m{i} = {fitted(p.name, made[p.semantic].t if p.semantic in made else p.t, p.t)};' if p.name else f'\to.m{i} = ({p.t.text})0;' for i, p in enumerate(outs)] + ['\treturn o;']
         return '\n'.join(head) + '\n\n' + body + '\n\n' + '\n'.join([*wrap, '}']) + '\n'
-
-    def plain_elements(self, text):
-        """Buffers and group memory whose elements are one number in a struct are declared as that number: Unity's compiler for
-        OpenGL loses the sign of a minimum or maximum inside a struct."""
-        for name, fields in self.structs.items():
-            t = fields.get('value')
-            whole = f'struct {name}\n{{\n\t{t.text} value[1];\n}};\n' if t and len(fields) == 1 and t.kind == 'num' and t.n == 1 and t.dims == (1,) else None
-            if not whole or whole not in text:
-                continue
-            rest = text.replace(whole, '')
-            new = re.sub(rf'(StructuredBuffer<|groupshared ){name}\b', rf'\g<1>{t.text}', rest)
-            for held in re.findall(rf'(?:StructuredBuffer<{name}>|groupshared {name}) (\w+)[;\[]', rest):
-                new = only_values(new, held)
-            if new and not re.search(rf'\b{name}\b', new):
-                text = new
-        return text
 
     def kept_bits(self, body, head):
         """Variables that hold integer bits become uint (bits.py). Inputs, outputs and built-ins stay as they are declared."""

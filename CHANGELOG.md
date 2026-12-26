@@ -17,6 +17,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 
 ### Fixed
 
+- Compute shaders from Direct3D 11 code: a signed minimum or maximum in a buffer of single numbers counted without its sign when
+  the recovered shader was run on OpenGL. Such buffers are now declared as plain numbers.
 - Compute shaders from OpenGL code: a texture read with an inline comparison sampler got a name of its own and stayed empty.
 
 ### Tested
