@@ -35,6 +35,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
     later, `mod` of vectors, bits of a reduced precision (`mediump`) result, bit fields of a literal, `discard` at the end of a
     `switch` case.
   - Programs with an empty array, or a loop of a single block, were refused or never finished.
+  - OpenGL: `textureOffset` with a bias had its last two arguments the wrong way round, and a shadow lookup with a bias or
+    gradients lost them without a word. The first is right now, the second is refused.
+- Shaders from Metal: `ctz` and `clz` of signed numbers gave results that later comparisons read without their sign, and bit
+  fields of a literal did not compile.
+- Compute shaders: keywords that the game turns on together were declared in one `multi_compile` line, which can only turn on one
+  of them. Those programs were never built. They are declared apart now, as for other shaders.
+- Shaders from Direct3D 11: an array element was named although only a part of its index was scaled (`a + b * 4`) or the index
+  changed again before it was used. Such reads go by register now.
 - Compute shaders from Direct3D 11 code: a signed minimum or maximum in a buffer of single numbers counted without its sign when
   the recovered shader was run on OpenGL. Such buffers are now declared as plain numbers.
 - Compute shaders from OpenGL code: a texture read with an inline comparison sampler got a name of its own and stayed empty.

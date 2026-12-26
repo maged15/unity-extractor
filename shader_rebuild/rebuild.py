@@ -14,9 +14,7 @@ The shipped keyword combinations of every rebuilt pass go to a whitelist the edi
 from __future__ import annotations
 
 import struct
-import argparse
 import hashlib
-import json
 import os
 import re
 import shutil

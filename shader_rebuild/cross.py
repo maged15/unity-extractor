@@ -1620,7 +1620,8 @@ class OpenGL(Writer):
             if i['ms']:
                 return self.tex_call('Load', e, '', uv, a[1:2])
             return self.tex_call('Load', e, '', E(f'{num("int", n + 1).text}({uv.text}, {a[1].text})', num('int', n + 1)), a[2:3])
-        offset = [a.pop()] if 'Offset' in name and not name.startswith('textureGather') else []
+        # the offset comes last, but before a bias
+        offset = [a.pop(1 if re.search('texture(2D|3D)?(Proj)?Offset', name) else -1)] if 'Offset' in name and not name.startswith('textureGather') else []
         kind = name.replace('Offset', '').replace('EXT', '').replace('ARB', '')
         kind = re.sub(r'^texture(2D|3D|Cube)', 'texture', kind) if i and re.match(r'texture(2D|3D|Cube)', kind) else kind
         if 'Proj' in kind:
@@ -1640,7 +1641,7 @@ class OpenGL(Writer):
                 c, r = self.cut(uv, 0, n), f'{uv.p}.{AXES[n]}'
             else:
                 c, r = uv, a[1].text
-            if kind == 'textureLod' and a[1].text not in ('0.0', '0'):
+            if not all(nothing(x) for x in a[1 if uv.t.n > n else 2:]):
                 raise Unsupported('shadow lookup in a chosen mip level')
             return self.compared(e, tex, 'SampleCmpLevelZero' if kind != 'texture' or self.stage != 'fragment' else 'SampleCmp', c, r, offset, 1)
         uv = self.cut(uv, 0, n)
@@ -1654,6 +1655,11 @@ class OpenGL(Writer):
         if kind == 'textureGrad':
             return self.tex_call('SampleGrad', e, s, uv, [a[1], a[2], *offset])
         raise Unsupported(name)
+
+
+def nothing(e):
+    """Whether it says 0 in every part."""
+    return not re.sub(r'\b(float|half|int|uint|min16float)\d?\b|[(){},\s]|\b0(\.0*)?[fhu]?(?![\w.])', '', e.text)
 
 
 def split_hull(text):
@@ -2055,14 +2061,15 @@ class Metal(Writer):
         if name in ('bitFieldExtractU', 'bitFieldExtractI'):        # (width, offset, value)
             self.helpers.add('gl_field')
             n = max(x.t.n for x in a)
-            one = lambda k: 'gl_field(' + ', '.join(f'{x.p}.{AXES[k]}' if x.t.n > 1 else x.text for x in a) + ')'
+            one = lambda k: 'gl_field(' + ', '.join(f'{x.p}.{AXES[k]}' if x.t.n > 1 else said(x) if x is a[2] else x.text for x in a) + ')'
             return E(one(0) if n == 1 else f'{num(a[2].t.base, n).text}({", ".join(map(one, range(n)))})', num(a[2].t.base, n))
         if name == 'discard_fragment':
             return E('discard', T('void', 1, (), 'void'))
-        if name == 'firstBit_hi' or name == 'clz':
-            return E(f'31 - firstbithigh({a[0].text})', a[0].t, False)
-        if name == 'firstBit_lo' or name == 'ctz':
-            return E(f'firstbitlow({a[0].text})', a[0].t)
+        if name in ('firstBit_hi', 'clz', 'firstBit_lo', 'ctz'):    # of an `int` HLSL looks for the highest 0 when it is negative, and gives a `uint`
+            t = num('uint', a[0].t.n)
+            bits_ = a[0].text if a[0].t.base == 'uint' else f'({t.text}){a[0].p}'
+            e = E(f'31 - firstbithigh({bits_})', t, False) if name in ('firstBit_hi', 'clz') else E(f'firstbitlow({bits_})', t)
+            return e if a[0].t.base == 'uint' else E(f'({num("int", t.n).text}){e.p}', num('int', t.n), False)
         if name in ('level', 'bias', 'gradient2d', 'gradient3d', 'gradientcube', 'min_lod_clamp'):
             return E(name, T(name, 1, (), 'option', {'args': a}))
         return None

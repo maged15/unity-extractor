@@ -18,7 +18,8 @@ from cross import AXES, COORDS, E, T, Resource, Unsupported, Writer, lowered, nu
 SEMANTICS = ['POSITION0', 'NORMAL0', 'TANGENT0', 'COLOR0', *(f'TEXCOORD{i}' for i in range(8)), 'BLENDWEIGHT0', 'BLENDINDICES0']       # UnityEngine.Rendering.VertexAttribute
 VOID = T('void', 1, (), 'void')
 BINARY = {128: '+', 129: '+', 130: '-', 131: '-', 132: '*', 133: '*', 134: '/', 135: '/', 136: '/', 137: '%', 138: '%', 142: '*', 164: '==', 165: '!=', 166: '||', 167: '&&', 170: '==', 171: '!=', 172: '>', 173: '>', 174: '>=', 175: '>=', 176: '<', 177: '<', 178: '<=', 179: '<=',
-          180: '==', 181: '==', 182: '!=', 183: '!=', 184: '<', 185: '<', 186: '>', 187: '>', 188: '<=', 189: '<=', 190: '>=', 191: '>=', 194: '>>', 195: '>>', 196: '<<', 197: '|', 198: '^', 199: '&'}
+          180: '==', 182: '!=', 183: '!=', 184: '<', 186: '>', 188: '<=', 190: '>=', 194: '>>', 195: '>>', 196: '<<', 197: '|', 198: '^', 199: '&'}
+UNORDERED = {185: '>=', 187: '<=', 189: '>', 191: '<'}          # true for what is not a number, which HLSL says by turning the opposite over
 UNSIGNED = {134, 137, 172, 174, 176, 178, 194}                      # these read their operands as unsigned,
 SIGNED = {135, 138, 173, 175, 177, 179, 195}                        # and these as signed, whatever their type says
 ONE = {126: '-', 127: '-', 168: '!', 200: '~'}
@@ -870,6 +871,12 @@ class Vulkan(Writer):
         elif 0 in self.decor.get(i, {}) and e.t.kind == 'num' and e.t.base != 'bool':
             self.widened = True
 
+    def apart(self, x, y):
+        """Two numbers that differ, neither of them NaN."""
+        if x.t.n != 1:
+            raise Unsupported('ordered comparison of vectors')
+        return E(f'({x.p} < {y.p} || {x.p} > {y.p})', num('bool'))
+
     def instruction(self, op, a):
         self.seen, self.operands = set(), []
         if op in (8, 317, 0):
@@ -948,7 +955,13 @@ class Vulkan(Writer):
         t = self.typed(a[0])
         simple = False
         r = a[2:]
-        if op in BINARY:
+        if op == 181:
+            e = self.apart(self.use(r[0]), self.use(r[1]))
+            e = E('!' + e.text, e.t, False)
+        elif op in UNORDERED:
+            x, y = self.use(r[0]), self.use(r[1])
+            e = E(f'!({x.p} {UNORDERED[op]} {y.p})', t, False)
+        elif op in BINARY:
             x, y = self.use(r[0]), self.use(r[1])
             if op in UNSIGNED or op in SIGNED:
                 want = self.sided(x.t.base, op in SIGNED)
@@ -1202,7 +1215,7 @@ class Vulkan(Writer):
         if op in (91, 92, 93, 94):
             raise Unsupported('projected lookup')
         if op in (89, 90, 97):
-            if op == 90 and extra.get(2) and extra[2][0].text != '0.0':
+            if not all(cross.nothing(x) for bit in (1, 2, 4) for x in extra.get(bit, ())):
                 raise Unsupported('shadow lookup in a chosen mip level')
             how = 'GatherCmp' if op == 97 else 'SampleCmp' if op == 89 and (self.stage == 'fragment' or self.plain_samples) else 'SampleCmpLevelZero'
             return self.compared(e, tex, how, self.cut(uv, 0, n), third.text, offset, 4 if op == 97 else 1)

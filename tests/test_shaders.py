@@ -143,6 +143,13 @@ class ComputedConstants(unittest.TestCase):
         got, _ = self.read(look, 'cb0[(i * 4) + 2].xyz', 'cb0[(i * 4) + 5].x')
         self.assertEqual(got, ['_Ms[i]._m02_m12_m22', '_Ms[i + 1]._m01'])
 
+    def test_an_element_is_named_only_when_all_of_its_index_is_scaled(self):
+        look = constants(192, _Ms=(0, 3, 4, 4))
+        self.assertEqual(self.read(look, 'cb0[(k + i * 4) + 2].x')[0], ['_Look_at((k + i * 4) + 2).x'])
+        self.assertEqual(self.read(look, 'cb0[((k + i) * 4) + 2].x')[0], ['_Ms[(k + i)]._m02'])
+        for more, wanted in (('', '_Ms[i]._m02'), ('n = n + 1;', '_Look_at(n + 2).x'), ('n += 4;', '_Look_at(n + 2).x'), ('n++;', '_Look_at(n + 2).x'), ('if (n == 4) {}', '_Ms[i]._m02')):
+            self.assertEqual(self.read(look, f'0;\nn = i * 4;\n{more}\nx = cb0[n + 2].x')[0][-1], wanted, more)
+
     def place(self, text, i, rows):
         """The value (its number in the buffer) that a read of _M or _A names, worked out for one index."""
         name, *at = re.findall(r'^\w+|\[[^\[\]]*\]', text)
@@ -487,6 +494,20 @@ class RefusedKernel(unittest.TestCase):
         self.assertEqual([k['name'] for k in got['kernels']], ['First', 'Third'])
         self.assertEqual(re.findall(r'#pragma kernel (\w+)', text), ['First', 'Second', 'Third'])            # their numbers stay the same
         self.assertRegex(text, r'KERNEL_Second\)\n\t// This kernel was not recovered: it does nothing.\n\t\[numthreads\(1, 1, 1\)\]\n\tvoid Second\(\) \{\}\n#elif defined\(KERNEL_Third')
+
+    def test_keywords_that_are_on_together_are_declared_apart(self):
+        combos = ['', 'FAST', 'LOW', 'HIGH', 'FAST LOW', 'FAST HIGH', 'BIG']
+        self.assertEqual(self.declared(combos, ['BIG']), ['multi_compile _ FAST', 'multi_compile _ HIGH LOW', 'multi_compile_local _ BIG'])
+        self.assertEqual(self.declared(['ONE', 'TWO', 'THREE'], []), ['multi_compile _ ONE THREE TWO'])
+
+    def declared(self, combos, local):
+        kernel = {'name': 'Run', 'uniqueVariants': [{**ComputeLayouts.PROGRAM, 'cbVariantIndices': [0]}], 'variantIndices': [(c, 0) for c in combos],
+                  'globalKeywords': sorted({k for c in combos for k in c.split()} - set(local)), 'localKeywords': local}
+        renderer = next(k for k, v in rebuild_compute.RENDERERS.items() if v == 'SPIR-V')
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(rebuild_compute, 'translate', lambda *_: 'void main() {}\n'):
+            target = Path(d) / 'Run.compute'
+            rebuild_compute.rebuild_compute({'m_Name': 'Run', 'variants': [{'targetRenderer': renderer, **ComputeLayouts.VARIANT, 'kernels': [kernel]}]}, target, target.parent, None)
+            return re.findall(r'#pragma (multi_compile.*)', target.read_text())
 
     def test_none_is_refused(self):
         self.assertEqual(self.shader()[0]['refused'], [])
@@ -903,6 +924,12 @@ class MetalKernels(unittest.TestCase):
         with self.assertRaisesRegex(cross.Unsupported, 'more than one value'):
             self.body('Row[(u_xlatu1)] = as_type<uint>(u_xlat0); Row[(u_xlatu1)] = u_xlatu1;')
 
+    def test_counting_bits_of_a_signed_number(self):
+        text = self.body('int u_xlati2; u_xlati2 = ctz(int(u_xlatu1)); u_xlati2 = clz(u_xlati2); u_xlatu1 = clz(u_xlatu1); u_xlatu1 = bitFieldExtractU(0x5u, 0x9u, 0x3u); u_xlati2 = bitFieldExtractI(5, 9, 3);')
+        for line in ('u_xlati2 = (int)firstbitlow((uint)((int)u_xlatu1));', 'u_xlati2 = (int)(31 - firstbithigh((uint)u_xlati2));', 'u_xlatu1 = 31 - firstbithigh(u_xlatu1);',
+                     'u_xlatu1 = gl_field(0x5u, 0x9u, 0x3u);', 'u_xlati2 = gl_field(5, 9, (int)3);'):
+            self.assertIn(line, text)
+
     def test_counters_and_atomics(self):
         text = self.body("""u_xlatu1 = atomic_fetch_add_explicit(App_counter, 1, memory_order::memory_order_relaxed);
             u_xlatu1 = atomic_fetch_sub_explicit(App_counter, 1, memory_order::memory_order_relaxed) - 1;
@@ -1242,6 +1269,34 @@ class Turns(unittest.TestCase):
                            (32, 36, 2, 4), (54, 2, 1, 0, 3), (248, 9), (249, 10), (248, 10), (245, 4, 11, 6, 9, 12, 10), (128, 4, 12, 11, 7), (176, 5, 13, 12, 8), (246, 14, 10, 0), (250, 13, 10, 14),
                            (248, 14), (65, 36, 15, 30, 6, 6, 6, 6), (62, 15, 12), (253,), (56,))
         self.assertEqual(run(spirv.Vulkan(module, spirv.Names(record())).finish(), []), [5])
+
+    def test_what_a_comparison_says_of_no_number(self):
+        for op, wanted in ((184, 'a < b'), (185, '!(a >= b)'), (187, '!(a <= b)'), (189, '!(a > b)'), (191, '!(a < b)'), (183, 'a != b'), (181, '!(a < b || a > b)')):
+            given = []
+            program = types.SimpleNamespace(typed=lambda t: cross.num('bool'), use=lambda x: cross.E(x, cross.num('float')), give=lambda i, e, simple=False: given.append(e.text), val={}, decor={}, narrow=set(), pending={})
+            program.apart = lambda x, y: spirv.Vulkan.apart(program, x, y)
+            program.cast = lambda e, base: e
+            program.sided = lambda *a: a[0]
+            spirv.Vulkan.instruction(program, op, [1, 2, 'a', 'b'])
+            self.assertEqual(given, [wanted])
+
+
+class Lookups(unittest.TestCase):
+    def fragment(self, call, kind='sampler2D'):
+        return cross.opengl('#ifdef FRAGMENT\n#version 420\nuniform ' + kind + ' _Tex;\nlayout(location = 0) in vec4 uv;\nlayout(location = 0) out vec4 SV_Target0;\n'
+                            f'void main()\n{{\n    SV_Target0 = vec4({call});\n    return;\n}}\n#endif\n')['fragment'].finish()
+
+    def test_an_offset_stands_before_the_bias(self):
+        for call, wanted in (('textureOffset(_Tex, uv.xy, ivec2(1, -2), uv.w)', '_Tex.SampleBias(sampler_Tex, uv.xy, uv.w, int2(1, -2))'), ('textureOffset(_Tex, uv.xy, ivec2(1, -2))', '_Tex.Sample(sampler_Tex, uv.xy, int2(1, -2))'),
+                             ('textureLodOffset(_Tex, uv.xy, 2.0, ivec2(3, 1))', '_Tex.SampleLevel(sampler_Tex, uv.xy, 2.0, int2(3, 1))')):
+            self.assertIn(wanted, self.fragment(call).replace('in_uv', 'uv'))
+
+    def test_a_shadow_in_another_level_is_refused(self):
+        for zero in ('textureLod(_Tex, uv.xyz, 0.0)', 'textureGrad(_Tex, uv.xyz, vec2(0.0), vec2(0.0, 0.0))'):
+            self.assertIn('SampleCmpLevelZero(', self.fragment(zero, 'sampler2DShadow'))
+        for call in ('textureLod(_Tex, uv.xyz, 1.0)', 'textureGrad(_Tex, uv.xyz, uv.xy, vec2(0.0))', 'texture(_Tex, uv.xyz, 0.5)'):
+            with self.assertRaisesRegex(cross.Unsupported, 'shadow'):
+                self.fragment(call, 'sampler2DShadow')
 
 
 class Values(unittest.TestCase):

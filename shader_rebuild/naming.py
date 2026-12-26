@@ -252,25 +252,20 @@ def _scale(op: str, amount: str) -> int:
     return 1 << int(amount) if op == '<<' else int(amount)
 
 
-def _balanced(expr: str) -> str:
+def _one_term(expr: str) -> bool:
+    """Whether it is one name, call or bracket, so that `* 2` behind it means all of it: `a + b * 2` is not twice `a + b`."""
     depth = 0
     for c in expr:
-        depth += (c == '(') - (c == ')')
-        if depth < 0:
-            break
-    if depth:
-        raise NamingError(f'unbalanced element expression {expr!r}')
+        depth += (c in '([') - (c in ')]')
+        if depth < 0 or c == ' ' and not depth:
+            return False
+    return not depth
+
+
+def _whole(expr: str) -> str:
+    if not _one_term(expr):
+        raise NamingError(f'{expr!r} is scaled only in part')
     return expr
-
-
-def _one_term(expr: str) -> bool:
-    """Whether nothing follows the parenthesis that the term opens first."""
-    depth = 0
-    for i, c in enumerate(expr):
-        depth += (c == '(') - (c == ')')
-        if c == ')' and depth == 0:
-            return i == len(expr) - 1
-    return depth == 0
 
 
 def _element_index(text: str, index: str, stride: int) -> str:
@@ -285,17 +280,17 @@ def _element_index(text: str, index: str, stride: int) -> str:
     if inline:
         if _scale(inline.group(2), inline.group(3)) != stride:
             raise NamingError(f'inline index {index} does not scale by the stride {stride}')
-        return _balanced(inline.group(1))
+        return _whole(inline.group(1))
     var = re.fullmatch(r'(\w+)(?:\.([xyzw]))?', index)
     if not var:
         if stride == 1:
             return index
         raise NamingError(f'struct index {index!r} is neither a variable nor a scaled expression')
     defs = re.findall(r'^\s*' + re.escape(var.group(1)) + r' = (.+);$', text, re.M)
-    if len(defs) != 1:
+    if len(defs) != 1 or len(re.findall(rf'(?<![\w.]){var.group(1)}(?:\.[xyzw]+)?(?: (?:[-+*/%|&^]|<<|>>)?= |\+\+|--)', text)) != 1:
         if stride == 1:
             return index
-        raise NamingError(f'index {var.group(1)} has {len(defs)} definitions')
+        raise NamingError(f'index {var.group(1)} is not set in one place')
     rhs = defs[0].strip()
     if var.group(2):
         vec = _VECTOR_SCALED.fullmatch(rhs)
@@ -304,7 +299,7 @@ def _element_index(text: str, index: str, stride: int) -> str:
             strides = [int(x) for x in vec.group(3).split(',')]
             if strides[lane] != stride:
                 raise NamingError(f'{index} scales by {strides[lane]}, struct stride is {stride}')
-            return _balanced(f'{vec.group(1)}.{vec.group(2)[lane]}')
+            return _whole(f'{vec.group(1)}.{vec.group(2)[lane]}')
         if stride == 1:
             return index
         raise NamingError(f'index {index} = {rhs} is not a scaled element index')
@@ -313,7 +308,7 @@ def _element_index(text: str, index: str, stride: int) -> str:
         return left.group(2)
     m = _SCALED.fullmatch(rhs)
     if m and _scale(m.group(2), m.group(3)) == stride:
-        return _balanced(m.group(1))
+        return _whole(m.group(1))
     if stride == 1:
         return index
     raise NamingError(f'index {index} = {rhs} is not a scaled element index')
