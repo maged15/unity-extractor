@@ -1,5 +1,5 @@
 """Decode a shipped Addressables catalog, the JSON form or the binary one of newer versions: every bundled asset with its
-address, group, labels and the developers' GUID.
+address, group, labels and the developers' GUID. And the paths that a game records for its assets, there and elsewhere.
 Usage: catalog.py <catalog.json | catalog.bin | catalog.bundle>   (prints a tab-separated list)"""
 import base64, json, re, struct, sys
 from pathlib import Path
@@ -29,6 +29,52 @@ def parse(data):
         out.append({'internal': internal, 'address': address, 'bundle': bundle, 'group': re.sub(r'(_assets_all)?(_[0-9a-f]{32})?\.bundle$', '', bundle), 'guid': guid,
                     'labels': [k for k in keys if k not in (guid, address)]})
     return out
+
+
+def shipped(game):
+    """(the rows of every catalog in a game's data folder, [(name, why)] of those that cannot be read)"""
+    out, read, unread = [], set(), []
+    for f in [f for name in ('catalog*.json', 'catalog*.bin', 'catalog.bundle') for f in sorted((Path(game) / 'StreamingAssets').rglob(name))]:
+        if f.with_suffix('') in read:                                          # one catalog in two forms
+            continue
+        try:
+            out += decode(f)
+            read.add(f.with_suffix(''))
+        except Exception as e:  # noqa: BLE001
+            unread.append((f.name, f'{type(e).__name__} {e}'))
+    return out, unread
+
+
+def recorded(build, rows):
+    """({object: path that the game records for it}, those of them whose path has no extension, {object: its catalog row with a GUID});
+    an object is (file, path id)."""
+    import broken
+    given, bare, row = {}, set(), {}
+    ggm = build.side.file('globalgamemanagers')
+    for o in ggm.objects.values():
+        if o.type.name == 'ResourceManager':
+            for path, p in (broken.tree(o) or {'m_Container': ()})['m_Container']:
+                t = build.target(ggm, p)
+                if t and t[1] is not None and (t[1].name, t[2]) not in given:
+                    given[(t[1].name, t[2])] = f'Assets/Resources/{path}'
+                    bare.add((t[1].name, t[2]))
+    entry = {r['internal'].lower(): r for r in rows}
+    for sf in build.side.bundle_files:
+        for o in sf.objects.values():
+            if o.type.name == 'AssetBundle':
+                for path, info in (broken.tree(o) or {'m_Container': ()})['m_Container']:
+                    p = info['asset']
+                    if p['m_FileID'] or not p['m_PathID']:
+                        continue
+                    r = entry.get(path.lower())
+                    k = (sf.name, p['m_PathID'])
+                    rel = r['internal'] if r else path
+                    if not rel.lower().startswith('assets/'):
+                        rel = 'Assets/' + (rel if '.' in rel.rsplit('/', 1)[-1] else f'AssetBundles/{rel}')
+                    given.setdefault(k, 'Assets/' + rel[7:])
+                    if r and r['guid']:
+                        row.setdefault(k, r)
+    return given, bare, row
 
 
 def from_json(d):

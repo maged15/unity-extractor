@@ -1,5 +1,5 @@
 """Whole runs on small games made up on the spot, with the commands a user types. No Unity and no game is needed."""
-import gc, json, subprocess, sys, tempfile, unittest
+import gc, json, re, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
@@ -10,12 +10,20 @@ import project_files as pf  # noqa: E402
 NOTHING = {'m_FileID': 0, 'm_PathID': 0}
 
 
+def ref(i, file=0):
+    return {'m_FileID': file, 'm_PathID': i}
+
+
+def thing(i, name, x, *components, father=0, children=()):
+    """A GameObject with number i and its Transform, number i + 1, at (x, 0, 0)."""
+    return [(i, 1, {'m_Component': [{'component': ref(c)} for c in (i + 1, *components)], 'm_Name': name, 'm_IsActive': True}),
+            (i + 1, 4, {'m_GameObject': ref(i), 'm_LocalRotation': {'x': 0.0, 'y': 0.0, 'z': 0.0, 'w': 1.0}, 'm_LocalPosition': {'x': x, 'y': 0.0, 'z': 0.0},
+                        'm_LocalScale': {'x': 1.0, 'y': 1.0, 'z': 1.0}, 'm_Father': ref(father), 'm_Children': [ref(c) for c in children]})]
+
+
 def scene(name, x, *more):
     """The objects of a scene with one GameObject at (x, 0, 0)."""
-    ref = lambda i: {'m_FileID': 0, 'm_PathID': i}
-    return [(3, 104, {}), (1, 1, {'m_Component': [{'component': ref(2)}], 'm_Name': name, 'm_IsActive': True}),
-            (2, 4, {'m_GameObject': ref(1), 'm_LocalRotation': {'x': 0.0, 'y': 0.0, 'z': 0.0, 'w': 1.0}, 'm_LocalPosition': {'x': x, 'y': 0.0, 'z': 0.0},
-                    'm_LocalScale': {'x': 1.0, 'y': 1.0, 'z': 1.0}}), *more]
+    return [(3, 104, {}), *thing(1, name, x), *more]
 
 
 @unittest.skipUnless(SMOKE.is_file(), 'the packaging folder is not in the downloads')
@@ -152,6 +160,58 @@ class Games(unittest.TestCase):
             self.assertIn(words, read(rel), rel)
         self.assertIn('m_CustomRenderQueue: 2000', (self.root / 'backup/Assets/Material/Stone.mat').read_text(encoding='utf-8'))
         self.assertNotIn('not readable', logs)
+
+    def test_new_assets_of_an_update_in_place_get_the_paths_the_game_records(self):
+        """What code loads by its Resources path is found only below such a folder, and a file with Unity's own text cannot be called .png or .fbx."""
+        import catalogs, smoke, test_more
+        text = lambda i, name: (i, 49, {'m_Name': name, 'm_Script': f'{name} text'})
+        material = lambda i, name, queue: (i, 21, {'m_Name': name, 'm_CustomRenderQueue': queue})
+        light = lambda i, on, power: (i, 108, {'m_GameObject': ref(on), 'm_Intensity': power})
+        image = (7, 28, {'m_Name': 'Icon', 'm_Width': 2, 'm_Height': 2, 'm_CompleteImageSize': 16, 'm_TextureFormat': 4, 'm_MipCount': 1, 'm_ImageCount': 1, 'm_TextureDimension': 2, 'image data': bytes(range(16))})
+
+        def build(name, loaded, packed):
+            """loaded: [(Resources path, objects)], packed: [(path in the bundle, objects)]"""
+            data, part = self.game(name, {'Assets/Main.unity': scene('One', 1.5)}), self.root / 'part'
+            smoke.serialized(data / 'resources.assets', [o for _, objects in loaded for o in objects])
+            table = [(path, ref(objects[0][0], 1)) for path, objects in loaded]
+            smoke.serialized(data / 'globalgamemanagers', [(1, 141, {'scenes': ['Assets/Main.unity'], 'm_Version': smoke.UNITY}), (2, 78, {}), (3, 129, {'companyName': 'Nobody', 'productName': 'Probe'}),
+                                                           (4, 147, {'m_Container': table})], ['resources.assets'])
+            smoke.serialized(part, [(1, 142, {'m_Name': 'units', 'm_AssetBundleName': 'units', 'm_Container': [(path.lower(), {'preloadIndex': 0, 'preloadSize': 0, 'asset': ref(objects[0][0])}) for path, objects in packed]}),
+                                    *(o for _, objects in packed for o in objects)])
+            keys = {'units': [('{Path}/units_assets_all.bundle', catalogs.BUNDLE, 'units', None)]}
+            for path, objects in packed:
+                keys[path] = keys[f'{objects[0][0]:032x}'] = [(path, catalogs.ASSET, path, 'units')]
+            (data / 'StreamingAssets/aa').mkdir(parents=True)
+            (data / 'StreamingAssets/aa/units_assets_all.bundle').write_bytes(test_more.unity_fs({'CAB-units': part.read_bytes()}))
+            (data / 'StreamingAssets/aa/catalog.bin').write_bytes(catalogs.as_binary(keys))
+            return data.parent
+        old = build('old', [('units/tank', [*thing(1, 'Tank', 0.0, 9, children=[4]), light(9, 1, 1.0), *thing(3, 'Gun', 1.5, father=2)]), ('levels/level1', [text(20, 'Level1')])],
+                    [('Assets/Units/Steel.mat', [material(5, 'Steel', 2000)])])
+        new = build('new', [('units/tank', [*thing(1, 'Tank', 0.0, 9, children=[4, 6]), light(9, 1, 3.5), *thing(3, 'Gun', 2.75, father=2), *thing(5, 'Wheel', -1.0, father=2)]), ('levels/level1', [text(20, 'Level1')]),
+                            ('units/truck', thing(11, 'Truck', 0.25)), ('levels/level2', [text(21, 'Level2')]), ('units/rust', [material(22, 'Rust', 2100)])],
+                    [('Assets/Units/Steel.mat', [material(5, 'Steel', 2450)]), ('Assets/Units/Iron.mat', [material(6, 'Iron', 3100)]), ('Assets/UI/Icon.png', [image]),
+                     ('Assets/Models/Hull.fbx', thing(8, 'Hull', 0.5)), ('Assets/Docs/Notes.md', [text(13, 'Notes')])])
+        for home in ('', 'AssetBundles/units/'):                                             # some tools give every bundle a folder
+            with self.subTest(home or 'as recorded'):
+                project, work = self.root / f'project{len(home)}', self.root / f'work{len(home)}'
+                self.good('recover', old, project, '--jobs', '1')
+                (project / 'recovery-report.json').unlink()
+                if home:
+                    (project / 'Assets' / home).mkdir(parents=True)
+                    (project / 'Assets/Units').rename(project / 'Assets' / home / 'Units')
+                had = {p for p in project.rglob('*')}
+                r = self.run_tool('update', old, new, project, work, '--apply', self.root / f'backup{len(home)}', '--jobs', '1')
+                self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:] + ''.join(p.read_text(encoding='utf-8', errors='replace')[-1500:] for p in sorted(work.glob('*.log'))))
+                guid = lambda rel: re.search('guid: (.*)', (project / f'Assets/{rel}.meta').read_text(encoding='utf-8'))[1]
+                read = lambda rel: (project / 'Assets' / rel).read_text(encoding='utf-8')
+                self.assertEqual({p.relative_to(project / 'Assets').as_posix() for p in project.rglob('*') if p not in had and p.is_file() and p.suffix != '.meta'},
+                                 {'Resources/units/Truck.prefab', 'Resources/units/Rust.mat', 'Resources/levels/Level2.txt', *(home + x for x in ('Units/Iron.mat', 'UI/Icon.asset', 'Models/Hull.prefab', 'Docs/Notes.txt'))})
+                self.assertEqual([guid(home + x) for x in ('Units/Iron.mat', 'UI/Icon.asset', 'Models/Hull.prefab', 'Docs/Notes.txt')], [f'{i:032x}' for i in (6, 7, 8, 13)])
+                self.assertIn('m_CustomRenderQueue: 2450', read(home + 'Units/Steel.mat'))
+                self.assertIn('PrefabImporter', read(home + 'Models/Hull.prefab.meta'))
+                tank = read('Resources/units/Tank.prefab')
+                for words in ('m_Intensity: 3.5', 'm_LocalPosition: {x: 2.75, y: 0, z: 0}', 'm_Name: Wheel'):
+                    self.assertIn(words, tank)
 
     def test_a_scene_outside_the_project_is_refused(self):
         import update
