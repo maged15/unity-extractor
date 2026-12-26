@@ -3,6 +3,15 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). What is proven and what is not is in the
 [README](README.md#what-has-been-tested).
 
+## Unreleased
+
+### Added
+
+- Compute shaders come back from Metal code too: structured, raw and typed buffers, counters, group memory, atomics,
+  barriers, inline samplers and constant tables. The 21 test kernels were compiled for Metal, recovered, and compared with
+  their originals on Vulkan and OpenGL. All but one give the same bytes; in that one Unity's own Metal code shifts a signed
+  number as if it had no sign, and the recovered kernel does the same. Nothing was run on a Mac.
+
 ## 0.3.1 - 2026-12-26
 
 ### Fixed

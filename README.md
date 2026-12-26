@@ -75,7 +75,7 @@ The [detailed list](docs/recovery.md) says how each part is done.
 | **Scenes and prefabs** | Scenes, prefabs, prefabs inside prefabs, variants | Which prefab a variant was made from is judged, not read. Added and removed objects and components are kept from Unity 2022.2 on |
 | **Meshes and textures** | The shipped bytes, not compressed a second time. Objects merged by static batching get a mesh again | Where the game no longer ships the original mesh, it is cut out of the merged one |
 | **Sprite atlases** | Settings, list of packed sprites, a source texture for each, their normal maps and masks | Sprites packed turned by 90 degrees or scaled down are reported instead. Alpha kept in a second texture is only tried on invented data |
-| **Shaders** | HLSL inside ShaderLab files, from Direct3D 11, Direct3D 12 with shader model 6 (DXIL), Vulkan, Metal, OpenGL or OpenGL ES | No compute shaders or tessellation from Metal. Direct3D needs `d3dasm`, shader model 6 `dxil-spirv`; the downloads bring both. See [Not there yet](#not-there-yet) |
+| **Shaders** | HLSL inside ShaderLab files, from Direct3D 11, Direct3D 12 with shader model 6 (DXIL), Vulkan, Metal, OpenGL or OpenGL ES | No tessellation from Metal. Direct3D needs `d3dasm`, shader model 6 `dxil-spirv`; the downloads bring both. See [Not there yet](#not-there-yet) |
 | **Code** | The game's own code as C# source, compiled as a check; third-party code stays as DLLs unless you ask for source; Unity packages go into `Packages/manifest.json` | An assembly that fails stays a DLL, with its source beside it for reading |
 | **Animation** | Clips with the exact shipped keys, controllers with layers, masks, blend trees | |
 | **Sound** | Vorbis back into `.ogg` without encoding again; audio mixers | Needs `ffmpeg` |
@@ -200,7 +200,8 @@ Work in progress. This list is meant to be complete; the [issues](https://github
   - from Direct3D 12 with shader model 6 (`use_dxc`, DXIL): ray tracing and ray queries, mesh shaders, arrays of textures or
     buffers and the descriptor heap, register spaces, 16 and 64 bit values in buffers, prefix operations over chosen lanes,
     sampler feedback, and gradients in a compute program. Programs compiled to DXBC, Unity's default, are read like Direct3D 11
-  - from Metal: compute shaders and tessellation
+  - from Metal: tessellation, and compute shaders that write a typed buffer with several values in each element
+    (`RWBuffer<float4>`), because Unity's Metal code keeps only the last value
 - **Shaders that can draw differently.** On the graphics API they come from, recovered shaders drew the same as their originals
   in nearly every test. On another one there are limits:
   - ***Wrong without a note:*** compiled code does not say that `#if UNITY_UV_STARTS_AT_TOP` was in the source, so an effect
@@ -218,7 +219,7 @@ Work in progress. This list is meant to be complete; the [issues](https://github
   - *How it was tested:* recovered shaders were drawn beside their originals on Vulkan and OpenGL, with small test shaders on
     one NVIDIA card. Those from Direct3D 11 were also drawn on Direct3D 11 and 12, but only
     with Microsoft's software renderer ([results](#what-has-been-tested)). No DXIL shader was drawn on Direct3D 12, and
-    nothing on Metal or OpenGL ES
+    nothing was run on Metal or OpenGL ES: what comes from Metal code was compared on Vulkan and OpenGL
 
 ## How it works
 

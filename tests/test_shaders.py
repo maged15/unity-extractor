@@ -843,6 +843,79 @@ class ReducedPrecision(unittest.TestCase):
             self.assertIn(line, declared)
 
 
+METAL_KERNEL = """head #include <metal_stdlib>
+#include <metal_texture>
+using namespace metal;
+struct Out_Type { uint value[2]; };
+struct App_Type { uint value[1]; };
+struct TGSM0_Type { uint value[1]; };
+%s
+kernel void computeMain(
+    device Out_Type *Out [[ buffer(0) ]],
+    device App_Type *App [[ buffer(1) ]],
+    device uint *Raw [[ buffer(2) ]],
+    const device uint *Small [[ buffer(3) ]],
+    device uint *Row [[ buffer(4) ]],
+    device atomic_uint* App_counter [[ buffer(5) ]],
+    uint3 mtl_ThreadID [[ thread_position_in_grid ]])
+{
+    constexpr sampler sampler_point_repeat(filter::nearest,address::repeat);
+    float u_xlat0;
+    uint u_xlatu1;
+    threadgroup TGSM0_Type TGSM0[64];
+%s
+    return;
+}
+"""
+
+
+class MetalKernels(unittest.TestCase):
+    def body(self, code, helpers=''):
+        return cross.Metal(METAL_KERNEL % (helpers, code), 'compute', (8, 4, 1)).finish()
+
+    def test_buffers_group_memory_and_the_entry(self):
+        text = self.body("""TGSM0[mtl_ThreadID.x].value[(0x0 >> 2)] = 0x3u;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_texture);
+            threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+            Raw[(u_xlatu1 >> 2) + 1] = Out[0x1].value[(0x4 >> 2) + 0];""")
+        for line in ('[numthreads(8, 4, 1)]', 'gl_GlobalInvocationID_in : SV_DispatchThreadID', 'groupshared uint TGSM0[64];', 'TGSM0[gl_GlobalInvocationID.x] = 0x3u;', 'RWStructuredBuffer<Out_Type> Out;',
+                     'RWByteAddressBuffer Raw;', 'GroupMemoryBarrierWithGroupSync();', 'DeviceMemoryBarrier();', 'AllMemoryBarrierWithGroupSync();', 'Raw.Store('):
+            self.assertIn(line, text)
+
+    def test_a_table_of_constants(self):
+        text = self.body('u_xlat0 = ImmCB_0[int(u_xlatu1)].y;', 'constant float4 ImmCB_0[2] =\n{\n\tfloat4(1.0,0.0,0.0,0.0),\n\tfloat4(0.0,1.0,0.0,0.0)\n};')
+        self.assertIn('static const float4 ImmCB_0[2] = {float4(1.0, 0.0, 0.0, 0.0), float4(0.0, 1.0, 0.0, 0.0)};', text)
+
+    def test_typed_buffers_are_told_from_raw_ones(self):
+        text = self.body("""u_xlat0 = as_type<float>(Small[(u_xlatu1)]);
+            Row[(u_xlatu1)] = as_type<uint>(float(u_xlat0));
+            Row[(u_xlatu1)] = as_type<uint>(float(u_xlat0));""")
+        for line in ('Buffer<float> Small;', 'RWBuffer<float> Row;', 'Row[u_xlatu1] = asfloat('):
+            self.assertIn(line, text)
+        self.assertEqual(text.count('Row[u_xlatu1] ='), 1)                    # Unity writes the same value once for each part
+        with self.assertRaisesRegex(cross.Unsupported, 'more than one value'):
+            self.body('Row[(u_xlatu1)] = as_type<uint>(u_xlat0); Row[(u_xlatu1)] = u_xlatu1;')
+
+    def test_counters_and_atomics(self):
+        text = self.body("""u_xlatu1 = atomic_fetch_add_explicit(App_counter, 1, memory_order::memory_order_relaxed);
+            u_xlatu1 = atomic_fetch_sub_explicit(App_counter, 1, memory_order::memory_order_relaxed) - 1;
+            atomic_fetch_min_explicit(reinterpret_cast<threadgroup atomic_int *>(&TGSM0[0x1].value[int(0x0) >> 2]), int(u_xlatu1), memory_order::memory_order_relaxed);
+            atomic_fetch_max_explicit(reinterpret_cast<device atomic_int *>(&Raw[0x4 >> 2]), int(u_xlatu1), memory_order::memory_order_relaxed);
+            atomic_fetch_max_explicit(reinterpret_cast<device atomic_uint *>(&Raw[0x8 >> 2]), u_xlatu1, memory_order::memory_order_relaxed);
+            {
+                uint compare_value = 0x0u;
+                atomic_compare_exchange_weak_explicit(reinterpret_cast<device atomic_uint *>(&Out[0x2].value[0x0 >> 2]), &compare_value, 0x9u, memory_order::memory_order_relaxed, memory_order::memory_order_relaxed);
+                u_xlatu1 = compare_value;
+            }""")
+        for line in ('App.IncrementCounter()', '(App.DecrementCounter() + 1u) - 1', 'groupshared int TGSM0[64];', 'InterlockedMin(TGSM0[1],', 'Raw.InterlockedMax(', 'InterlockedCompareExchange(Out[2]'):
+            self.assertIn(line, text)
+        self.assertRegex(text, r'InterlockedCompareExchange\([^;]*, compare_value, 0x9u, atomic_(\d+)\);\s*compare_value = atomic_\1;')
+        call = 'atomic_fetch_min_explicit(reinterpret_cast<device atomic_%s *>(&Out[0x1].value[0x0 >> 2]), %s, memory_order::memory_order_relaxed);'
+        with self.assertRaisesRegex(cross.Unsupported, 'signed and unsigned'):  # one declaration cannot serve both
+            self.body(call % ('int', 'int(u_xlatu1)') + call % ('uint', 'u_xlatu1'))
+
+
 # a loop counter and a bit pattern in float registers, as HLSLcc writes them; `.x` of one holds a float
 BITS = '''#ifdef FRAGMENT
 #version 310 es

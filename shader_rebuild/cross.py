@@ -26,6 +26,7 @@ BITS = {'floatBitsToInt': ('asint', 'int'), 'floatBitsToUint': ('asuint', 'uint'
 HELPERS = {
     'gl_insert': 'uint gl_insert(uint base, uint v, int at, int n) { uint m = n >= 32 ? 0xffffffffu : ((1u << n) - 1u) << at; return n == 0 ? base : (base & ~m) | ((v << at) & m); }\nint gl_insert(int base, int v, int at, int n) { return asint(gl_insert(asuint(base), asuint(v), at, n)); }',
     'gl_extract': 'uint gl_extract(uint v, int at, int n) { return n == 0 ? 0u : (v << (32 - n - at)) >> (32 - n); }\nint gl_extract(int v, int at, int n) { return n == 0 ? 0 : (v << (32 - n - at)) >> (32 - n); }',
+    'gl_field': 'uint gl_field(uint w, uint o, uint v) { w &= 31u; o &= 31u; return w == 0u ? 0u : w + o < 32u ? (v << (32u - w - o)) >> (32u - w) : v >> o; }\nint gl_field(uint w, uint o, int v) { w &= 31u; o &= 31u; return w == 0u ? 0 : w + o < 32u ? (v << (32u - w - o)) >> (32u - w) : v >> o; }',
     'gl_pack_half': 'uint gl_pack_half(float2 v) { return f32tof16(v.x) | f32tof16(v.y) << 16; }',
     'gl_unpack_half': 'float2 gl_unpack_half(uint v) { return float2(f16tof32(v), f16tof32(v >> 16)); }',
     'gl_wide': 'uint64_t gl_long(double x) { uint l, h; asuint(x, l, h); return (uint64_t)h << 32 | l; }\ndouble gl_double(uint64_t x) { return asdouble((uint)x, (uint)(x >> 32)); }\ndouble gl_double(int64_t x) { return gl_double((uint64_t)x); }',
@@ -797,12 +798,15 @@ class Program:
             v = self.expression()
             if op == '=':
                 v = self.converted(v, e.t)
-            if e.special and e.special[0] == 'rawitem':
-                if op != '=':
-                    v = E(f'{e.text} {op[:-1]} {v.p}', e.t, False)
-                return f'{e.special[1]}.Store({e.special[2]}, {v.text})'
-            return f'{e.text} {op} {v.text}'
+            return self.assigned(e, op, v)
         return e.text
+
+    def assigned(self, e, op, v):
+        if e.special and e.special[0] == 'rawitem':
+            if op != '=':
+                v = E(f'{e.text} {op[:-1]} {v.p}', e.t, False)
+            return f'{e.special[1]}.Store({e.special[2]}, {v.text})'
+        return f'{e.text} {op} {v.text}'
 
     def converted(self, e, to):
         """Metal turns integers into floats by itself; said aloud, so that no one takes them for bits."""
@@ -1549,16 +1553,26 @@ class Metal(Writer):
     """One Metal program."""
 
     KNOWN = {'has_base_vertex_instance': 'false', 'has_lod_query': 'true'}                # Direct3D counts vertices and instances from zero
-    SYSTEM = {'position': 'gl_FragCoord', 'front_facing': 'gl_FrontFacing', 'vertex_id': 'gl_VertexID', 'instance_id': 'gl_InstanceID', 'primitive_id': 'gl_PrimitiveID', 'sample_id': 'gl_SampleID'}
+    SYSTEM = {'position': 'gl_FragCoord', 'front_facing': 'gl_FrontFacing', 'vertex_id': 'gl_VertexID', 'instance_id': 'gl_InstanceID', 'primitive_id': 'gl_PrimitiveID', 'sample_id': 'gl_SampleID',
+              'thread_position_in_grid': 'gl_GlobalInvocationID', 'thread_position_in_threadgroup': 'gl_LocalInvocationID', 'threadgroup_position_in_grid': 'gl_WorkGroupID', 'thread_index_in_threadgroup': 'gl_LocalInvocationIndex'}
+    ATOMIC = {'fetch_add': 'Add', 'fetch_and': 'And', 'fetch_or': 'Or', 'fetch_xor': 'Xor', 'fetch_min': 'Min', 'fetch_max': 'Max', 'exchange': 'Exchange', 'compare_exchange_weak': 'CompareExchange'}
 
-    def __init__(self, text, stage):
+    def __init__(self, text, stage, group=None):
+        """`group`: the size of a compute program's thread group, which Metal code does not say."""
         # a query newer Metal has, with a stand-in after it: `if(...) query; else #else stand-in; #endif`
         text = re.sub(r'#if __METAL_VERSION__ >= \d+\s*if\(has_lod_query\)\s*([^;]*;)\s*else\s*#else.*?#endif', r'\1', text, flags=re.S)
         if '[[patch(' in text.replace(' ', ''):
             raise Unsupported('tessellation programs (Metal code holds the vertex and hull programs together in a compute kernel)')
-        start = text.index('#include <metal_stdlib>')
-        super().__init__(text[start:text.rindex('}') + 1], stage)
-        self.private, self.shown = {}, set()
+        text = text[text.index('#include <metal_stdlib>'):text.rindex('}') + 1]
+        super().__init__(text, stage)
+        self.private, self.shown, self.group, self.written = {}, set(), group, None
+        # HLSL takes the sign of a minimum or maximum from the declaration, Metal from a cast in the call
+        by_sign = {k: {m[1] for m in re.finditer(rf'atomic_fetch_(?:min|max)_explicit\(\s*reinterpret_cast\s*<\s*\w+ atomic_{k}\s*\*\s*>\s*\(\s*&\s*(\w+)', text)} for k in ('int', 'uint')}
+        for by in by_sign.values():                                     # the methods of a raw buffer go by the value's type instead
+            by.difference_update(re.findall(r'device uint\s*\*\s*(\w+)', text))
+        if by_sign['int'] & by_sign['uint']:
+            raise Unsupported('a buffer with signed and unsigned minimum or maximum')
+        self.signed = by_sign['int']
         for k, v in self.KNOWN.items():
             self.scope[0][k] = E(v, num('bool'))
         self.how = {}
@@ -1638,6 +1652,8 @@ class Metal(Writer):
             elif any('no_perspective' in m for m in marks):
                 self.how[n] = 'noperspective'
             self.need(';')
+        if name.endswith('_Type') and name[:-5] in self.signed:
+            fields = {n: replace(f, base='int') if f.base == 'uint' else f for n, f in fields.items()}
         self.structs[name] = fields
 
     def global_or_function(self):
@@ -1650,6 +1666,17 @@ class Metal(Writer):
             t = self.type_of(self.next())
             self.next()
             return OpenGL.function(self, t, name)
+        if self.peek(k + 2) == '[' and self.type_of(self.peek(k)):       # a table: constant float4 ImmCB_0[4] = { .. };
+            self.at += k
+            t = self.type_of(self.next())
+            self.next()
+            t = replace(t, dims=self.dims())
+            self.need('=')
+            text = self.expression().text
+            self.need(';')
+            self.out(f'static const {t.text} {name}{"".join(f"[{d}]" for d in t.dims)} = {text};')
+            self.scope[0][name] = E(name, t)
+            return None
         while self.next() != ';':                                    # function constants
             if not self.peek():
                 raise Unsupported('constant')
@@ -1690,6 +1717,15 @@ class Metal(Writer):
             while self.peek() in SKIP or self.peek() == 'threadgroup':
                 words.append(self.next())
             word = self.next()
+            if word == 'atomic_uint':                                   # the hidden counter of a buffer
+                self.need('*')
+                name = self.next()
+                self.attributes()
+                self.take(',')
+                if not name.endswith('_counter'):
+                    raise Unsupported(f'parameter {name}')
+                self.scope[0][name] = E(name, T('counter', 1, (), 'counter'), True, ('counter', name[:-8]))
+                continue
             if word.startswith(('texture', 'depth')):
                 inside = self.template()
                 t = self.type_of(word)
@@ -1734,10 +1770,18 @@ class Metal(Writer):
             self.scope[0][name] = E(n, f)
         elif ref == '*':
             rw = 'const' not in words and 'device' in words
-            if t.kind == 'struct':
+            if t.kind == 'struct' and self.one_word(t):
+                base = self.structs[t.base]['value'].base
+                self.resources[name] = Resource(name, 'buffer', f'{"RW" if rw else ""}StructuredBuffer<{base}> {name};', rw)
+                self.scope[0][name] = E(name, T(base, 1, (0,)), True, ('word',))
+            elif t.kind == 'struct':
                 self.shown.add(t.base)
                 self.resources[name] = Resource(name, 'buffer', f'{"RW" if rw else ""}StructuredBuffer<{t.base}> {name};', rw)
                 self.scope[0][name] = E(name, T(t.base, 1, (0,), 'struct'))
+            elif self.stage == 'compute' and self.typed(name):
+                base = self.typed(name)
+                self.resources[name] = Resource(name, 'typed', f'{"RW" if rw else ""}Buffer<{base}> {name};', rw)
+                self.scope[0][name] = E(name, T('uint', 1, (0,)), True, ('typed', base))
             else:
                 self.resources[name] = Resource(name, 'raw', f'{"RW" if rw else ""}ByteAddressBuffer {name};', rw)
                 self.scope[0][name] = E(name, T('uint', 1, (0,)), True, ('raw',))
@@ -1759,7 +1803,145 @@ class Metal(Writer):
         else:
             raise Unsupported(f'parameter {name}')
 
+    def typed(self, name):
+        """The element type of a `Buffer<float>` or `RWBuffer<uint>`, '' for a raw buffer. Both are an array of words in Metal code,
+        but a raw buffer is indexed by its bytes: `[(at >> 2)]`."""
+        seen = set()
+        for k in range(self.at, len(self.tok) - 1):
+            if self.tok[k] != name or self.tok[k + 1] != '[':
+                continue
+            depth, end = 0, k + 1
+            while True:
+                depth += (self.tok[end] == '[') - (self.tok[end] == ']')
+                if not depth:
+                    break
+                end += 1
+            if '>>' in self.tok[k:end]:
+                return ''
+            before, after = self.tok[k - 5:k], self.tok[end + 1:end + 6]
+            seen.add('float' if before == ['as_type', '<', 'float', '>', '('] or after == ['=', 'as_type', '<', 'uint', '>'] else 'uint')
+        return 'uint' if len(seen) != 1 else seen.pop()
+
+    def one_word(self, t):
+        """Whether elements of this type are one number. They are declared as that: Unity's compiler for OpenGL loses the sign
+        of a minimum or maximum inside a struct."""
+        fields = self.structs[t.base]
+        return self.stage == 'compute' and list(fields) == ['value'] and fields['value'].dims == (1,)
+
+    def member(self, e, name):
+        if e.special and e.special[0] == 'worditem' and name == 'value':
+            self.need('[')                                          # `buffer[i].value[(0x0 >> 2)]`: there is no other
+            self.expression()
+            self.need(']')
+            return E(e.text, e.t)
+        return super().member(e, name)
+
+    def index(self, e, i):
+        if e.special and e.special[0] == 'word':
+            return E(f'{e.text}[{i.text}]', num(e.t.base), True, ('worditem',))
+        if e.special and e.special[0] == 'typed':
+            text = f'{e.text}[{i.text}]'
+            return E(f'asuint({text})' if e.special[1] == 'float' else text, num('uint'), True, ('typeditem', text, e.special[1]))
+        return super().index(e, i)
+
+    def unary(self):
+        self.take('&')                                              # `&compare_value`, the only address outside a cast
+        return super().unary()
+
+    def primary(self):
+        if self.peek() != 'reinterpret_cast':
+            return super().primary()
+        self.next()                                                 # reinterpret_cast<device atomic_uint *>(&buffer[..])
+        inside = self.template()
+        if len(inside) != 3 or inside[1] not in ('atomic_uint', 'atomic_int') or inside[2] != '*':
+            raise Unsupported('cast of a pointer')
+        self.need('(')
+        self.need('&')
+        e = self.expression()
+        self.need(')')
+        return replace(e, t=num(inside[1][7:]))
+
+    def assignment(self):
+        k = self.at
+        text = super().assignment()
+        item = self.item_written
+        self.item_written = None
+        if item:                                                    # Unity writes four values to one place, whatever the element holds
+            if self.written and item[0] == self.written[0]:
+                if text != self.written[1]:
+                    raise Unsupported('a typed buffer with more than one value in each element (Metal code keeps only the last)')
+                return ''
+            self.written = item[0], text
+        elif self.at > k:
+            self.written = None
+        return text
+
+    item_written = None
+
+    def assigned(self, e, op, v):
+        if e.special and e.special[0] == 'typeditem':
+            if op != '=':
+                raise Unsupported(f'{op} on a typed buffer')
+            self.item_written = e.special[1:]
+            return f'{e.special[1]} = {f"asfloat({v.text})" if e.special[2] == "float" else v.text}'
+        return super().assigned(e, op, v)
+
+    def simple(self, end):
+        if self.peek() == 'threadgroup':                            # shared by the group: HLSL declares it outside
+            self.next()
+            t = self.type_of(self.next())
+            name = self.next()
+            t = replace(t, dims=self.dims())
+            if name in self.signed and t.base == 'uint':
+                t = replace(t, base='int')
+            word = t.kind == 'struct' and self.one_word(t)
+            if word:
+                t = T(self.structs[t.base]['value'].base, 1, t.dims)
+            self.shown |= {t.base} if t.kind == 'struct' else set()
+            self.resources[name] = Resource(name, 'shared', f'groupshared {t.text} {name}{"".join(f"[{d}]" for d in t.dims)};')
+            self.scope[-1][name] = E(name, t, True, ('word',) if word else ())
+            return ''
+        if self.peek() == 'constexpr' and self.peek(1) == 'sampler':     # an inline sampler: Unity makes it again from its name
+            self.at += 2
+            name = self.next()
+            self.skip_group('(', ')')
+            self.scope[-1][name] = E(name, T('SamplerState', 1, (), 'sampler'))
+            return ''
+        return super().simple(end)
+
+    def atomic(self, what, a):
+        if a and a[0].t.kind == 'counter':
+            if what not in ('fetch_add', 'fetch_sub') or a[1].text not in ('1', '0x1', '1u', '0x1u'):
+                raise Unsupported(f'{what} on a counter')
+            buffer = a[0].special[1]                                # Direct3D gives the count after taking one off, Metal the one before
+            return E(f'{buffer}.IncrementCounter()', num('uint')) if what == 'fetch_add' else E(f'{buffer}.DecrementCounter() + 1u', num('uint'), False)
+        if what not in self.ATOMIC:
+            raise Unsupported(f'atomic {what}')
+        at, rest = a[0], [x for x in a[1:] if not x.text.startswith('memory_order')]
+        rest = [x if x.t.base == at.t.base else E(f'as{at.t.base}({x.text})', at.t) for x in rest]
+        self.temps = getattr(self, 'temps', 0) + 1
+        old = f'atomic_{self.temps}'
+        args = ', '.join(x.text for x in rest)
+        target = f'{at.special[1]}.Interlocked{self.ATOMIC[what]}({at.special[2]}' if at.special and at.special[0] == 'rawitem' else f'Interlocked{self.ATOMIC[what]}({at.special[1] if at.special and at.special[0] == "typeditem" else at.text}'
+        kept = 'uint' if at.special and at.special[0] == 'rawitem' or at.special and at.special[0] == 'typeditem' else at.t.base
+        self.out(f'{kept} {old}; {target}, {args}, {old});')
+        if what == 'compare_exchange_weak':
+            self.out(f'{a[1].text} = {old};')                       # what was there goes into the variable with the expected value
+        return E(old, num(kept))
+
     def dialect_call(self, name, a):
+        m = re.fullmatch(r'atomic_(\w+)_explicit', name)
+        if m:
+            return self.atomic(m[1], a)
+        if name in ('threadgroup_barrier', 'simdgroup_barrier'):     # Unity writes the second for a barrier that does not wait
+            flags = set(re.findall(r'mem_flags::mem_(\w+)', a[0].text))
+            what = 'All' if flags > {'threadgroup'} else 'Group' if flags == {'threadgroup'} else 'Device'
+            return E(f'{what}MemoryBarrier{"WithGroupSync" if name[0] == "t" else ""}()', T('void', 1, (), 'void'))
+        if name in ('bitFieldExtractU', 'bitFieldExtractI'):        # (width, offset, value)
+            self.helpers.add('gl_field')
+            n = max(x.t.n for x in a)
+            one = lambda k: 'gl_field(' + ', '.join(f'{x.p}.{AXES[k]}' if x.t.n > 1 else x.text for x in a) + ')'
+            return E(one(0) if n == 1 else f'{num(a[2].t.base, n).text}({", ".join(map(one, range(n)))})', num(a[2].t.base, n))
         if name == 'discard_fragment':
             return E('discard', T('void', 1, (), 'void'))
         if name == 'firstBit_hi' or name == 'clz':

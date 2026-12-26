@@ -3,7 +3,7 @@
 
 A compute shader kept as a native .asset holds only compiled code, which a Unity build discards and
 recompiles from (absent) source, emitting empty kernels. Here each shipped kernel variant is turned
-back into HLSL (DXBC by d3dasm, SPIR-V and GLSL by spirv.py and cross.py), named from the shader's own
+back into HLSL (DXBC by d3dasm, SPIR-V, GLSL and Metal by spirv.py and cross.py), named from the shader's own
 reflection data (constant-buffer fields, textures, samplers, SRV and UAV buffers with bind points),
 and written to `<name>_kernels/`. The .compute declares each kernel with a per-kernel define and the
 kernels' keywords, and selects the recovered code for every shipped (kernel, keywords) variant.
@@ -25,8 +25,8 @@ import rebuild  # noqa: E402
 import spirv  # noqa: E402
 import unity_shader as us  # noqa: E402
 
-# Unity's renderer numbers, best source first: Direct3D 11 and 12 (DXBC), Vulkan, OpenGL, OpenGL ES 3
-RENDERERS = {2: 'DXBC', 18: 'DXBC', 21: 'SPIR-V', 17: 'GLSL', 11: 'GLSL'}
+# Unity's renderer numbers, best source first: Direct3D 11 and 12 (DXBC), Vulkan, OpenGL, Metal, OpenGL ES 3
+RENDERERS = {2: 'DXBC', 18: 'DXBC', 21: 'SPIR-V', 17: 'GLSL', 16: 'Metal', 11: 'GLSL'}
 UNSET = 0xffffffff
 
 
@@ -70,6 +70,11 @@ def translate(variant: dict, unique: dict, language: str, widened: list) -> str:
         program = spirv.Vulkan(words, spirv.Names(params))
         widened.append(program.widened)
         return program.finish()
+    if language == 'Metal':
+        text = bytes(unique['code']).decode('latin1')
+        if '#include <metal_stdlib>' not in text:
+            raise rebuild.RebuildError('Metal code without its text')
+        return cross.Metal(text, 'compute', tuple(unique['threadGroupSize'])).finish()
     program = cross.opengl(bytes(unique['code']).split(b'\0')[0].decode('latin1'))['compute']
     text = program.finish()
     # OpenGL joins texture and sampler: a texture read through several samplers has a joined name for each.
