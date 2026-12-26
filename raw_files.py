@@ -140,24 +140,24 @@ def bank(data):
 
 
 def ima(data, ch, samples):
-    """FMOD's IMA ADPCM: per block and channel 4 header bytes, then 4-byte groups by turns, 64 samples in all."""
-    out = [[] for _ in range(ch)]
-    for at in range(0, len(data) - 36 * ch + 1, 36 * ch):
-        for c in range(ch):
-            v, i = struct.unpack_from('<hB', data, at + 4 * c)
-            i = min(i, 88)
-            mine = [v]
-            for g in range(8):
-                for x in data[at + 4 * ch + (g * ch + c) * 4:][:4]:
-                    for n in (x & 15, x >> 4):
-                        s = IMA_STEP[i]
-                        d = (s >> 3) + (s if n & 4 else 0) + (s >> 1 if n & 2 else 0) + (s >> 2 if n & 1 else 0)
-                        v = max(-32768, min(32767, v - d if n & 8 else v + d))
-                        i = max(0, min(88, i + IMA_INDEX[n & 7]))
-                        mine.append(v)
-            out[c] += mine[:64]
-    n = min(samples, len(out[0]))
-    return struct.pack(f'<{n * ch}h', *(out[c][k] for k in range(n) for c in range(ch)))
+    """FMOD's IMA ADPCM: per block and channel 4 header bytes, then 4-byte groups by turns, 64 samples in all. No block needs
+    another one, so all of them are decoded side by side, one sample after the other."""
+    from static_meshes import np
+    n = len(data) // (36 * ch)
+    raw = np.frombuffer(data, 'u1', 36 * ch * n).reshape(n, 9, ch, 4)
+    v = raw[:, 0, :, :2].copy().view('<i2')[..., 0].astype('i4')
+    i = np.minimum(raw[:, 0, :, 2], 88).astype('i4')
+    codes = raw[:, 1:].transpose(0, 2, 1, 3).reshape(n, ch, 32).astype('i4')
+    steps, moves, out = np.array(IMA_STEP, 'i4'), np.array(IMA_INDEX, 'i4'), np.empty((n, 64, ch), '<i2')
+    out[:, 0] = v
+    for k in range(63):
+        x = codes[..., k >> 1] >> 4 * (k & 1) & 15
+        s = steps[i]
+        d = (s >> 3) + (x >> 2 & 1) * s + (x >> 1 & 1) * (s >> 1) + (x & 1) * (s >> 2)
+        v = np.clip(np.where(x & 8, v - d, v + d), -32768, 32767)
+        i = np.clip(i + moves[x & 7], 0, 88)
+        out[:, k + 1] = v
+    return out.reshape(-1, ch)[:samples].tobytes()
 
 
 def wav(data):

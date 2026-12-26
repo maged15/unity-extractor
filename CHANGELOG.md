@@ -15,6 +15,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   test game's macOS build was recovered, opened in Unity and built for macOS again, with the same plugins and only the usual
   differences.
 
+### Changed
+
+- Sounds compressed as ADPCM are decoded about 40 times faster, to the same bytes.
+
 ### Fixed
 
 - Compute shaders from Direct3D 11 code: a signed minimum or maximum in a buffer of single numbers counted without its sign when
@@ -30,6 +34,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 - Paths that a game's data records could lead out of the new project, and on Windows an archive's could too: a prepared "game"
   could write anywhere. They stay inside now. Two scenes from outside `Assets` with one name no longer overwrite each other.
 - After a run that was stopped, or refused for a wrong scene number, the same folder was called "not empty".
+- Windows: the unpacked copy of a game that ships in one archive stayed in the project's `.unity-extractor` folder, because its
+  files were still open when it was to be deleted.
 - Assets named like a Windows device (`aux`, `con`, `nul`) get an underscore; Windows cannot write such files.
 - Windows: updating a project of another tool looked for its files under paths written with `\`, which it does not have; folders
   and streaming files got other GUIDs than on Linux and macOS; run from source, a shader with a name outside the Windows code
