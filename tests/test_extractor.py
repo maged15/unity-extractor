@@ -164,6 +164,37 @@ class Sound(unittest.TestCase):
         self.assertTrue(all(0 <= q <= 1 and re.fullmatch(r'\d+/[12]/[0-9a-f]{8}', k) for k, q in raw_files.QUALITY.items()))
 
 
+class Adpcm(unittest.TestCase):
+    def one_by_one(self, data, ch, samples):
+        """The decoder as it is written down: one value after the other."""
+        out = [[] for _ in range(ch)]
+        for at in range(0, len(data) - 36 * ch + 1, 36 * ch):
+            for c in range(ch):
+                v, i = struct.unpack_from('<hB', data, at + 4 * c)
+                i, mine = min(i, 88), [v]
+                for g in range(8):
+                    for x in data[at + 4 * ch + (g * ch + c) * 4:][:4]:
+                        for n in (x & 15, x >> 4):
+                            s = raw_files.IMA_STEP[i]
+                            d = (s >> 3) + (s if n & 4 else 0) + (s >> 1 if n & 2 else 0) + (s >> 2 if n & 1 else 0)
+                            v = max(-32768, min(32767, v - d if n & 8 else v + d))
+                            i = max(0, min(88, i + raw_files.IMA_INDEX[n & 7]))
+                            mine.append(v)
+                out[c] += mine[:64]
+        n = min(samples, len(out[0]))
+        return struct.pack(f'<{n * ch}h', *(out[c][k] for k in range(n) for c in range(ch)))
+
+    def test_all_blocks_at_once_give_the_same_as_one_by_one(self):
+        rnd = random.Random(7)
+        for ch in 1, 2, 6:
+            for blocks, more in (0, 5), (1, 0), (40, 36 * ch - 1):
+                data = rnd.randbytes(36 * ch * blocks + more)
+                for samples in 0, 1, 64 * blocks - 3, 64 * blocks + 9:
+                    self.assertEqual(raw_files.ima(data, ch, max(samples, 0)), self.one_by_one(data, ch, max(samples, 0)), (ch, blocks, samples))
+        loud = struct.pack('<hBx', 32767, 88) + b'\x77\x77\xff\xff' * 8                  # against both limits
+        self.assertEqual(raw_files.ima(loud, 1, 64), self.one_by_one(loud, 1, 64))
+
+
 class Files(unittest.TestCase):
     def test_binary_assets_read_back(self):
         import UnityPy

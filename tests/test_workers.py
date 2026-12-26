@@ -31,36 +31,43 @@ class Fresh(unittest.TestCase):
             self.assertEqual(got['alone'].keys(), got['fresh'].keys())
             self.assertEqual([k for k in got['alone'] if got['alone'][k] != got['fresh'][k]], [])
 
-    @unittest.skipIf(os.name == 'nt', 'os.kill is another thing there')
     def test_an_asset_that_ends_its_process_costs_only_itself(self):
-        """Without this the recovery waited for ever for what the ended process was to write."""
+        """Without this the recovery waited for ever for what the ended process was to write. Fresh workers import the script below
+        and so end as well; they are asked for where a small game is otherwise done by the first process alone."""
         sys.path[:0] = [str(HERE), str(SMOKE.parent)]
         import smoke
         run = """if 1:
             import os, signal, sys
-            sys.path[:0] = [sys.argv.pop(1)]
+            sys.path[:0] = [os.environ['UNITY_EXTRACTOR_HERE']]
             import recover
             plain = recover.Recover.write_file
             def write_file(self, f):
                 if f.rel.endswith('/Text 3.txt'):
+                    if os.name == 'nt':
+                        os._exit(7)
                     os.kill(os.getpid(), signal.SIGKILL)        # as Linux does when the memory runs out
                 return plain(self, f)
             recover.Recover.write_file = write_file
-            recover.main()
+            if __name__ == '__main__':
+                recover.main()
         """
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
             smoke.small_game(t / 'game')
             smoke.serialized(t / 'game/Probe_Data/sharedassets0.assets', [(i, 49, {'m_Name': f'Text {i}', 'm_Script': f'number {i}'}) for i in range(1, 7)])
-            r = subprocess.run([sys.executable, '-c', run, str(HERE), str(t / 'game'), str(t / 'out'), '--jobs', '2'],
-                               capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=120, env={**os.environ, 'UNITY_EXTRACTOR_WORKERS': ''})
-            self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
-            self.assertEqual(sorted(p.name for p in (t / 'out/Assets/TextAsset').glob('Text *.txt')), [f'Text {i}.txt' for i in (1, 2, 4, 5, 6)])
-            self.assertTrue((t / 'out/Assets/Scenes/Main.unity').is_file())
-            report = json.loads((t / 'out/recovery-report.json').read_text(encoding='utf-8'))
-            self.assertEqual(list(report['problems']), ['asset not written'])
-            (line,) = report['problems']['asset not written']
-            self.assertTrue(line.startswith('Assets/TextAsset/Text 3.txt: the system ended its process'), line)
+            (t / 'run.py').write_text(run, encoding='utf-8')
+            for kind in ('', 'spawn') if processes.forks() else ('spawn',):
+                with self.subTest(kind or 'fork'):
+                    out = t / f'out-{kind}'
+                    r = subprocess.run([sys.executable, str(t / 'run.py'), str(t / 'game'), str(out), '--jobs', '2'], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=120,
+                                       env={**os.environ, 'UNITY_EXTRACTOR_WORKERS': kind, 'UNITY_EXTRACTOR_HERE': str(HERE)})
+                    self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
+                    self.assertEqual(sorted(p.name for p in (out / 'Assets/TextAsset').glob('Text *.txt')), [f'Text {i}.txt' for i in (1, 2, 4, 5, 6)])
+                    self.assertTrue((out / 'Assets/Scenes/Main.unity').is_file())
+                    report = json.loads((out / 'recovery-report.json').read_text(encoding='utf-8'))
+                    self.assertEqual(list(report['problems']), ['asset not written'])
+                    (line,) = report['problems']['asset not written']
+                    self.assertTrue(line.startswith('Assets/TextAsset/Text 3.txt: ' + ('its process ended with code 7' if os.name == 'nt' else 'the system ended its process')), line)
 
 
 # ---- work for the processes of the tests: a fresh one imports it from here

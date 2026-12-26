@@ -32,6 +32,11 @@ def take():
     return out
 
 
+def forget():
+    """Lets go of the files that were looked at."""
+    _around.clear()
+
+
 def add(notes):
     for key, line in notes:
         if key not in bad:

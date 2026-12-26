@@ -79,7 +79,7 @@ class Recover:
         if unpack.in_use(self.out):
             raise SystemExit(f'{self.out} is not empty')
         self.step(0.0, 'Opening the game')
-        atexit.register(lambda pid=os.getpid(): os.getpid() == pid and shutil.rmtree(temporary, True))
+        atexit.register(self.tidy, temporary, os.getpid())
         self.game = unpack.loose(self.shipped, temporary)
         self.data = cpd.data_dir(self.game)
         self.name = unpack.game_name(self.data)
@@ -101,6 +101,16 @@ class Recover:
         self.names = ef.PathNames()
         self.skip_plugins = {x.strip().lower() for x in (a.skip_plugins or '').split(',') if x.strip()}
         self.ready()
+
+    def tidy(self, temporary, pid):
+        """At the end of the run the unpacked game goes. Windows deletes no file that is still mapped, so what was read from it goes first."""
+        if os.getpid() == pid and temporary.exists():
+            sys.last_exc = sys.last_value = sys.last_traceback = None            # an error that ended the run holds on to all it went through
+            vars(self).clear()
+            broken.forget()
+            gc.unfreeze()
+            gc.collect()
+            shutil.rmtree(temporary, True)
 
     def open(self):
         """Opens the game: here, and in every worker that does not share this process's memory."""

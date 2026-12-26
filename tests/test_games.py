@@ -1,5 +1,5 @@
 """Whole runs on small games made up on the spot, with the commands a user types. No Unity and no game is needed."""
-import json, os, subprocess, sys, tempfile, unittest
+import gc, json, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
@@ -131,6 +131,7 @@ class Games(unittest.TestCase):
     def test_a_scene_outside_the_project_is_refused(self):
         import update
         data = self.game('game', {'../../Main.unity': scene('One', 1.5)})
+        self.addCleanup(gc.collect)                                                         # Windows deletes no file that is still mapped
         with self.assertRaisesRegex(SystemExit, 'leads out of the project'):
             update.scenes(data.parent)
 
