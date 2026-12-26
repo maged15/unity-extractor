@@ -181,16 +181,15 @@ class Recover:
                 if t and t[1] is not None and (t[1].name, t[2]) not in self.given:
                     self.given[(t[1].name, t[2])] = f'Assets/Resources/{path}'
                     self.bare.add((t[1].name, t[2]))
-        self.catalog = []
-        for f in sorted((self.data / 'StreamingAssets').rglob('catalog*.json')) if (self.data / 'StreamingAssets').exists() else ():
+        self.catalog, read = [], set()
+        for f in [f for name in ('catalog*.json', 'catalog*.bin', 'catalog.bundle') for f in sorted((self.data / 'StreamingAssets').rglob(name))]:
+            if f.with_suffix('') in read:                                          # one catalog in two forms
+                continue
             try:
                 self.catalog += catalog.decode(f)
+                read.add(f.with_suffix(''))
             except Exception as e:  # noqa: BLE001
-                self.notes['addressables catalog not readable'].append(f'{f.name}: {type(e).__name__} {e}')
-        if not self.catalog:
-            for f in sorted((self.data / 'StreamingAssets').rglob('catalog*.bin')):
-                self.notes['addressables catalog not readable'].append(f'{f.name}: it is in the binary form of newer Addressables versions, which this tool does not know yet. '
-                                                                       'Its assets come back from their bundles, but their addresses, labels and original GUIDs are lost')
+                self.notes['addressables catalog not readable'].append(f'{f.name}: {type(e).__name__} {e}. Its assets come back from their bundles, but their addresses, labels and original GUIDs are lost')
         for rel, why in side.bundles_left:
             self.notes['asset bundle not read'].append(f'{rel}: {why}')
         for rel in side.own_bundles:

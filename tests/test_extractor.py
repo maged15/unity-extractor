@@ -6,8 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
-import animation_clips, animation_names, audio_clips, avatar_masks, binary_writer, catalog, controllers, project_files, raw_files, three_way, unity_fileid, words  # noqa: E401,E402
+sys.path[:0] = [str(ROOT), str(ROOT / 'tests')]
+import animation_clips, animation_names, audio_clips, avatar_masks, binary_writer, catalog, catalogs, controllers, project_files, raw_files, three_way, unity_fileid, words  # noqa: E401,E402
 import editor_forms as ef, unity_text as ut  # noqa: E401,E402
 
 crc = lambda s: zlib.crc32(s.encode())
@@ -225,6 +225,30 @@ class Files(unittest.TestCase):
             for bundle in 'x/units_assets_all.bundle', 'x\\units_assets_all.bundle', 'units_assets_all.bundle':        # the last in no folder
                 p.write_text(json.dumps({**d, 'm_InternalIds': ['Assets/Tank.prefab', bundle]}))
                 self.assertEqual(catalog.decode(p), [{'internal': 'Assets/Tank.prefab', 'address': 'tank', 'bundle': 'units_assets_all.bundle', 'group': 'units', 'guid': 'a' * 32, 'labels': ['units']}])
+
+    def test_a_binary_catalog_says_the_same_as_a_json_one(self):
+        pack = ('{Addressables.RuntimePath}\\StandaloneWindows64\\units_assets_all_' + 'c' * 32 + '.bundle', catalogs.BUNDLE, 'units.bundle', None)
+        shared = ('aa/shared.bundle', catalogs.BUNDLE, 'shared.bundle', None)
+        tank, wood = ('Assets/Units/Heavy/Tank.prefab', catalogs.ASSET, 'Units/Heavy/Tank', 77), ('Assets/Units/Bäume/Eiche.prefab', catalogs.ASSET, 'eiche', 'units.bundle')
+        keys = {'units.bundle': [pack], 'shared.bundle': [shared], 77: [pack, shared], 0: [shared], 'Units/Heavy/Tank': [tank], 'a' * 32: [tank], 'eiche': [wood], 'b' * 32: [wood], 'on-every_level.of,it': [tank, wood], '木': [wood]}
+        row = lambda internal, address, guid, *labels: {'internal': internal, 'address': address, 'bundle': f'units_assets_all_{"c" * 32}.bundle', 'group': 'units', 'guid': guid * 32, 'labels': list(labels)}
+        want = [row(tank[0], tank[2], 'a', 'on-every_level.of,it'), row(wood[0], 'eiche', 'b', 'on-every_level.of,it', '木')]
+        self.assertEqual(catalog.parse(catalogs.as_json(keys, ['Assets/Units', 'aa'])), want)
+        for version in (1, 2, 3):
+            data = catalogs.as_binary(keys, version)
+            self.assertEqual(catalog.parse(data), want, version)
+            self.assertNotIn(tank[0].encode(), data)                    # it is there in parts
+            self.assertRaises(Exception, catalog.parse, data[:len(data) // 2])
+        with self.assertRaisesRegex(ValueError, 'version 4 of the binary form'):
+            catalog.parse(data[:4] + struct.pack('<i', 4) + data[8:])
+
+    def test_a_binary_catalog_with_a_text_that_never_ends_is_refused(self):
+        data = bytearray(catalogs.as_binary({'x/y/z/longer/text/here': [('i', catalogs.ASSET, 'a', None)]}))
+        last = data.index(struct.pack('<I', 3) + b'x/y') + 4
+        link = data.index(struct.pack('<II', last, catalogs.NONE))
+        struct.pack_into('<I', data, link + 4, link)
+        with self.assertRaisesRegex(ValueError, 'no end'):
+            catalog.parse(bytes(data))
 
     def test_package_brings_what_an_asset_needs(self):
         with tempfile.TemporaryDirectory() as t:
