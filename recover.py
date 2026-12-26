@@ -17,7 +17,7 @@ import broken, catalog, project_files as pf, unity_text as ut, unpack  # noqa: E
 import editor_forms as ef  # noqa: E402
 import animation_names, binary_writer, game_settings, joining, mixers, outline, pipeline, raw_files, words, workers  # noqa: E402
 from merge_assets import inline  # noqa: E402
-from pairing import BUILTIN, IGNORED, Build, Hierarchy  # noqa: E402
+from pairing import BUILTIN, Build, Hierarchy  # noqa: E402
 import compare_player_data as cpd  # noqa: E402
 from version import VERSION  # noqa: E402
 

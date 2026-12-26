@@ -1,5 +1,5 @@
 """Assets Unity imports from a file format of their own: sound, fonts, text, video and shaders."""
-import collections, json, os, re, shutil, struct, subprocess, sys, zlib
+import collections, json, shutil, struct, subprocess, sys, zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -7,7 +7,6 @@ from UnityPy.helpers.ResourceReader import get_resource_data
 
 import audio_clips as ac
 import project_files as pf
-import unity_text as ut
 
 
 def resource(b, sf, tree):

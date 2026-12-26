@@ -1,5 +1,5 @@
 """Which helper of the Il2Cpp runtime is which: machine code made up byte by byte, no game needed."""
-import collections, struct, sys, unittest
+import struct, sys, unittest
 from types import SimpleNamespace
 from pathlib import Path
 

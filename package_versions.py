@@ -4,7 +4,7 @@
 Packages that ship inside newer editors (render pipelines since 2021.2) are not listed for those: the editor puts in its own.
 Usage: package_versions.py [<folder with saved answers>]     asks packages.unity.com, Unity's public package registry
 """
-import json, re, sys, urllib.request
+import json, re, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 

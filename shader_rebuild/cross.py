@@ -1460,7 +1460,8 @@ class OpenGL(Writer):
     def interface(self, name, place, lay):
         fields = self.structure(name)
         self.structs.pop(name)
-        inst = self.next() if self.peek() != ';' else ''
+        if self.peek() != ';':                                               # a name for the whole: its fields are asked for through it, and refused as unknown
+            self.next()
         self.need(';')
         if place == 'uniform':
             rows = []

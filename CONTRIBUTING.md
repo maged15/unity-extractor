@@ -43,7 +43,10 @@ The other programs that a recovery needs (.NET SDK or Unity, `ilspycmd`, `ffmpeg
     python -m unittest discover -s tests -v
 
 They need no Unity and no game. GitHub runs them on every push and pull request, on Linux, Windows and macOS, with Python 3.11
-and 3.13.
+and 3.13. It also looks for names that do not exist and things that nobody uses:
+
+    pip install ruff
+    ruff check .
 
 ### Il2Cpp behaviour test
 

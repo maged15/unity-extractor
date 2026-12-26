@@ -223,7 +223,7 @@ class Pass:
             return True
         source = self.copied(rhs, k)
         if not source:
-            return bool(re.fullmatch(rf'\w*DepthTexture\w*\.\w+\(.*\)(\.[xyzw]+)?', rhs))
+            return bool(re.fullmatch(r'\w*DepthTexture\w*\.\w+\(.*\)(\.[xyzw]+)?', rhs))
         return source in (('hlslcc_FragCoord', 'z'), ('gl_FragCoord', 'z')) or self.written(stage, i, *source, self.raw_depth)
 
     def follow(self, stage, start, name, c, clip):
@@ -399,7 +399,7 @@ def one_way(text):
     if taken and re.search(r'^void frag\(', text, re.M) and re.search(rf'\bv{taken[1]}\.\w*z', text):
         found.add('the fragment depth')
     made = re.search(r'\bfloat4 _o(\d+)\w* : SV_POSITION', text)
-    if re.search(rf'\bgl_Position\.z\w* = ' + (rf'|(?<![\w.])(_vertex\.)?o{made[1]}\.z\w* = ' if made else ''), text):
+    if re.search(r'\bgl_Position\.z\w* = ' + (rf'|(?<![\w.])(_vertex\.)?o{made[1]}\.z\w* = ' if made else ''), text):
         found.add('a position depth of its own')
     return found
 

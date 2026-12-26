@@ -39,7 +39,7 @@ def scene(r, i, keep=False):
                 unread.append(pid)
             elif v['m_StaticBatchInfo']['subMeshCount']:
                 todo.append((pid, v['m_GameObject']['m_PathID'], v['m_StaticBatchInfo'], v['m_StaticBatchRoot']['m_PathID']))
-    rows, stats, cache = [], collections.Counter(), {}
+    rows, cache = [], {}
     sc = sm.Scene(sf) if todo else None
     for pid, go, info, root in todo:
         mf, ptr = filters.get(go, (0, {'m_FileID': 0, 'm_PathID': 0}))
@@ -203,7 +203,7 @@ def local_mesh(tree, rep):
     for k, back in ((sm.NORMAL, m[:3, :3]), (sm.TANGENT, inv[:3, :3].T)):
         if k in attr and chans[k]['format'] in (0, 1):
             attr[k][:, :3] = unit(attr[k][:, :3].astype('f8') @ back)
-    out, at = bytearray(), 0
+    out = bytearray()
     for s in sorted(data.stride):
         out += bytes((-len(out)) % 16)
         rows = np.zeros((n, data.stride[s]), 'u1')

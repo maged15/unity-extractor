@@ -6,7 +6,7 @@ in as IL by `bodies`. The result opens in any .NET decompiler and is used exactl
 import collections, struct
 
 from interfaces import MEMBERS, PARENTS
-from program import Type, prim
+from program import Type
 
 CODE = {'void': 1, 'bool': 2, 'char': 3, 'sbyte': 4, 'byte': 5, 'short': 6, 'ushort': 7, 'int': 8, 'uint': 9, 'long': 10, 'ulong': 11, 'float': 12, 'double': 13, 'string': 14,
         'System.TypedReference': 0x16, 'System.IntPtr': 0x18, 'System.UIntPtr': 0x19, 'object': 0x1c}
@@ -717,7 +717,7 @@ class Assembly:
         out = bytearray()
         for t in sorted(TABLES, key=TABLES.get):
             shape = SHAPE[t]
-            code, get = '<', []
+            code = '<'
             for c in shape:
                 if c in ('H', 'I'):
                     code += c

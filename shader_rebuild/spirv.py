@@ -501,7 +501,6 @@ class Vulkan(Writer):
                 args.append(f'{"inout " if t.info.get("place") == 7 else ""}{t.text} {name}{"".join(f"[{d}]" for d in t.dims)}')
             elif op == 248:
                 now = self.blocks[a[0]] = []
-                first = a[0] if len(self.blocks) == 1 else first
             elif op != 56:
                 now.append((op, a))
         for body in self.blocks.values():
@@ -522,7 +521,7 @@ class Vulkan(Writer):
         name = 'gl_main' if main else f'fn{code[0][1][1]}'
         self.functions[code[0][1][1]] = (name, ret)
         self.depth = 1
-        self.flow(first, [])
+        self.flow(next(iter(self.blocks)), [])
         self.depth = 0
         lines = plain_loops('\n'.join(self.lines[head:])).split('\n')
         if main and self.stage == 'geometry' and self.turned:

@@ -10,7 +10,7 @@ import collections, pickle, re, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pairing import *  # noqa: E402,F403
+from pairing import IGNORED, Build, Hierarchy, Learner, nth, pt  # noqa: E402
 from binary_asset import BinaryAsset, is_binary  # noqa: E402
 
 YAML = {'.prefab', '.mat', '.asset', '.controller', '.overrideController', '.anim', '.mask', '.playable', '.physicMaterial',

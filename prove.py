@@ -5,7 +5,7 @@ Scene objects keep their shipped path id as file id, so each one can be checked 
 References are compared by local id inside the scene and only for presence outside it.
 Usage: prove.py <game dir> <reftypes.json> <ExportedProject> <level index:scene path>...
 """
-import collections, json, math, re, sys
+import collections, math, re, sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))

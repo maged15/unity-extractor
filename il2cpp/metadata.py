@@ -4,7 +4,7 @@ The tables changed with almost every Unity version, often without a new version 
 version: every layout that existed is tried, and the one whose records are consistent is used (each record carries a
 token of its own kind, and each table has to be a whole number of records long). A file that fits none is refused.
 """
-import functools, itertools, mmap, re, struct
+import functools, mmap, struct
 from pathlib import Path
 
 MAGIC = 0xFAB11BAF
@@ -236,14 +236,13 @@ class Library:
                 seen += 1
             root.setdefault(self.base + a, []).append((self.base + b, flags, after))
         rows = [(self.base + a, self.base + b) for a, b, _ in rows]
-        starts = {a: b for a, b in rows}
         owner = {}
         for first, ends in root.items():
             for b, flags, after in ends:
                 owner[b] = first
                 if flags & 3 and first not in self.handlers:                # what runs when an exception passes through: a handler and its table
                     self.handlers[first] = (self.base + struct.unpack_from('<I', r, after)[0], self.base + struct.unpack_from('<I', r, after + 4)[0])
-        self.pieces, run = {}, None
+        self.pieces = {}
         for a, b in sorted(rows):
             first = owner.get(b, a)
             mine = self.pieces.setdefault(first, [])

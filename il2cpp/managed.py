@@ -3,7 +3,7 @@
 Every assembly is written again as a .NET DLL: the types come from global-metadata.dat, the method bodies from the
 machine code. Methods that cannot be recovered throw a NotImplementedException that says why; none is guessed.
 """
-import collections, json, os, re, sys, time, traceback
+import collections, os, re, sys, time, traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))

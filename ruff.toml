@@ -1,0 +1,5 @@
+# `ruff check .` finds what is a mistake whatever the style: names that do not exist, imports and values nobody uses, broken syntax.
+target-version = "py311"
+
+[lint]
+select = ["E9", "F", "PLE"]

@@ -15,7 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pairing import *  # noqa: E402,F403
+from pairing import BUILTIN, IGNORED, OWN_MESH, PLACE, Build, Hierarchy, edit, game_settings, pair_objects, pt, settle, ut  # noqa: E402
 from link_assets import YAML  # noqa: E402
 from binary_asset import is_binary  # noqa: E402
 import broken, catalog, editor_forms as ef  # noqa: E401,E402

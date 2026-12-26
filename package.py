@@ -6,7 +6,7 @@
 Patterns are matched against project paths: "Assets/Units/**", "*.mat", "Assets/Prefab/T72.prefab". Everything the
 chosen assets refer to comes along, to any depth, unless --alone is given. Scripts from Unity packages cannot be part of
 a .unitypackage; the packages needed are listed instead."""
-import argparse, fnmatch, gzip, io, json, os, posixpath, re, sys, tarfile, time
+import argparse, fnmatch, gzip, io, json, os, posixpath, re, tarfile, time
 from pathlib import Path
 
 import project_files
