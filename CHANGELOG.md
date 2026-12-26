@@ -25,6 +25,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 
 ### Fixed
 
+- Shaders from Vulkan and OpenGL, found by running made-up programs and what came back of them side by side on a software GPU:
+  - Vulkan: a `continue` in a loop that counts on at its end did not skip the rest of the turn.
+  - Vulkan compiled by DXC (`#pragma use_dxc vulkan`): values handed from one block to the next were often wrong or read too
+    late, and every second loop was refused. The program flow is now written the way it already was for Direct3D 12.
+  - `sign(x)` came back as the bits of an integer (`1.4e-45` for `1`) where its register also holds integers.
+  - Comparisons with the result of `findMSB` and `findLSB` went wrong for negative numbers.
+  - Recovered code that does not compile: constant tables whose values share a register with integers, tables that are changed
+    later, `mod` of vectors, bits of a reduced precision (`mediump`) result, bit fields of a literal, `discard` at the end of a
+    `switch` case.
+  - Programs with an empty array, or a loop of a single block, were refused or never finished.
 - Compute shaders from Direct3D 11 code: a signed minimum or maximum in a buffer of single numbers counted without its sign when
   the recovered shader was run on OpenGL. Such buffers are now declared as plain numbers.
 - Compute shaders from OpenGL code: a texture read with an inline comparison sampler got a name of its own and stayed empty.

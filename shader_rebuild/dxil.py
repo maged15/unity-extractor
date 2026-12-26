@@ -261,6 +261,7 @@ class Dxil(Vulkan):
     """`params`: Unity's record of the program, whose names replace the registers."""
 
     turned = False                      # Direct3D: nothing is upside down
+    killed = ('discard;', 'return;')
     plain_samples = True                # only programs with gradients hold a lookup that wants them
 
     def __init__(self, container, params):
@@ -425,7 +426,7 @@ class Dxil(Vulkan):
 
     def module(self):
         self.made = {a[1]: (op, a[2:]) for op, a in self.code if op in (1, 124, 128, 130, 132, 194, 196, 197, 199, 245)}
-        self.bases, self.copies, self.kept = set(), {}, {}
+        self.bases, self.copies = set(), {}
         entry, inside = next(a[1] for op, a in self.code if op == 15), False
         self.halves = []
         for op, a in self.code:
@@ -458,212 +459,15 @@ class Dxil(Vulkan):
                 if leaf is not None:
                     self.bases.add(leaf)
 
-    def flow(self, at, around):
-        """Statements from block `at` on. `around`: ('loop', where it ends), ('next', its last part), ('again', its first block),
-        ('case', where the switch ends, ..), ('end', where the two ways of an `if` meet), innermost last."""
-        while True:
-            for k in range(len(around) - 1, -1, -1):
-                what, target, *flag = around[k]
-                if target != at:
-                    continue
-                if what in ('end', 'case'):
-                    if what == 'case':
-                        self.out('break;')
-                    return
-                if what in ('loop', 'again'):
-                    inner = next((x for x in reversed(around[k:]) if x[0] == 'case'), None)
-                    if inner:                                        # HLSL's `break` and `continue` in a switch are the switch's own
-                        inner[2][what] = True
-                        self.out(f'{inner[3]}{what} = true;')
-                        self.out('break;')
-                    else:
-                        self.out('break;' if what == 'loop' else 'continue;')
-                    return
-                if what == 'next':
-                    around = around[:k] + around[k + 1:]
-                    break
-            block = self.blocks[at]
-            self.fresh_block = {a[1] for op, a in block if op not in (62, 99, 246, 247, 249, 250, 251, 252, 253, 254, 255) and len(a) > 1}
-            merge = loop = None
-            if any(op == 246 for op, _ in block):
-                loop = next(a[:2] for op, a in block if op == 246)
-                self.out('[loop]')
-                self.out('while (true)')
-                self.out('{')
-                self.depth += 1
-                around = [*around, ('loop', loop[0]), ('again', at), ('next', loop[1])]
-            for op, a in block[:-1]:
-                if op == 247:
-                    merge = a[0]
-                elif op == 245:
-                    self.reads[a[1]] = {self.val[a[1]].text}
-                    if a[1] in self.bases:
-                        self.copy(a[1])
-                elif op != 246:
-                    self.instruction(op, a)
-            op, a = block[-1]
-            cond = self.use(a[0]) if op in (250, 251, 254) else None
-            self.settle()
-            follow = None
-            if op == 249:
-                self.edge(at, a[0])
-                follow = a[0]
-            elif op == 250:
-                self.two_ways(at, cond, a, around if merge is None else [*around, ('end', merge)])
-                follow = merge
-            elif op == 251:
-                self.many_ways(at, cond, a, merge, around)
-                follow = merge
-            elif op in (252, 4416):
-                self.out('discard;')
-                self.out('return;')
-            elif op == 253:
-                self.out('return;')
-            elif op == 254:
-                self.out(f'return {cond.text};')
-            elif op != 255:
-                raise Unsupported(f'block ending {op}')
-            if loop:
-                if follow is not None:
-                    self.flow(follow, around)
-                self.depth -= 1
-                self.out('}')
-                around = around[:next(k for k, x in enumerate(around) if x == ('loop', loop[0]))]
-                follow = loop[0]
-            if follow is None or not self.reached(follow):
-                return
-            at = follow
-
-    def reached(self, at):
-        """Whether a block is more than the mark for a place no way leads to."""
-        return [op for op, _ in self.blocks[at]] != [255]
-
-    def edge(self, source, target):
-        """Hands over the values that depend on the way taken."""
-        moves = []
-        for op, a in self.blocks[target]:
-            if op == 245:
-                v = next((v for v, f in zip(a[2::2], a[3::2]) if f == source), None)
-                if v is None:
-                    raise Unsupported('a way without its value')
-                if v in self.made and self.made[v][0] == 1:
-                    continue                                         # undefined on this way
-                name = self.val[a[1]].text
-                text = self.fit(self.use(v), dict(self.local)[name])
-                if text != name:
-                    moves.append((name, text))
-        for k, (name, text) in enumerate(moves):
-            if any(re.search(rf'\b{name}\b', later) for _, later in moves[k + 1:]):          # they change places
-                t = dict(self.local)[name]
-                held = []
-                for n, x in moves:
-                    tmp = self.fresh(t)
-                    self.local.append((tmp, dict(self.local)[n]))
-                    self.out(f'{tmp} = {x};')
-                    held.append((n, tmp))
-                moves = held
-                break
-        for name, text in moves:
-            self.out(f'{name} = {text};')
-
-    def arm(self, source, target, around):
-        keep, self.lines = self.lines, []
-        self.depth += 1
-        self.edge(source, target)
-        self.flow(target, around)
-        self.depth -= 1
-        made, self.lines = self.lines, keep
-        return made
-
-    def two_ways(self, at, cond, a, around):
-        if cond.text in ('true', 'false') or a[1] == a[2]:
-            taken = a[1 if cond.text != 'false' else 2]
-            self.edge(at, taken)
-            return self.flow(taken, around)
-        yes, no = self.arm(at, a[1], around), self.arm(at, a[2], around)
-        test = f'if ({cond.text})'
-        if not yes:
-            yes, no, test = no, yes, f'if (!{cond.p})'
-        if yes:
-            self.out(test)
-            self.out('{')
-            self.lines += yes
-            self.out('}')
-        if no:
-            self.out('else')
-            self.out('{')
-            self.lines += no
-            self.out('}')
-        return None
-
-    def many_ways(self, at, cond, a, merge, around):
-        self.count_names += 1
-        left = {}
-        case = ('case', merge, left, f'b{self.count_names}_')
-        begun = len(self.lines)
-        self.out(f'switch ({cond.text})')
-        self.out('{')
-        cases = {}
-        for v, target in [*zip(a[2::2], a[3::2]), (None, a[1])]:
-            cases.setdefault(target, []).append(v)
-        for target, values in cases.items():
-            for v in values:
-                self.out('default:' if v is None else f'case {v - (v >> 31 << 32) if cond.t.base == "int" else v}:')
-            self.out('{')
-            self.lines += self.arm(at, target, [*around, case])
-            if self.lines[-1].strip() not in ('break;', 'return;'):
-                self.depth += 1
-                self.out('break;')
-                self.depth -= 1
-            self.out('}')
-        self.out('}')
-        for what in ('loop', 'again'):
-            if left.get(what):
-                name = f'{case[3]}{what}'
-                self.local.append((name, num('bool')))
-                self.lines.insert(begun, '\t' * self.depth + f'{name} = false;')
-                outer = next(x for x in reversed(around) if x[0] in ('case', what))
-                self.out(f'if ({name})')
-                self.out('{')
-                self.depth += 1
-                if outer[0] == 'case':
-                    outer[2][what] = True
-                    self.out(f'{outer[3]}{what} = true;')
-                    self.out('break;')
-                else:
-                    self.out('break;' if what == 'loop' else 'continue;')
-                self.depth -= 1
-                self.out('}')
-
     # ---- values
     def constant_read(self, e):
         return 'cb' in e.t.info and '[' in e.text
 
-    def settle(self):
-        for i in list(self.pending):
-            e = self.val[i]
-            if self.reads[i] or not (re.fullmatch(r'[\w.]+', e.text) or self.constant_read(e)):
-                self.keep(i)
-
     def keep(self, i):
-        """One variable for each value: a block written twice sets the same one, which is what comes after both reads."""
         e = self.val[i]
-        if e.t.kind != 'num' or e.t.info.get('place') is not None:
-            return
-        if e.t.dims:
+        if e.t.kind == 'num' and e.t.dims and e.t.info.get('place') is None:
             raise Unsupported('a whole array as a value')
-        if i not in self.kept:
-            t = self.relaxed(T(e.t.base, e.t.n), i)
-            self.kept[i] = self.fresh(t), t
-            self.local.append(self.kept[i])
-        name, t = self.kept[i]
-        text = self.fit(e, t)
-        self.out(f'{name} = {text if not t.low or e.t.low else f"({t.text})" + E(text, t, e.atom).p};')
-        self.val[i] = E(name, replace(num(e.t.base, e.t.n), low=t.low))
-        self.reads[i] = set()
-        self.pending.pop(i, None)
-        if not t.low:
-            self.narrow.discard(i)
+        super().keep(i)
 
     def give(self, i, e, simple=False):
         self.seen = set(self.seen) - self.steady
@@ -671,8 +475,10 @@ class Dxil(Vulkan):
         if i in self.bases and i in self.pending and not re.fullmatch(r'\w+', e.text):
             self.keep(i)
 
-    def copy(self, i):
+    def arrived(self, i):
         """A counter of a loop that addresses a buffer: its value of this turn, which stays when it counts on."""
+        if i not in self.bases:
+            return
         e = self.val[i]
         if i not in self.copies:
             self.copies[i] = self.fresh(e.t)
@@ -921,9 +727,6 @@ class Dxil(Vulkan):
     def instruction(self, op, a):
         self.seen, self.operands = set(), []
         t = None
-        if op == 59 and len(a) > 3:
-            super().instruction(op, a)
-            return self.out(f'{self.val[a[1]].text} = {self.val[a[3]].text};')
         if op == 61:
             p = self.val[a[2]]
             if p.special[:1] == ('each',):
@@ -993,10 +796,6 @@ class Dxil(Vulkan):
             x = x if op == 115 else self.cast(x, self.sided(x.t.base, op == 114))
             to = t if op == 115 else num(self.sided(t.base, op == 114), t.n)
             return self.give(a[1], self.cast(E(f'({to.text}){x.p}', to, False), t.base))
-        if op == 80 and self.typed(a[0]).dims:
-            parts = [self.use(x) for x in a[2:]]
-            self.val[a[1]], self.reads[a[1]] = E('{}', self.typed(a[0]), True, ('list', parts)), set(self.seen)
-            return None
         if op == 107:
             im = self.val[a[2]]
             return self.give(a[1], self.cast(self.sample_count(im), self.typed(a[0]).base))
@@ -1097,7 +896,7 @@ class Dxil(Vulkan):
             self.points = self.input_points()
         text = super().finish(links)
         text = re.sub(r'gl_FragCoord = float4\((i\.m\d+)\.xyz, 1\.0 / \1\.w\);', r'gl_FragCoord = \1;', text)
-        named, _ = naming.name_program(rebuild.plain_loops(text), self.params)
+        named, _ = naming.name_program(text, self.params)
         return rebuild.cube_shadows(rebuild.plain_buffers(named, True))
 
     @property

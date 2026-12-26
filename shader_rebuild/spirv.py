@@ -10,9 +10,10 @@ import re
 import struct
 from dataclasses import replace
 
+import cross
 import smolv
 from naming import _sampler_name
-from cross import AXES, COORDS, E, T, Port, Resource, Unsupported, Writer, lowered, num
+from cross import AXES, COORDS, E, T, Resource, Unsupported, Writer, lowered, num, plain_loops
 
 SEMANTICS = ['POSITION0', 'NORMAL0', 'TANGENT0', 'COLOR0', *(f'TEXCOORD{i}' for i in range(8)), 'BLENDWEIGHT0', 'BLENDINDICES0']       # UnityEngine.Rendering.VertexAttribute
 VOID = T('void', 1, (), 'void')
@@ -63,6 +64,7 @@ class Names:
 class Vulkan(Writer):
     plain_samples = False               # a lookup outside a fragment program takes the first mip level
     turned = True                       # Unity's Vulkan programs draw upside down
+    killed = ('discard;',)              # how a program ends that throws its pixel away
 
     def __init__(self, words, names, flips=True, located=False):
         super().__init__('', '')
@@ -82,9 +84,28 @@ class Vulkan(Writer):
         self.decor, self.fields, self.label = {}, {}, {}
         self.reads, self.left = {}, {}
         self.narrow, self.operands = set(), []          # values HLSL computes at reduced precision; those the one at hand takes
-        self.blocks, self.phi, self.local, self.constant = {}, {}, [], set()
+        self.blocks, self.local, self.constant = {}, [], set()
         self.count_names = 0
+        self.kept = {}                                  # value -> its variable
+        self.tables = {}                                # variable of a function that is a constant table -> its text
+        self.undefined = {a[1] for op, a in self.code if op == 1}
+        self.empty = {a[1] for op, a in self.code if op in (1, 46)}
+        self.changed = self.changed_in_part()
         self.module()
+
+    def changed_in_part(self):
+        """The variables that are written other than as a whole: an element of theirs, or by a function they are handed to."""
+        inside, out = {}, set()
+        for op, a in self.code:
+            if op in (65, 66, 83):
+                inside[a[1]] = inside.get(a[2], a[2])
+            elif op in (62, 63, 228) and a[0] in inside:
+                out.add(inside[a[0]])
+            elif op in ATOMICS and op != 227:
+                out.add(inside.get(a[2], a[2]))
+            elif op == 57:
+                out |= {inside.get(x, x) for x in a[3:]}
+        return out
 
     # ---- the module's head
     def text_of(self, words):
@@ -277,6 +298,9 @@ class Vulkan(Writer):
         return 'int' if signed else 'uint'
 
     def zero(self, t):
+        if t.dims and t.dims[0]:
+            part = self.zero(replace(t, dims=t.dims[1:]))
+            return E('{' + ', '.join([part.text] * t.dims[0]) + '}', t, True, ('list', [part] * t.dims[0]))
         if t.dims or t.kind == 'struct':
             raise Unsupported('empty value')
         z = {'float': '0.0', 'bool': 'false', 'uint': '0u'}.get(t.base, '0')
@@ -361,10 +385,12 @@ class Vulkan(Writer):
         elif place == 6:
             t = self.relaxed(t, i)
             name = self.fresh(t)
-            if len(a) > 3 and self.val[a[3]].special[:1] == ('list',):
-                self.lines.append(f'static const {t.text} {name}{"".join(f"[{x}]" for x in t.dims)} = {self.val[a[3]].text};')
+            first = self.val[a[3]] if len(a) > 3 and a[3] not in self.empty else None
+            if first is not None:
+                written = i in self.changed or any(op == 62 and x[0] == i for op, x in self.code)
+                self.lines.append(f'static {"" if written else "const "}{t.text} {name}{"".join(f"[{x}]" for x in t.dims)} = {first.text};')
             else:
-                self.private[name] = t
+                self.private[name] = t                               # `static`: 0 at first
             self.val[i] = E(name, t)
         else:
             raise Unsupported(f'variable in storage {place}')
@@ -475,16 +501,13 @@ class Vulkan(Writer):
                 first = a[0] if len(self.blocks) == 1 else first
             elif op != 56:
                 now.append((op, a))
-        self.phi = {}
-        for b, body in self.blocks.items():
+        for body in self.blocks.values():
             for op, a in body:
                 if op == 245:
                     t = self.relaxed(self.typed(a[0]), a[1])
                     name = self.fresh(t)
                     self.local.append((name, t))
                     self.val[a[1]] = E(name, t)
-                    for v, f in zip(a[2::2], a[3::2]):
-                        self.phi.setdefault(f, []).append((name, v))
         stores = {}
         for body in self.blocks.values():
             for op, a in body:
@@ -498,7 +521,7 @@ class Vulkan(Writer):
         self.depth = 1
         self.flow(first, [])
         self.depth = 0
-        lines = self.lines[head:]
+        lines = plain_loops('\n'.join(self.lines[head:])).split('\n')
         if main and self.stage == 'geometry' and self.turned:
             lines = self.unflipped(lines)
         if main and self.stage in ('vertex', 'domain') and self.flips:
@@ -511,7 +534,7 @@ class Vulkan(Writer):
                 raise Unsupported('vertex program with an early return')
         elif lines and lines[-1].strip() == 'return;':
             lines.pop()
-        declared = [f'\t{t.text} {n}{"".join(f"[{d}]" for d in t.dims)};' for n, t in self.local]
+        declared = [f'\t{"static const " if n in self.tables else ""}{t.text} {n}{"".join(f"[{d}]" for d in t.dims)}{" = " + self.tables[n] if n in self.tables else ""};' for n, t in self.local]
         self.lines[head:] = [f'{ret.text} {name}({", ".join(args)})', '{', *declared, *lines, '}']
 
     def unflipped(self, lines):
@@ -530,145 +553,184 @@ class Vulkan(Writer):
         return out
 
     def flow(self, at, around):
-        """Statements from block `at` on. `around`: what the blocks outside mean, innermost last."""
+        """Statements from block `at` on. `around`: ('loop', where it ends), ('next', its last part), ('again', its first block),
+        ('case', where the switch ends, ..), ('end', where the two ways of an `if` meet), innermost last."""
         while True:
             for k in range(len(around) - 1, -1, -1):
-                what, target, *more = around[k]
-                if at == target:
-                    if what == 'end':
-                        return
-                    inner = next((x for x in reversed(around[k:]) if x[0] == 'case'), None) if what == 'loop' else None
-                    if inner:                                       # HLSL's `break` in a switch is the switch's own
-                        inner[2].append(True)
-                        self.out(f'{inner[3]} = true;')
-                        self.out('break;')
-                        return
-                    if what == 'loop' or what == 'case':
-                        self.out('break;')
-                        return
-                    if what == 'again':
-                        return
-                    if what == 'next':
-                        step = self.blocks[at]
-                        if len(step) > 1 or step[0][0] != 249:
-                            around = [x for x in around if x[1] != at]
-                            break
-                        self.out('continue;')
-                        return
-                if what in ('loop', 'case') and at != target and what == 'loop':
+                what, target, *flag = around[k]
+                if target != at:
                     continue
-            merge = loop = None
+                if what in ('end', 'case'):
+                    if what == 'case':
+                        self.out('break;')
+                    return
+                if what in ('loop', 'again'):
+                    inner = next((x for x in reversed(around[k:]) if x[0] == 'case'), None)
+                    if inner:                                        # HLSL's `break` and `continue` in a switch are the switch's own
+                        inner[2][what] = True
+                        self.out(f'{inner[3]}{what} = true;')
+                        self.out('break;')
+                    else:
+                        self.out('break;' if what == 'loop' else 'continue;')
+                    return
+                if what == 'next':
+                    around = around[:k] + around[k + 1:]
+                    break
             block = self.blocks[at]
-            for op, a in block[:-1]:
-                if op == 247:
-                    merge = a[0]
-                elif op == 246:
-                    loop = a[:2]
-                elif op != 245:
-                    self.instruction(op, a)
-            op, a = block[-1]
-            if loop and any(o not in (246, 245) for o, _ in block[:-1]):
-                raise Unsupported('loop with work in its first block')
-            cond = self.use(a[0]) if op in (250, 251) else self.use(a[0]) if op == 254 else None
-            self.settle()
-            for name, v in self.phi.get(at, ()):
-                self.out(f'{name} = {self.fit(self.use(v), dict(self.local)[name])};')
-            if loop:
+            merge = loop = None
+            if any(op == 246 for op, _ in block):
+                loop = next(a[:2] for op, a in block if op == 246)
                 self.out('[loop]')
                 self.out('while (true)')
                 self.out('{')
                 self.depth += 1
-                inside = [*around, ('loop', loop[0]), ('again', at), ('next', loop[1])]
-                if op == 249:
-                    self.flow(a[0], inside)
-                else:
-                    self.branch(cond, a, None, inside)
-                self.depth -= 1
-                if self.lines[-1].strip() == 'continue;':
-                    self.lines.pop()
-                self.out('}')
-                at = loop[0]
-            elif op == 249:
-                at = a[0]
+                around = [*around, ('loop', loop[0]), ('again', at), *([('next', loop[1])] if loop[1] != at else [])]
+            for op, a in block[:-1]:
+                if op == 247:
+                    merge = a[0]
+                elif op == 245:
+                    self.reads[a[1]] = {self.val[a[1]].text}
+                    self.arrived(a[1])
+                elif op != 246:
+                    self.instruction(op, a)
+            op, a = block[-1]
+            cond = self.use(a[0]) if op in (250, 251, 254) else None
+            self.settle()
+            follow = None
+            if op == 249:
+                self.edge(at, a[0])
+                follow = a[0]
             elif op == 250:
-                self.branch(cond, a, merge, around)
-                if merge is None:
-                    return
-                at = merge
+                self.two_ways(at, cond, a, around if merge is None else [*around, ('end', merge)])
+                follow = merge
             elif op == 251:
-                begun, left = len(self.lines), []
-                self.leaves = getattr(self, 'leaves', 0) + 1
-                case = ('case', merge, left, f'leave{self.leaves}')
-                self.out(f'switch ({cond.text})')
-                self.out('{')
-                cases = {}
-                for v, target in [*zip(a[2::2], a[3::2]), (None, a[1])]:
-                    if target != merge or v is not None:
-                        cases.setdefault(target, []).append(v)
-                for target, values in cases.items():
-                    for v in values:
-                        self.out('default:' if v is None else f'case {v - (v >> 31 << 32) if cond.t.base == "int" else v}:')
-                    self.out('{')
-                    self.depth += 1
-                    self.flow(target, [*around, case, *(('fall', x) for x in cases if x != target)])
-                    self.depth -= 1
-                    self.out('}')
-                self.out('}')
-                if left:                                            # the loop around it was left from inside
-                    self.local.append((case[3], num('bool')))
-                    self.lines.insert(begun, '\t' * self.depth + f'{case[3]} = false;')
-                    outer = next(x for x in reversed(around) if x[0] in ('case', 'loop'))
-                    self.out(f'if ({case[3]})')
-                    self.out('{')
-                    self.depth += 1
-                    if outer[0] == 'case':
-                        outer[2].append(True)
-                        self.out(f'{outer[3]} = true;')
-                    self.out('break;')
-                    self.depth -= 1
-                    self.out('}')
-                at = merge
-            elif op == 252:
-                self.out('discard;')
-                return
+                self.many_ways(at, cond, a, merge, around)
+                follow = merge
+            elif op in (252, 4416):
+                for line in self.killed:
+                    self.out(line)
             elif op == 253:
                 self.out('return;')
-                return
             elif op == 254:
                 self.out(f'return {cond.text};')
-                return
-            elif op == 255:
-                return
-            else:
+            elif op != 255:
                 raise Unsupported(f'block ending {op}')
+            if loop:
+                if follow is not None:
+                    self.flow(follow, around)
+                self.depth -= 1
+                self.out('}')
+                around = around[:next(k for k, x in enumerate(around) if x == ('loop', loop[0]))]
+                follow = loop[0]
+            if follow is None or not self.reached(follow):
+                return
+            at = follow
 
-    def branch(self, cond, a, merge, around):
-        inner = [*around, ('end', merge)] if merge is not None else around
-        if cond.text in ('true', 'false'):
-            # Only the side taken: Unity's compilers miscompile a loop whose body is `if (true) { .. continue; } else break;`.
-            self.flow(a[1 if cond.text == 'true' else 2], inner)
-            return
-        yes, no = [], []
-        for target, into in ((a[1], yes), (a[2], no)):
-            keep, self.lines = self.lines, []
-            self.depth += 1
-            self.flow(target, inner)
-            self.depth -= 1
-            into += self.lines
-            self.lines = keep
+    def arrived(self, i):
+        """The value `i`, which depends on the way taken, has its value of this turn."""
+
+    def reached(self, at):
+        """Whether a block is more than the mark for a place no way leads to."""
+        return [op for op, _ in self.blocks[at]] != [255]
+
+    def edge(self, source, target):
+        """Hands over the values that depend on the way taken."""
+        moves = []
+        for op, a in self.blocks[target]:
+            if op == 245:
+                v = next((v for v, f in zip(a[2::2], a[3::2]) if f == source), None)
+                if v is None:
+                    raise Unsupported('a way without its value')
+                if v in self.undefined:
+                    continue                                         # undefined on this way
+                name = self.val[a[1]].text
+                text = self.fit(self.use(v), dict(self.local)[name])
+                if text != name:
+                    moves.append((name, text))
+        for k, (name, text) in enumerate(moves):
+            if any(re.search(rf'\b{name}\b', later) for _, later in moves[k + 1:]):          # they change places
+                t = dict(self.local)[name]
+                held = []
+                for n, x in moves:
+                    tmp = self.fresh(t)
+                    self.local.append((tmp, dict(self.local)[n]))
+                    self.out(f'{tmp} = {x};')
+                    held.append((n, tmp))
+                moves = held
+                break
+        for name, text in moves:
+            self.out(f'{name} = {text};')
+
+    def arm(self, source, target, around):
+        keep, self.lines = self.lines, []
+        self.depth += 1
+        self.edge(source, target)
+        self.flow(target, around)
+        self.depth -= 1
+        made, self.lines = self.lines, keep
+        return made
+
+    def two_ways(self, at, cond, a, around):
+        if cond.text in ('true', 'false') or a[1] == a[2]:
+            taken = a[1 if cond.text != 'false' else 2]
+            self.edge(at, taken)
+            return self.flow(taken, around)
+        yes, no = self.arm(at, a[1], around), self.arm(at, a[2], around)
+        test = f'if ({cond.text})'
+        if not yes:
+            yes, no, test = no, yes, f'if (!{cond.p})'
         if yes:
-            self.out(f'if ({cond.text})')
-        elif no:
-            self.out(f'if (!{cond.p})')
-            yes, no = no, []
-        else:
-            return
-        for k, part in enumerate((yes, no)):
-            if part:
-                if k:
-                    self.out('else')
+            self.out(test)
+            self.out('{')
+            self.lines += yes
+            self.out('}')
+        if no:
+            self.out('else')
+            self.out('{')
+            self.lines += no
+            self.out('}')
+        return None
+
+    def many_ways(self, at, cond, a, merge, around):
+        self.count_names += 1
+        left = {}
+        case = ('case', merge, left, f'b{self.count_names}_')
+        begun = len(self.lines)
+        self.out(f'switch ({cond.text})')
+        self.out('{')
+        cases = {}
+        for v, target in [*zip(a[2::2], a[3::2]), (None, a[1])]:
+            cases.setdefault(target, []).append(v)
+        for target, values in cases.items():
+            made = self.arm(at, target, [*around, case])
+            if values == [None] and [x.strip() for x in made] == ['break;']:
+                continue                                             # a `default` that does nothing
+            for v in values:
+                self.out('default:' if v is None else f'case {v - (v >> 31 << 32) if cond.t.base == "int" else v}:')
+            self.out('{')
+            self.lines += made
+            if not re.match(r'(break|return)\b', made[-1].strip() if made else ''):
+                self.depth += 1
+                self.out('break;')
+                self.depth -= 1
+            self.out('}')
+        self.out('}')
+        for what in ('loop', 'again'):
+            if left.get(what):
+                name = f'{case[3]}{what}'
+                self.local.append((name, num('bool')))
+                self.lines.insert(begun, '\t' * self.depth + f'{name} = false;')
+                outer = next(x for x in reversed(around) if x[0] in ('case', what))
+                self.out(f'if ({name})')
                 self.out('{')
-                self.lines += part
+                self.depth += 1
+                if outer[0] == 'case':
+                    outer[2][what] = True
+                    self.out(f'{outer[3]}{what} = true;')
+                    self.out('break;')
+                else:
+                    self.out('break;' if what == 'loop' else 'continue;')
+                self.depth -= 1
                 self.out('}')
 
     # ---- values
@@ -699,14 +761,18 @@ class Vulkan(Writer):
             self.keep(i)
 
     def keep(self, i):
+        """One variable for each value: a block written twice sets the same one, which is what comes after both reads."""
         e = self.val[i]
         if e.t.kind != 'num' or e.t.info.get('place') is not None:
             return
-        name = self.fresh(e.t)
-        t = self.relaxed(T(e.t.base, e.t.n, e.t.dims), i)
-        self.local.append((name, t))
-        self.out(f'{name} = {self.fit(e, t)};')
-        self.val[i] = E(name, replace(e.t, low=t.low))
+        if i not in self.kept:
+            t = self.relaxed(T(e.t.base, e.t.n, e.t.dims), i)
+            self.kept[i] = self.fresh(t), t
+            self.local.append(self.kept[i])
+        name, t = self.kept[i]
+        text = self.fit(e, t)
+        self.out(f'{name} = {text if not t.low or e.t.low else f"({t.text})" + E(text, t, e.atom).p};')
+        self.val[i] = E(name, T(e.t.base, e.t.n, e.t.dims, low=t.low))
         self.reads[i] = set()
         self.pending.pop(i, None)
         if not t.low:
@@ -725,10 +791,15 @@ class Vulkan(Writer):
             if name in self.reads[i]:
                 self.keep(i)
 
+    def constant_read(self, e):
+        """Whether the text of a value reads the same wherever it stands."""
+        return False
+
     def settle(self):
         """The end of a block: whatever later blocks need gets a name now."""
         for i in list(self.pending):
-            if self.reads[i] or not re.fullmatch(r'[\w.]+', self.val[i].text):
+            e = self.val[i]
+            if self.reads[i] or not (re.fullmatch(r'[\w.]+', e.text) or self.constant_read(e)):
                 self.keep(i)
 
     def root(self, e):
@@ -764,7 +835,7 @@ class Vulkan(Writer):
         e = base
         for k in a[2:] if base.t.info.get('whole') else a[1:]:           # a buffer's block has one member, the array
             if e.t.kind == 'struct' and not e.t.dims:
-                n = int(self.val[k].text)
+                n = int(self.val[k].text.rstrip('u'))
                 if e.t.info.get('vertex'):
                     what = self.fields[e.t.info['id']][n][11][0]
                     if what != 0:
@@ -782,7 +853,7 @@ class Vulkan(Writer):
             e2 = self.index(e, E(c.text.rstrip('u') if fixed else c.text, c.t))
             e2.t.info = {k: v for k, v in {**e.t.info, **e2.t.info}.items() if k != 'whole'}
             e = e2
-        e = E(e.text, T(e.t.base, e.t.n, e.t.dims, e.t.kind, {**e.t.info, 'place': 1}), e.atom, e.special)
+        e = E(e.text, replace(e.t, info={**e.t.info, 'place': 1}), e.atom, e.special)
         self.val[i] = e
         self.reads[i] = self.seen | {self.root(e)}
         if self.uses.get(i, 0) and any(x not in (self.root(e),) for x in self.seen):
@@ -794,6 +865,8 @@ class Vulkan(Writer):
         follows = not 86 <= op <= 107 and self.operands and all(x in self.narrow or x in self.constant or self.val[x].t.low for x in self.operands)
         if e.t.low or follows:
             self.narrow.add(i)
+            if i in self.pending and not e.t.low and e.t.kind == 'num' and op not in (109, 110, 111, 112, 124):
+                self.val[i] = replace(e, t=lowered(e.t, ('mediump',)))              # still an expression, which has the type of its parts
         elif 0 in self.decor.get(i, {}) and e.t.kind == 'num' and e.t.base != 'bool':
             self.widened = True
 
@@ -810,15 +883,15 @@ class Vulkan(Writer):
             st = self.stores.get(a[1], [])
             name = self.fresh(t)
             only = [x for x in st if x[0] == 62]
-            if t.dims and len(only) == 1 and self.val.get(only[0][1][1], E('', t)).special[:1] == ('list',) and only[0][1][1] in self.constant and not any(x[0] == 57 for x in st):
-                text = self.val[only[0][1][1]].text
-                self.local.append((name, t))
-                self.local[-1] = (name, T('static const ' + t.base, t.n, t.dims[:-1] + (f'{t.dims[-1]}] = {text};//',)))
+            if t.dims and len(only) == 1 and self.val.get(only[0][1][1], E('', t)).special[:1] == ('list',) and only[0][1][1] in self.constant and a[1] not in self.changed:
+                self.tables[name] = self.val[only[0][1][1]].text
                 self.fixed = getattr(self, 'fixed', set()) | {a[1]}
-            else:
-                self.local.append((name, t))
+            self.local.append((name, t))
             self.val[a[1]] = E(name, t)
             self.reads[a[1]] = set()
+            if len(a) > 3:                                           # its first value
+                first = self.val[a[3]]
+                self.fill(name, first) if first.special[:1] == ('list',) else self.out(f'{name} = {self.fit(first, t)};')
             return
         if op in (65, 66):
             return self.pointer(a[1], a[2:])
@@ -895,7 +968,7 @@ class Vulkan(Writer):
         elif op == 141:
             x, y = self.use(r[0]), self.use(r[1])
             self.helpers.add('gl_mod')
-            e = E(f'({t.text})gl_mod({x.text}, {y.text})', t, False)
+            e = E(f'gl_mod({x.text}, {y.text})', t)
         elif op == 212:
             e = E(f'(abs(ddx_fine({self.val[r[0]].text})) + abs(ddy_fine({self.use(r[0]).text})))', t)
         elif op in CALLS:
@@ -916,13 +989,20 @@ class Vulkan(Writer):
             e = e if e.t.base == t.base else self.cast(e, t.base)
         elif op == 169:
             c, x, y = (self.use(k) for k in r)
-            e = E(f'{c.p} ? {x.p} : {y.p}', t, False)
+            e = cross.chosen(c, x, y)
+            e.t = replace(e.t, base=t.base, n=t.n)
         elif op == 79:
             e, simple = self.shuffle(t, r)
         elif op == 80:
+            if t.kind == 'struct':
+                raise Unsupported('built struct')
+            if t.dims:                                               # taken apart where it is stored: what it reads may change until then
+                for x in r:
+                    if x in self.pending and self.reads[x]:
+                        self.keep(x)
+                self.val[a[1]], self.reads[a[1]] = E('{}', t, True, ('list', [self.use(x) for x in r])), set()
+                return None
             parts = [self.use(x) for x in r]
-            if t.dims or t.kind == 'struct':
-                raise Unsupported('built array')
             e = E(f'{parts[0].p}.{"x" * t.n}', t) if len({p.text for p in parts}) == 1 and parts[0].t.n == 1 and not re.fullmatch(r'-?[\d.e+-]+u?', parts[0].text) else E(f'{t.text}({", ".join(p.text for p in parts)})', t)
         elif op == 81:
             x = self.use(r[0])
@@ -950,7 +1030,7 @@ class Vulkan(Writer):
                 args[0] = self.cast(args[0], 'int' if op == 202 else 'uint')
             else:
                 args[1] = self.cast(args[1], args[0].t.base)
-            e = E(f'{h}({", ".join(x.text for x in args)})', num(args[0].t.base))
+            e = E(f'{h}({", ".join([cross.said(args[0]), *(x.text for x in args[1:])])})', num(args[0].t.base))
             e = e if e.t.base == t.base else self.cast(e, t.base)
         elif op == 86:
             im, s = self.val[r[0]], self.val[r[1]]
@@ -989,7 +1069,9 @@ class Vulkan(Writer):
             a = [self.cast(x, self.sided(x.t.base, want == 'int')) for x in a]
         if name == 'clamp' and [x.text for x in a[1:]] in (['0.0', '1.0'], ['(float2)0.0', '(float2)1.0'], ['(float3)0.0', '(float3)1.0'], ['(float4)0.0', '(float4)1.0']):
             return E(f'saturate({a[0].text})', t)
-        e = E(f'{name}({", ".join(x.text for x in a)})', num(a[0].t.base if what not in (66, 67) else 'float', t.n))
+        if name == 'sign' and t.base == 'float':
+            return cross.signs(a[0])
+        e = E(f'{name}({", ".join(x.text for x in a)})', num('uint' if name.startswith('firstbit') else a[0].t.base if what not in (66, 67) else 'float', t.n))
         return e if e.t.base == t.base else self.cast(e, t.base)
 
     def shuffle(self, t, r):
@@ -1025,15 +1107,21 @@ class Vulkan(Writer):
             self.seen.add(x)
         if v.special[:1] == ('list',):
             self.changing(self.root(p))
-            for k, x in enumerate(v.special[1]):
-                self.out(f'{p.text}[{k}] = {x.text};')
-            return
+            return self.fill(p.text, v)
         self.changing('memory' if p.t.info.get('buffer') else self.root(p))
         if mix[:1] == ('mix',) and mix[1] == p.text and all(k == i or k >= mix[4] for i, k in enumerate(mix[3])):
             on = [i for i, k in enumerate(mix[3]) if k >= mix[4]]
             self.out(f'{self.swizzle(p, on).text} = {self.swizzle(mix[2], [mix[3][i] - mix[4] for i in on]).text};')
             return
         self.store_text(p, v)
+
+    def fill(self, place, v):
+        """An array takes its values one by one."""
+        for k, x in enumerate(v.special[1]):
+            if x.special[:1] == ('list',):
+                self.fill(f'{place}[{k}]', x)
+            else:
+                self.out(f'{place}[{k}] = {x.text};')
 
     def store_text(self, p, v):
         if p.special[:1] == ('rawitem',):
