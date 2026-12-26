@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pairing import *  # noqa: E402,F403
+from pairing import BUILTIN, IGNORED, OWN_MESH, PLACE, Build, Hierarchy, Learner, pair_objects, pt, refs_in, settle, ut  # noqa: E402
 
 
 NO_PART = {'m_StaticBatchInfo': {'firstSubMesh': 0, 'subMeshCount': 0}, 'm_StaticBatchRoot': {'m_FileID': 0, 'm_PathID': 0}}

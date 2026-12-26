@@ -81,7 +81,7 @@ class X64(Lifter):
 
     # ---- control flow --------------------------------------------------------------------------
     def graph(self):
-        a, end = self.start, self.p.end_of(self.start)
+        a = self.start
         code = self.r.code(a)
         self.trys, guard = [], guards.of(self.p.l, self.r, a)
         self.rethrows = set()                                           # raises that keep where the exception came from: not ones the source wrote
@@ -1427,8 +1427,7 @@ class X64(Lifter):
 
     def jump_table(self, code, i):
         """Targets of a computed jump, read from its table."""
-        r = code[i][3]
-        base = scale = None
+        base = None
         limit = None
         lo = max(i - 24, 0)
         entry = index = None                                              # index: the register with the number of the entry, while that is certain
@@ -1782,7 +1781,6 @@ class X64(Lifter):
             if op.startswith(start):
                 return f(op[len(start):], *a)
         if op in JUMPS:
-            e = self.b.end
             self.b.term = ('if', self.cond(op[1:]), self.b.next[0], self.b.next[-1])
             return
         if op[-2:] in ('ss', 'sd', 'ps', 'pd') and len(op) >= 5:

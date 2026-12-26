@@ -7,7 +7,7 @@ import bisect, collections, functools, struct
 from pathlib import Path
 
 import metadata as md
-from metadata import ARRAY, BYREF, CLASS, ELEMENT, GENERICINST, MVAR, PTR, SZARRAY, VALUETYPE, VAR
+from metadata import ARRAY, CLASS, ELEMENT, GENERICINST, MVAR, PTR, SZARRAY, VALUETYPE, VAR
 
 
 class Key(tuple):

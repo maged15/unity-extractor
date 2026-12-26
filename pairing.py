@@ -4,7 +4,7 @@ References are followed in parallel through all three, so "this shipped object i
 is learned from real links. A reference the project does not have yet is written as a placeholder
 naming the new build's object ({fileID: 0, guid: @@file|pid@@, type: 0}) and resolved at the end.
 """
-import collections, hashlib, json, re, sys
+import collections, hashlib, json, sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))

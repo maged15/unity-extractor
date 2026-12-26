@@ -181,9 +181,9 @@ class ComputedConstants(unittest.TestCase):
 
 class Numbers(unittest.TestCase):
     def test_every_float_can_be_written(self):
-        for bits in (0x7f7fffff, 0x7f7ffffe, 0xff7fffff, 0xff7ffffe, 0x00000001, 0x80000001, 0x3f800001, 0):
-            v = struct.unpack('<f', struct.pack('<I', bits))[0]
-            self.assertEqual(struct.pack('<f', float(shaderlab.num(v))), struct.pack('<f', v), hex(bits))
+        for number in (0x7f7fffff, 0x7f7ffffe, 0xff7fffff, 0xff7ffffe, 0x00000001, 0x80000001, 0x3f800001, 0):
+            v = struct.unpack('<f', struct.pack('<I', number))[0]
+            self.assertEqual(struct.pack('<f', float(shaderlab.num(v))), struct.pack('<f', v), hex(number))
 
 
 class Gaps(unittest.TestCase):

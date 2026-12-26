@@ -12,7 +12,6 @@ import metadata  # noqa: E402
 import native  # noqa: E402
 import program  # noqa: E402
 import x64  # noqa: E402
-import machine as mc  # noqa: E402
 from machine import E, Block, binary, const, zx  # noqa: E402
 from program import prim  # noqa: E402
 from shapes import BYTES, PER_THREAD, Shapes, Type, Unknown  # noqa: E402

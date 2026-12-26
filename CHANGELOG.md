@@ -14,13 +14,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 - Games built for macOS: native plugins (`.dylib`, `.bundle`) come back. They were left out without a word before. The small
   test game's macOS build was recovered, opened in Unity and built for macOS again, with the same plugins and only the usual
   differences.
-
 - Addressables catalogs in the binary form of newer versions (`catalog.bin`), and catalogs packed into a bundle
   (`catalog.bundle`): the assets get their recorded paths, addresses, groups, labels and the developers' GUIDs, as from
   `catalog.json`. Tested with made-up catalogs in the three known versions of the form; none that Unity wrote was at hand.
 
 ### Changed
 
+- A source checkout installs fixed versions of its Python packages, those of the download, so that a new release of one of them
+  cannot break it.
 - Sounds compressed as ADPCM are decoded about 40 times faster, to the same bytes.
 - Il2Cpp: divisions by a constant come back as divisions in many more cases: `a / 7`, `a % 360`, `a / 2`, `a % 8`, `a % 7 == 0`
   and the like were right but written as the products and shifts that compilers make of them. Tables of floats and floats that
@@ -96,6 +97,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 
 ### Tested
 
+- Every push is checked for names that do not exist and for imports and values that nobody uses, and what this found is gone.
 - The Il2Cpp recovery of plain calculations, against the processor: `tests/il2cpp_fuzz/run.py` writes random methods, compiles them
   with clang or gcc, recovers them and compares what both return. In the last runs none of about 25,000 recovered methods differed.
   519 of them are kept with their machine code and run as unit tests. Objects, strings and calls are not part of this.

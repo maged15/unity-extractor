@@ -5,7 +5,7 @@ import finals
 import guards
 import machine as mc
 from assembly import Assembly, PROPERTIES, packed
-from machine import E, as_int, binary, compare, const, isc, negate, real, tr, zx
+from machine import E, as_int, binary, const, isc, negate, real, tr, zx
 from program import Type, prim
 from native import Border
 from shapes import BYTES, CAST, NULL, NoWay, RANGE, SIGNED, TooLong, Unknown
@@ -2016,7 +2016,6 @@ class Writer:
                     keep[e.block.index].append(e)
         self.present(keep)
         self.share()
-        order = {b.index: i for i, b in enumerate(self.blocks)}
         marks = {b.index: self.label() for b in self.blocks}
         if self.m.string(x.d.name) == '.ctor' and not x.me.value:
             self.begin()

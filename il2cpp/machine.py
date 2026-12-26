@@ -1,5 +1,5 @@
 """Machine code as values: basic blocks, data flow between them, and expressions that simplify as they are built."""
-import bisect, collections, ctypes, math, os, struct, sys
+import ctypes, os, struct, sys
 from pathlib import Path
 
 from shapes import Unknown

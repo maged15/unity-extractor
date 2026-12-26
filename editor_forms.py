@@ -3,7 +3,7 @@
 
 Anything not understood raises ValueError, so it lands on the to-do list and is never written wrong.
 """
-import hashlib, math, re, struct, zlib
+import math, re, struct, zlib
 from collections import defaultdict
 
 from animation_clips import AXES, FIELD, curves

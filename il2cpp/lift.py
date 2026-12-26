@@ -12,10 +12,10 @@ import guards
 import machine as mc
 import roles
 from machine import alike as same
-from machine import E, Block, as_float, as_int, binary, compare, const, fconst, high, insert, isc, join, low, negate, real, select, sx, tr, zx
+from machine import E, as_float, as_int, binary, compare, const, fconst, high, isc, join, low, negate, real, sx, tr, zx
 from program import Type, prim
 from assembly import FULL
-from shapes import BYTES, CAST, NULL, NoWay, PER_THREAD, RANGE, SIGNED, TooLong, Unknown
+from shapes import CAST, NULL, NoWay, PER_THREAD, RANGE, SIGNED, TooLong, Unknown
 
 sys.setrecursionlimit(20000)
 BOOL, INT = prim('bool'), prim('int')
@@ -3840,14 +3840,14 @@ class Lifter:
                     v = real(v.a[0])
                 if v.op not in ('part', 'load') or v.op == 'load' and v.a[0] == 'elem' and not v.a[3]:
                     return None
-                path, root, at = v.a[-1], v.a[0].t if v.op == 'part' else self.root_type(v.a), 0
+                path = v.a[-1]
             elif kind not in ('obj', 'ref', 'statics', 'elem', 'local', 'unboxed') or kind == 'ref' and y is None:
                 return None
             else:
                 got = next(((o, path) for o, _, path, _ in self.cells(kind, x, y) if o == off), None)
                 if got is None:
                     return None
-                path, root, at = got[1], self.root_type((kind, x, y, got[1])), 0
+                path = got[1]
         except Unknown:
             return None
         out = set()
@@ -4363,7 +4363,7 @@ class Lifter:
                 break
         if found is None:
             return False
-        obj, it, slot = real(found.a[1][0]), real(found.a[1][1]).t, real(found.a[1][2]).a
+        it, slot = real(found.a[1][1]).t, real(found.a[1][2]).a
         k = next((k for k in self.methods_of(it) if self.m.methods[k].slot == slot), None)
         if k is None:
             raise Unknown('an interface method without a place')
@@ -4908,7 +4908,6 @@ class Lifter:
         kind, x, y, off = self.place(arg[0])
         if kind == 'statics' and isinstance(y, list) and y:
             raise Unknown('an address with a computed part')
-        i = y or x.t if kind in ('obj', 'statics') else None
         rows = [(o, path, t) for o, _, path, t in self.cells(kind, x, y) if o == off] if kind in ('obj', 'statics', 'elem', 'ref') else []
         t = rows[0][2] if len(rows) == 1 else None
         if t is None or not self.s.reference(t):

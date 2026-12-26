@@ -102,7 +102,7 @@ def install():
     """From here on a plain read of an unreadable GameObject or Transform gives its stand-in."""
     if hasattr(ObjectReader, 'plain_tree'):
         return
-    ObjectReader.plain_tree = plain = ObjectReader.read_typetree
+    ObjectReader.plain_tree = ObjectReader.read_typetree
 
     def read_typetree(self, *a, **k):
         try:

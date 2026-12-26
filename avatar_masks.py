@@ -6,7 +6,7 @@ exports drop it, so overlay layers move the whole body. This writes each mask as
 a project mask with the same content, and points the layer at it.
 Usage: avatar_masks.py <game> <ExportedProject> <out dir>
 """
-import collections, hashlib, re, sys, zlib
+import collections, re, sys, zlib
 from pathlib import Path
 
 import UnityPy

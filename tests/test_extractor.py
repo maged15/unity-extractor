@@ -817,7 +817,7 @@ class NamesWithCombiningMarks(unittest.TestCase):
     def test_what_the_decompiler_escapes_is_given_back(self):
         import package_table, scripts
         cafe, hindi = 'Cafe\u0301', '\u0939\u093f\u0928\u094d\u0926\u0940'
-        data = b'\0' + b'\0'.join(s.encode() for s in (cafe, f'<nai\u0308ve>k__BackingField', f'Game.{hindi}', 'Plain_1', 'Caf\u00e9')) + b'\0'
+        data = b'\0' + b'\0'.join(s.encode() for s in (cafe, '<nai\u0308ve>k__BackingField', f'Game.{hindi}', 'Plain_1', 'Caf\u00e9')) + b'\0'
         got = scripts.escaped_names(data)
         self.assertEqual(got, {'Cafe_0301': cafe, 'nai_0308ve': 'nai\u0308ve', '\u0939_093F\u0928_094D\u0926_0940': hindi})
         self.assertEqual(scripts.escaped_names(data + b'Cafe_0301\0').get('Cafe_0301'), None)        # that name is its own
