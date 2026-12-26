@@ -96,13 +96,38 @@ class Games(unittest.TestCase):
             self.assertNotIn('Traceback', r.stderr)
         self.assertFalse((self.root / 'out').exists())
 
-    def test_a_binary_addressables_catalog_is_named(self):
-        data, out = self.game('game', {'Assets/Main.unity': scene('One', 1.5)}), self.root / 'project'
-        (data / 'StreamingAssets/aa').mkdir(parents=True)
-        (data / 'StreamingAssets/aa/catalog.bin').write_bytes(bytes(range(200)))
-        self.good('recover', data.parent, out, '--jobs', '1')
-        (line,) = self.problems(out)['addressables catalog not readable']
-        self.assertTrue(line.startswith('catalog.bin: it is in the binary form'), line)
+    def test_addressables_keep_their_path_guid_address_and_labels(self):
+        import catalogs, smoke, test_more
+        part = self.root / 'part'
+        def packed(name, objects):
+            smoke.serialized(part, objects)
+            return test_more.unity_fs({name: part.read_bytes()})
+        asset = lambda i: {'preloadIndex': 0, 'preloadSize': 0, 'asset': {'m_FileID': 0, 'm_PathID': i}}
+        units = packed('CAB-units', [(1, 142, {'m_Name': 'units', 'm_AssetBundleName': 'units', 'm_Container': [('assets/units/steel.mat', asset(5))]}), (5, 21, {'m_Name': 'Steel'})])
+        entry = ('Assets/Units/Steel.mat', catalogs.ASSET, 'units/steel', 'units')
+        keys = {'units': [('{Path}/StandaloneWindows64/units_assets_all.bundle', catalogs.BUNDLE, 'units', None)], 'units/steel': [entry], 'ab' * 16: [entry], 'metal': [entry]}
+        json_form, binary_form = catalogs.as_json(keys), catalogs.as_binary(keys)
+        forms = {'json': {'catalog.json': json_form}, 'binary': {'catalog.bin': binary_form}, 'both': {'catalog.json': json_form, 'catalog.bin': binary_form},
+                 'packed': {'catalog.bundle': packed('CAB-catalog', [(1, 142, {'m_Name': 'catalog', 'm_AssetBundleName': 'catalog'}), (2, 49, {'m_Name': 'catalog', 'm_Script': json_form.decode()})])},
+                 'damaged': {'catalog.bin': binary_form[:90]}}
+        for form, files in forms.items():
+            with self.subTest(form):
+                data, out = self.game(form, {'Assets/Main.unity': scene('One', 1.5)}), self.root / f'{form}-project'
+                (data / 'StreamingAssets/aa/StandaloneWindows64').mkdir(parents=True)
+                (data / 'StreamingAssets/aa/StandaloneWindows64/units_assets_all.bundle').write_bytes(units)
+                for name, content in files.items():
+                    (data / 'StreamingAssets/aa' / name).write_bytes(content)
+                self.good('recover', data.parent, out, '--jobs', '1')
+                notes = self.problems(out).get('addressables catalog not readable', [])
+                if form == 'damaged':
+                    self.assertEqual(len(notes), 1)
+                    self.assertTrue(notes[0].startswith('catalog.bin: ') and 'addresses, labels and original GUIDs are lost' in notes[0], notes)
+                    self.assertFalse((out / 'AddressableAssets.tsv').exists())
+                    continue
+                self.assertEqual(notes, [])
+                self.assertIn('m_Name: Steel\n', (out / 'Assets/Units/Steel.mat').read_text(encoding='utf-8'))
+                self.assertIn('guid: ' + 'ab' * 16, (out / 'Assets/Units/Steel.mat.meta').read_text(encoding='utf-8'))
+                self.assertEqual((out / 'AddressableAssets.tsv').read_text(encoding='utf-8').splitlines()[1:], ['Assets/Units/Steel.mat\tunits/steel\tunits\tmetal\t' + 'ab' * 16])
 
     def test_a_project_of_another_tool_is_updated_in_place(self):
         """Changed and new assets, a changed scene and a new one; the writer of new scenes had fallen behind the one for whole games and always failed."""

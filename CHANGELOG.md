@@ -15,6 +15,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   test game's macOS build was recovered, opened in Unity and built for macOS again, with the same plugins and only the usual
   differences.
 
+- Addressables catalogs in the binary form of newer versions (`catalog.bin`), and catalogs packed into a bundle
+  (`catalog.bundle`): the assets get their recorded paths, addresses, groups, labels and the developers' GUIDs, as from
+  `catalog.json`. Tested with made-up catalogs in the three known versions of the form; none that Unity wrote was at hand.
+
 ### Changed
 
 - Sounds compressed as ADPCM are decoded about 40 times faster, to the same bytes.
@@ -68,8 +72,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 - Windows: updating a project of another tool looked for its files under paths written with `\`, which it does not have; folders
   and streaming files got other GUIDs than on Linux and macOS; run from source, a shader with a name outside the Windows code
   page came back as a property list only.
-- A game whose Addressables catalog is in the newer binary form is said to have one that this tool cannot read, instead of
-  nothing being said. One bundle that lies in no folder no longer costs the whole catalog.
+- One bundle that lies in no folder no longer costs the whole Addressables catalog.
 - An export to a `.unitypackage` that fails leaves no half-written file that looks finished.
 - Il2Cpp: some methods came back with other results than the game's. A division by a constant was made of products that only look
   like one, or lost upper bits; half of a register that was already overwritten got its old value back where two ways meet; 8- and

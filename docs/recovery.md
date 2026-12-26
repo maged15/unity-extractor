@@ -18,7 +18,7 @@ made from is judged, not read.
 | **Animation** | Clips keep the exact shipped keys, humanoid muscle curves included. Controllers come back with layers, masks, sub state machines, blend trees and behaviours |
 | **Sound** | Vorbis audio goes back into `.ogg` without being encoded again, and set up so that Unity builds it with the encoder quality the game shipped |
 | **Audio mixers** | Groups, effects, snapshots and exposed parameters |
-| **Addressables** | Groups and addresses, with the developers' own asset GUIDs |
+| **Addressables** | Groups and addresses, with the developers' own asset GUIDs, from `catalog.json`, `catalog.bin` or `catalog.bundle` |
 | **Asset bundles** | The contents of the game's own bundles under `StreamingAssets` become assets too. The bundle files are copied as shipped and are still what the game loads |
 
 Textures and meshes keep their shipped bytes; nothing is converted to PNG and compressed a second time.
