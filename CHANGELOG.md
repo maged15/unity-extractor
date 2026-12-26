@@ -43,6 +43,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 - A game whose Addressables catalog is in the newer binary form is said to have one that this tool cannot read, instead of
   nothing being said. One bundle that lies in no folder no longer costs the whole catalog.
 - An export to a `.unitypackage` that fails leaves no half-written file that looks finished.
+- The window recovered the whole game when "Only scenes" held something other than numbers, such as `0;3`. It now says so and does
+  not start. It also warns before an export replaces a file whose name was typed without `.unitypackage`.
 
 ### Tested
 
