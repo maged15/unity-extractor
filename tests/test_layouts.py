@@ -209,6 +209,39 @@ class Written(unittest.TestCase):
 
 
 class Silence(unittest.TestCase):
+    def test_windows_keeps_the_native_console_handle_even_on_failure(self):
+        with mock.patch.object(sys, 'platform', 'win32'), mock.patch.object(os, 'dup2') as redirect:
+            with self.assertRaisesRegex(ValueError, 'missing'):
+                with layouts.silenced():
+                    raise ValueError('missing')
+            redirect.assert_not_called()
+
+    def test_no_spare_descriptor_does_not_leak_the_copy_of_stdout(self):
+        with mock.patch.object(sys, 'platform', 'linux'), mock.patch.object(os, 'dup', return_value=42), \
+                mock.patch.object(os, 'open', side_effect=OSError), mock.patch.object(os, 'close') as close:
+            with layouts.silenced():
+                pass
+            close.assert_called_once_with(42)
+
+    def test_a_missing_class_is_asked_for_once_until_more_code_is_loaded(self):
+        generate = mock.Mock(return_value=1)
+        native = types.SimpleNamespace(TypeTreeNodeNative=ctypes.c_int, DLL=types.SimpleNamespace(TypeTreeGenerator_generateTreeNodesRaw=generate))
+        with mock.patch.dict(sys.modules, {'TypeTreeGeneratorAPI.TypeTreeGenerator': native}), \
+                mock.patch.object(layouts.TypeTreeGenerator, 'load_dll'), mock.patch.object(signatures, 'saved_only', return_value=b''):
+            class Generator(layouts.ShippedLayouts):
+                def __init__(self):
+                    self.ptr = None
+
+                def __del__(self):
+                    pass
+            g = Generator()
+            for expected in (1, 2):
+                for _ in range(3):
+                    with self.assertRaisesRegex(AssertionError, 'Game.Gun.*Game.dll'):
+                        g.get_nodes('Game.dll', 'Game.Gun')
+                self.assertEqual(generate.call_count, expected)
+                g.load_dll(b'')
+
     def test_threads_that_overlap_leave_the_output_as_it_was(self):
         def quiet(i):
             with layouts.silenced():

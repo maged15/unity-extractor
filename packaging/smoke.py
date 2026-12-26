@@ -102,11 +102,19 @@ def main():
     import UnityPy, fmod_toolkit, numpy, PIL.Image, texture2ddecoder, etcpak, astc_encoder  # noqa: E401,F401
     from UnityPy.export import Texture2DConverter  # noqa: F401
     check('packages load', True)
-    from UnityPy.helpers.TypeTreeGenerator import TypeTreeGenerator
-    g = TypeTreeGenerator(UNITY)
+    from layouts import ShippedLayouts
+    g = ShippedLayouts(UNITY)
     for dll in (app / 'bundled/ilspy/netstandard.dll', app / 'bundled/ilspy/System.Runtime.dll', app / 'bundled/ilspy/System.Private.CoreLib.dll', fixture / 'Game.dll'):      # a game brings its own .NET too
         g.load_dll(dll.read_bytes())
-    names = [n.m_Name for n in g.get_nodes('Game.dll', 'Game.Gun')]
+    # The first native error can cache the console handle. A second write through a stale handle can abort recovery.
+    for name in ('Game.Missing', 'Game.OtherMissing'):
+        try:
+            g.get_nodes_up('Game', name)
+        except AssertionError as error:
+            check(f'missing script {name} is named', name in str(error), error)
+        else:
+            raise SystemExit('the generator found a nonexistent script')
+    names = [n.m_Name for n in g.get_nodes_up('Game', 'Game.Gun').m_Children]
     check('layout generator reads an assembly', {'rounds', 'label'} <= set(names), names)
 
     exe = '.exe' if WINDOWS else ''

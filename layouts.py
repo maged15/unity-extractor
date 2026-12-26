@@ -73,23 +73,20 @@ QUIET = threading.Lock()      # the output is the whole process's: two threads p
 @contextlib.contextmanager
 def silenced():
     """The library prints its own errors, which name nothing: what fails is raised here, and named by whoever asked."""
-    if sys.platform == 'win32':
-      yield
-      return
-    with QUIET:
-        try:
-            sys.stdout.flush()
-            kept, null = os.dup(1), os.open(os.devnull, os.O_WRONLY)
-        except (OSError, AttributeError, ValueError):           # no output to speak of, as in a windowed program
-            yield
-            return
-        try:
-            os.dup2(null, 1)
-            yield
-        finally:
-            os.dup2(kept, 1)
-            os.close(kept)
-            os.close(null)
+    with QUIET, contextlib.ExitStack() as cleanup:
+        # On Windows dup2 invalidates the handle cached by NativeAOT's Console.WriteLine.
+        if sys.platform != 'win32':
+            try:
+                sys.stdout.flush()
+                kept = os.dup(1)
+                cleanup.callback(os.close, kept)
+                null = os.open(os.devnull, os.O_WRONLY)
+                cleanup.callback(os.close, null)
+                os.dup2(null, 1)
+                cleanup.callback(os.dup2, kept, 1)
+            except (OSError, AttributeError, ValueError):       # no output to speak of, as in a windowed program
+                cleanup.close()
+        yield
 
 
 class ShippedLayouts(TypeTreeGenerator):
@@ -104,6 +101,11 @@ class ShippedLayouts(TypeTreeGenerator):
         if name:
             self.__dict__.setdefault('modules', {})[name[1].decode()] = dll
         super().load_dll(dll)
+        self.__dict__.pop('missing', None)
+
+    def load_il2cpp(self, il2cpp, metadata):
+        super().load_il2cpp(il2cpp, metadata)
+        self.__dict__.pop('missing', None)
 
     def homes(self, assembly, fullname):
         """Where a class may be. The engine's built-in scripts name UnityEngine, which only forwards to its modules, and
@@ -118,9 +120,13 @@ class ShippedLayouts(TypeTreeGenerator):
         native = sys.modules['TypeTreeGeneratorAPI.TypeTreeGenerator']
         nodes, count = ctypes.POINTER(native.TypeTreeNodeNative)(), ctypes.c_int()
         with silenced():
-            failed = native.DLL.TypeTreeGenerator_generateTreeNodesRaw(self.ptr, assembly.encode(), fullname.encode(), ctypes.byref(nodes), ctypes.byref(count))
-        if failed:
-            raise AssertionError(f'no layout for {fullname}: it or a class it needs is not in the build ({assembly})')
+            # A missing class can have thousands of instances. Ask (and print the native error) only once.
+            missing = self.__dict__.setdefault('missing', set())
+            key = assembly, fullname
+            if key in missing or native.DLL.TypeTreeGenerator_generateTreeNodesRaw(
+                    self.ptr, assembly.encode(), fullname.encode(), ctypes.byref(nodes), ctypes.byref(count)):
+                missing.add(key)
+                raise AssertionError(f'no layout for {fullname}: it or a class it needs is not in the build ({assembly})')
         try:
             array = ctypes.cast(nodes, ctypes.POINTER(native.TypeTreeNodeNative * count.value)).contents
             return [native.TypeTreeNode(n.m_Type.decode(), n.m_Name.decode(), n.m_Level, n.m_MetaFlag) for n in array]
