@@ -4,9 +4,61 @@ Usage: patch_scenes.py <old game> <new game> <reftypes> <ExportedProject> <out d
 """
 import collections, pickle, sys, time
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pairing import *  # noqa: E402,F403
+
+
+NO_PART = {'m_StaticBatchInfo': {'firstSubMesh': 0, 'subMeshCount': 0}, 'm_StaticBatchRoot': {'m_FileID': 0, 'm_PathID': 0}}
+
+
+def own_meshes(old, osf, new, nsf, asset, pairs, project):
+    """A build merges static objects into one mesh and numbers their parts. In a project that gave the objects meshes of their
+    own again, as a recovery does, these numbers mean nothing: an object keeps its mesh there unless the developers changed it.
+    One that is new or changed gets its own out of the new build, which merge_assets.py writes.
+
+    (whether the project is one, None without merged meshes; {object of the old build: fields as the project has them}; {object of
+    the new build: fields it gets}; the merged meshes that are still drawn from; what to cut out of the others)"""
+    parts = lambda build, sf: [p for p, o in sf.objects.items() if o.type.name == 'MeshRenderer' and build.tree(sf, p)['m_StaticBatchInfo']['subMeshCount']]
+    was, now = parts(old, osf), parts(new, nsf)
+    if not was and not now:
+        return None, {}, {}, set(), []
+    here = {p: int(asset.tree(p)['m_StaticBatchInfo']['subMeshCount']) for p in was if p in asset.docs}
+    if not (0 in here.values() if here else not any((project / 'Assets').rglob('Combined Mesh*'))):
+        return False, {}, {}, set(), []
+    try:
+        import separate
+    except (ImportError, KeyError):
+        raise SystemExit("the objects of this project have meshes of their own instead of the game's merged ones: numpy is needed to compare them") from None
+    rows = lambda build, sf: {x[1]: x for x in separate.scene(SimpleNamespace(b=build), int(sf.name[5:]), keep=True)}
+    before, after, still, cut, known = {}, {}, set(), [], collections.defaultdict(list)
+    for p, x in rows(old, osf).items():
+        if here.get(p) == 0:
+            before[p] = NO_PART
+            mesh = asset.tree(x[2]).get('m_Mesh') if x[2] in asset.docs else None
+            if mesh:
+                text = '{' + ', '.join(f'{k}: {v}' for k, v in mesh.items()) + '}'
+                before[x[2]] = {'m_Mesh': {'raw': text}}
+                if x[5] is None:
+                    known[x[7:9]].append((p, separate.own_space(x), text))
+    for p, y in rows(new, nsf).items():
+        o = pairs.get(p)
+        if y[5] or here.get(o):                              # its part cannot be cut out, or the project draws it from the merged mesh too
+            if o in before:
+                after[p], after[y[2]] = NO_PART, before.get(pairs.get(y[2]), {})
+            elif y[4]:
+                still.add(y[4])
+            continue
+        own = separate.own_space(y)
+        text = next((t for _, x, t in sorted(known[y[7:9]], key=lambda v: v[0] != o) if separate.agree(x, own)), None)
+        if text is None:
+            cut.append(y)
+            text = PLACE.format(OWN_MESH.format(nsf.name), y[2])
+        after[p], after[y[2]] = NO_PART, {'m_Mesh': {'raw': text}}
+        if y[3] not in pairs:
+            after[y[3]] = {'m_StaticEditorFlags': separate.BATCHING_STATIC}
+    return True, before, after, still, cut
 
 
 def run(old, new, project, index, scene, out, old_index=None):
@@ -27,6 +79,7 @@ def run(old, new, project, index, scene, out, old_index=None):
             nxt += 1
     learn = Learner(old, new)
     known = set()
+    apart, before, after, still, cut = own_meshes(old, osf, new, nsf, asset, pairs, project)
 
     def local(pid):
         """Project text for a reference to an object of this scene in the new build."""
@@ -38,6 +91,8 @@ def run(old, new, project, index, scene, out, old_index=None):
         return PLACE.format(nsf.name, pid)
 
     def ref_text(v, node=None):
+        if 'raw' in v:
+            return v['raw']
         t = new.target(nsf, v)
         if t is None:
             return '{fileID: 0}'
@@ -57,12 +112,12 @@ def run(old, new, project, index, scene, out, old_index=None):
 
     edits, added, stats, meshes = {}, {}, collections.Counter(), []
     for pid, obj in nsf.objects.items():
-        if obj.type.name in IGNORED:
+        if obj.type.name in IGNORED or apart and obj.type.name == 'Mesh' and (nsf.name, pid) not in still and new.ident(nsf, pid)[1].startswith('Combined Mesh'):
             continue
         o = pairs.get(pid)
         if o is None or o not in in_doc and not exported(obj):
             if pid in fresh:
-                tree = new.tree(nsf, pid)
+                tree = {**new.tree(nsf, pid), **after.get(pid, {})}
                 added[fresh[pid]] = ut.document(obj.type.value, fresh[pid], new.node(nsf, pid), tree, ref_text)
                 stats['added'] += 1
             else:
@@ -72,7 +127,7 @@ def run(old, new, project, index, scene, out, old_index=None):
             if osf.objects[o].get_raw_data() != obj.get_raw_data():
                 meshes.append((pid, o))
             continue
-        ta, tb = old.tree(osf, o), new.tree(nsf, pid)
+        ta, tb = {**old.tree(osf, o), **before.get(o, {})}, {**new.tree(nsf, pid), **after.get(pid, {})}
         learn.build_side(osf, ta, nsf, tb)
         targets = {(t[1].name, t[2]) for t in (old.target(osf, r) for r in refs_in(ta)) if t and t[1] is not None
                    and (t[1] is not osf or t[2] not in in_doc)}
@@ -103,7 +158,7 @@ def run(old, new, project, index, scene, out, old_index=None):
                 edits[f] = {'set': {'m_Roots': '  m_Roots:\n' + ''.join('  - {fileID: %d}\n' % t for t in now)}, 'del': []}
     stats['removed'] = len(removed)
     pickle.dump({'scene': scene, 'was': osf.name, 'edits': edits, 'added': added, 'removed': removed, 'embedded': meshes,
-                 'fresh': fresh, 'next': nxt, 'pairs': pairs, 'project': {k: dict(v) for k, v in learn.project.items()},
+                 'fresh': fresh, 'next': nxt, 'pairs': pairs, 'apart': apart, 'still': still, 'cut': cut, 'project': {k: dict(v) for k, v in learn.project.items()},
                  'partner': {k: dict(v) for k, v in learn.partner.items()}}, open(out / f'level{index}.tmp', 'wb'))
     (out / f'level{index}.tmp').rename(out / f'level{index}.pkl')
     clash = sum(len(v) > 1 for v in learn.project.values()), sum(len(v) > 1 for v in learn.partner.values())

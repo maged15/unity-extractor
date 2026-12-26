@@ -12,6 +12,7 @@ overrides.json picks the project path of new assets: {"<file or CAB name>/<path 
 """
 import collections, hashlib, json, pickle, re, sys, time, zlib
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pairing import *  # noqa: E402,F403
@@ -60,7 +61,7 @@ class Merge:
         self.files = collections.defaultdict(lambda: {'set': {}, 'add': [], 'del': [], 'whole': []})
         self.copies, self.planned, self.native = set(), {}, {}
         self.fresh, self.stats, self.todo, self.missing = {}, collections.Counter(), collections.defaultdict(list), collections.Counter()
-        self.scripts, self.paths = {}, {}
+        self.scripts, self.paths, self.own, self.own_at = {}, {}, None, {}
 
     # ---- pairing -------------------------------------------------------------------------------
     def pair(self):
@@ -137,7 +138,7 @@ class Merge:
         """Project text for a reference to object `pid` of new-build file `name`; home = GUID of the file being written."""
         key = (name, pid)
         o = self.pairs.get(key)
-        link = self.links.get(o) if o else None
+        link = self.links.get(o) if o else self.own_at.get(key)
         if link is None:
             link = self.made.get(key)
         if link is None:
@@ -179,8 +180,11 @@ class Merge:
             rel = pf.with_capitals(self.given[k], name) + ext
         else:
             rel = f'Assets/{f"AssetBundles/{bundle}/" if bundle else ""}{t}/{pf.file_name(name) or t}{ext}'
-        rel, n = pf.spelled(rel, self.folders), 0
-        first = rel
+        return self.free(rel)
+
+    def free(self, rel):
+        rel = first = pf.spelled(rel, self.folders)
+        n = 0
         while rel.lower() in self.taken:
             n += 1
             rel = pf.numbered(first, n)
@@ -218,6 +222,48 @@ class Merge:
             if other.objects[q].byte_size == sf.objects[pid].byte_size and self.content(other, q) == self.content(sf, pid):
                 return self.links[self.pairs[(other.name, q)]]
         return seen.setdefault((me, self.content(sf, pid)), (sf.name, pid))
+
+    def own_meshes(self):
+        """Objects of merged meshes that need one of their own, in a project where they have them (see patch_scenes.own_meshes): what
+        it is made from. Those of new scenes count too."""
+        found = [pickle.load(open(f, 'rb')) for f in sorted((self.run / 'patches').glob('*.pkl'))]
+        flags = [d['apart'] for d in found if d['apart'] is not None]
+        if not (any(flags) if flags else not any(Path(rel).name.startswith('Combined Mesh') for rel in self.index.values())):
+            return
+        rows, self.still = [x for d in found for x in d['cut']], {k for d in found for k in d['still']}
+        before = {line.split(':', 1)[1] for line in (self.run / 'scenes-old.txt').read_text(encoding='utf-8').splitlines()}
+        listed = next(o for o in self.new.side.file('globalgamemanagers').objects.values() if o.type.name == 'BuildSettings').read_typetree()['scenes']
+        try:
+            import separate
+        except (ImportError, KeyError):                                      # nothing was cut out then either
+            return
+        for i, s in enumerate(listed):
+            if s not in before:
+                rows += separate.scene(SimpleNamespace(b=self.new), i)
+        self.still |= {x[4] for x in rows if x[5] and x[4]}
+        r = self.own = SimpleNamespace(b=self.new, shared=self.shared, version=game_settings.unity_version(self.new.side.data), a=SimpleNamespace(text=False), files={}, w=pf.Writer(self.out),
+                                       log=print, stats=self.stats, free=self.free, refs=self.ref_text, map=lambda f, items: [f(r, x) for x in items],
+                                       same={k for k, o in self.pairs.items() if o not in self.links})        # those have no file to refer to
+        separate.decide(r, rows)
+
+    def write_own(self):
+        if not self.own:
+            return
+        import separate
+        r = self.own
+        separate.place(r, lambda rel, guid, *_: SimpleNamespace(rel=rel, guid=guid))
+        for f in r.files.values():
+            separate.write(r, f)
+        for folder in r.w.folders:                                           # what the project has already keeps its GUID
+            if (self.project / f'{folder}.meta').exists():
+                (self.out / f'{folder}.meta').unlink(missing_ok=True)
+        for (level, p), c in r.batched.items():
+            if c[0] in ('mesh', 'rebuilt'):
+                self.own_at[(OWN_MESH.format(f'level{level}'), p)] = r.rebuilt_at[c[1]] if c[0] == 'rebuilt' else self.links.get(self.pairs.get(c[1:])) or self.made[c[1:]]
+
+    def merged(self, sf, q):
+        """A merged mesh that nothing in the project draws from."""
+        return self.own and sf.objects[q].type.name == 'Mesh' and (sf.name, q) not in self.still and self.new.ident(sf, q)[1].startswith('Combined Mesh')
 
     def assign(self):
         seen = {}
@@ -276,7 +322,7 @@ class Merge:
                     self.made[(sf.name, q)] = (fid, guid, 3)
             for q in sorted(h.rest, key=lambda q: {'MonoBehaviour': 0, 'Sprite': 2}.get(sf.objects[q].type.name, 1)):      # of several with one path, the main one first
                 t = sf.objects[q].type.name
-                if (sf.name, q) in self.pairs or (sf.name, q) in self.inner or sf.objects[q].type.value < 20 or t in ('ResourceManager', 'AssetBundleManifest'):
+                if (sf.name, q) in self.pairs or (sf.name, q) in self.inner or self.merged(sf, q) or sf.objects[q].type.value < 20 or t in ('ResourceManager', 'AssetBundleManifest'):
                     continue
                 if t in NEEDS_CONVERSION:
                     name = self.new.ident(sf, q)[1] or (self.new.tree(sf, q).get('m_ParsedForm') or {}).get('m_Name', '')
@@ -452,7 +498,7 @@ class Merge:
             t0, before = time.time(), collections.Counter(self.stats)
             for q, obj in sf.objects.items():
                 t = obj.type.name
-                if t in IGNORED or (sf.name, q) in self.inner:
+                if t in IGNORED or (sf.name, q) in self.inner or self.merged(sf, q):
                     continue
                 o = self.pairs.get((sf.name, q))
                 if o is None:
@@ -577,7 +623,9 @@ def main():
         m.paths = pf.chosen_paths(sys.argv[sys.argv.index('--paths') + 1])
     m.pair()
     say(f'{len(m.pairs)} objects paired; {dict(m.stats)}')
+    m.own_meshes()
     m.assign()
+    m.write_own()
     say(f'{len(m.made)} new objects in {len(m.fresh)} new files')
     m.compare()
     say(f'{dict(m.stats)}')
@@ -596,7 +644,8 @@ def main():
         print('still to convert:', k, len(v), v[:5])
     for _, line in broken.take():
         print('not readable:', line)
-    pickle.dump({'pairs': m.pairs, 'made': m.made, 'fresh': m.fresh, 'planned': m.planned, 'todo': dict(m.todo), 'missing': dict(m.missing), 'stats': dict(m.stats)},
+    pickle.dump({'pairs': m.pairs, 'made': m.made, 'fresh': m.fresh, 'planned': m.planned, 'todo': dict(m.todo), 'missing': dict(m.missing), 'stats': dict(m.stats),
+                 'own': (m.own.batched, m.own.rebuilt_at, m.own.unmerged - m.still) if m.own else ({}, [], set())},
                 open(Path(run) / 'merge.pkl', 'wb'))
 
 

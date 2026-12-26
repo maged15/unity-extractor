@@ -603,7 +603,7 @@ class Recover:
             plain_ref, ref = ref, self.watched(ref, owner, asked)
         for pid, o in sorted(sf.objects.items()):
             t = o.type.name
-            if t in SKIP or pid in local or pid in owner or t in ENGINE:
+            if t in SKIP or pid in local or pid in owner or t in ENGINE or (sf.name, pid) in self.unmerged:
                 continue
             if t in ('RenderSettings', 'LightmapSettings'):
                 try:
