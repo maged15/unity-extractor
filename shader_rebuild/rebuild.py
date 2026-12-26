@@ -114,39 +114,6 @@ def without_names(dxbc: bytes) -> bytes:
     return dxbc[:24] + struct.pack(f'<II{len(kept)}I', at, len(kept), *offsets) + b''.join(kept)
 
 
-def plain_loops(text: str) -> str:
-    """Without the `continue`s after which nothing of the loop's turn is left anyway. Unity's translator to GLSL and SPIR-V writes
-    broken code for some of them; the program is the same without. Braces are on lines of their own, as d3dasm writes them."""
-    lines = text.split('\n')
-    code = [x.strip() for x in lines]
-    opened, stack = {}, []                              # line of a `}` -> line of its `{`
-    for i, x in enumerate(code):
-        if x == '{':
-            stack.append(i)
-        elif x.startswith('}') and stack:
-            opened[i] = stack.pop()
-    closes = {a: b for b, a in opened.items()}
-
-    def last(i):
-        j = i + 1
-        while j < len(code):
-            if not code[j]:
-                j += 1
-                continue
-            if j not in opened:
-                return False
-            head = code[opened[j] - 1]
-            if re.match(r'(\[\w+(\(\w+\))?\] )?(while|for)\b|do$', head):
-                return True
-            if not (head.startswith(('if', 'else')) or head == '{' or head.endswith((';', '}'))):
-                return False                            # a switch or one of its cases: it would fall through
-            j += 1
-            while j < len(code) and code[j].startswith('else'):     # the other ways of the same `if`
-                j = closes.get(j + 1, len(code)) + 1
-        return False
-    return '\n'.join(x for i, x in enumerate(lines) if code[i] != 'continue;' or not last(i))
-
-
 def decompile(dxbc: bytes, stamp: str) -> str:
     dxbc = without_names(dxbc)
     if stamp is None:
@@ -170,7 +137,7 @@ def decompile(dxbc: bytes, stamp: str) -> str:
     text = out.read_text(encoding='utf-8')
     if 'not decompiled' in text:
         raise RebuildError(f'{sha[:12]}: ' + re.search(r'not decompiled: (.*)', text).group(1))
-    return plain_loops(text)
+    return cross.plain_loops(text)
 
 
 READ_MODE = re.compile(r'\b(nointerpolation|noperspective centroid|noperspective sample|noperspective|centroid|sample) \w+ _i\w+ : (\w+)')

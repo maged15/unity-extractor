@@ -31,7 +31,7 @@ HELPERS = {
     'gl_unpack_half': 'float2 gl_unpack_half(uint v) { return float2(f16tof32(v), f16tof32(v >> 16)); }',
     'gl_wide': 'uint64_t gl_long(double x) { uint l, h; asuint(x, l, h); return (uint64_t)h << 32 | l; }\ndouble gl_double(uint64_t x) { return asdouble((uint)x, (uint)(x >> 32)); }\ndouble gl_double(int64_t x) { return gl_double((uint64_t)x); }',
     'gl_mul_high': 'uint gl_mul_high(uint a, uint b) { uint l = (a & 0xffffu) * (b & 0xffffu), m = (a >> 16) * (b & 0xffffu) + (l >> 16), n = (a & 0xffffu) * (b >> 16) + (m & 0xffffu); return (a >> 16) * (b >> 16) + (m >> 16) + (n >> 16); }\nint gl_mul_high(int a, int b) { return asint(gl_mul_high(asuint(a), asuint(b))) - (a < 0 ? b : 0) - (b < 0 ? a : 0); }',
-    'gl_mod': 'float4 gl_mod(float4 a, float4 b) { return a - b * floor(a / b); }',
+    'gl_mod': '\n'.join(f'{t} gl_mod({t} a, {t} b) {{ return a - b * floor(a / b); }}' for t in ('float', 'float2', 'float3', 'float4')),
     'gl_column': 'float4 gl_column(float4x4 m, uint i) { return float4(m[0][i], m[1][i], m[2][i], m[3][i]); }',
 }
 SAMPLER = re.compile(r'(?P<k>[iu]?)(?P<w>sampler|image|texture|depth)(?P<d>1D|2D|3D|Cube|Buffer|2d|3d|cube)(?P<ms>MS|_ms)?(?P<a>Array|_array)?(?P<s>Shadow)?$')
@@ -51,6 +51,7 @@ class T:
     kind: str = 'num'               # num, struct, tex, sampler, void
     info: dict = field(default_factory=dict)
     low: str = field(default='', compare=False)         # `min16float` and kin: what is declared and converted to
+    thin: bool = field(default=False, compare=False)    # HLSL computes it at reduced precision, though the program does not ask for it
 
     @property
     def text(self):
@@ -108,8 +109,59 @@ def matched(a, b):
     low = a.t.low or b.t.low
     if not low or not all(x.t.low or constant(x) for x in (a, b)):
         return a, b, ''
-    a, b = (x if x.t.low or LITERAL.fullmatch(x.text) else E(f'min16{x.text}', replace(x.t, low=low), x.atom) for x in (a, b))
+    a, b = (x if x.t.low or not x.text[0].isalpha() else E(f'min16{x.text}', replace(x.t, low=low), x.atom) for x in (a, b))
     return a, b, low
+
+
+def joined(args):
+    """The precision of what is computed from `args`: reduced if all of them are, or are literals that fit."""
+    low = next((a.t.low for a in args if a.t.low), '')
+    if low and all(a.t.low or constant(a) for a in args):
+        return {'low': low, 'thin': False}
+    narrow = [a.t.low or a.t.thin for a in args]
+    return {'low': '', 'thin': any(narrow) and all(n or LITERAL.fullmatch(a.text) for n, a in zip(narrow, args))}
+
+
+def widened(e):
+    """`e` said to be read at full precision. The mark goes again (`kept_bits`) unless the bits are asked for: `asuint` takes
+    no 16 bit floats."""
+    return E(f'gl_full{e.t.n}({e.text})', num('float', e.t.n)) if (e.t.low or e.t.thin) and e.t.base == 'float' and e.t.kind == 'num' else e
+
+
+def signs(x):
+    """`sign` of a float: an integer in HLSL, which `asuint` would take for the bits."""
+    return E(f'gl_full{x.t.n}(sign({x.text}))', num('float', x.t.n))
+
+
+def chosen(c, a, b):
+    """A selection. Each value may be read for its bits alone, so both say when they are wider than HLSL takes them for."""
+    how = joined([a, b])
+    if not how['low']:
+        a, b, how = widened(a), widened(b), {}
+    return E(f'{c.p} ? {a.p} : {b.p}', replace(num(a.t.base, max(a.t.n, b.t.n)), **how), False)
+
+
+def said(e):
+    """The text of an integer with its type, for a function that there is for both kinds."""
+    return f'({e.t.base}){e.p}' if e.t.low or LITERAL.fullmatch(e.text) else e.text
+
+
+FULL = re.compile(r'gl_full([1234])\(')
+
+
+def without_marks(text):
+    """The marks of `widened` become a conversion inside `asuint` and nothing elsewhere."""
+    while m := FULL.search(text):
+        end = bits.closing(text, m.end() - 1)
+        inner = text[m.end():end]
+        whole = re.match(r'\w*\(', inner)
+        plain = re.fullmatch(r'[\w.]+', inner) or whole and bits.closing(inner, whole.end() - 1) == len(inner) - 1
+        if text[:m.start()].endswith('asuint('):
+            inner = f'({num("float", int(m[1])).text}){inner if plain else f"({inner})"}'
+        elif not plain and not re.match(r'.*(= |[(,] ?)$', text[:m.start()].rsplit('\n', 1)[-1]):
+            inner = f'({inner})'
+        text = text[:m.start()] + inner + text[end + 1:]
+    return text
 
 
 LITERAL = re.compile(r'-?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?u?')
@@ -266,6 +318,7 @@ class Program:
     """One stage's text, translated. `hlsl(entry)` gives the file."""
 
     inherits = False
+    counts_signed = False
     widened = False                     # whether a value the program computes at reduced precision comes back at full
 
     def __init__(self, text, stage, defines=None):
@@ -363,8 +416,7 @@ class Program:
             a = self.expression()
             self.need(':')
             b = self.expression()
-            n = max(a.t.n, b.t.n)
-            return E(f'{e.p} ? {a.p} : {b.p}', num(a.t.base, n), False)
+            return chosen(e, a, b)
         return e
 
     def binary(self, level):
@@ -377,7 +429,8 @@ class Program:
             n = max(a.t.n, b.t.n)
             base = 'bool' if op in ('==', '!=', '<', '>', '<=', '>=', '&&', '||') else a.t.base
             a, b, low = matched(a, b) if self.inherits else (a, b, '')
-            a = E(f'{a.p} {op} {b.p}', replace(num(base, n), low='' if base == 'bool' else low), False)
+            how = {} if base == 'bool' else joined([a, b])
+            a = E(f'{a.p} {op} {b.p}', replace(num(base, n), low='' if base == 'bool' else low, thin=not low and bool(how.get('low') or how.get('thin'))), False)
         return a
 
     def unary(self):
@@ -388,7 +441,7 @@ class Program:
             word = BY_BITS.fullmatch(e.text)
             if word and op == '-':                                      # the sign is one of the bits
                 return E(f'asfloat(0x{int(word[1], 16) ^ 0x80000000:08x}u)', e.t)
-            return E(f'{op}{e.p}', num('bool' if op == '!' else e.t.base, e.t.n), False)
+            return E(f'{op}{e.p}', num('bool', e.t.n) if op == '!' else replace(num(e.t.base, e.t.n), low=e.t.low, thin=e.t.thin), False)
         if op in ('++', '--'):
             self.next()
             e = self.unary()
@@ -515,7 +568,7 @@ class Program:
         if e.t.dims:
             return E(f'{e.text}[{i.text}]', T(e.t.base, e.t.n, e.t.dims[1:], e.t.kind, e.t.info), True, ('at',))
         if e.t.n > 1:
-            return E(f'{e.p}[{i.text}]', num(e.t.base))
+            return E(f'{e.p}[{i.text}]', replace(num(e.t.base), low=e.t.low, thin=e.t.thin))
         raise Unsupported(f'index into {e.text}')
 
     def member(self, e, name):
@@ -537,7 +590,7 @@ class Program:
             self.need('(')
             return self.method(e, name, self.args())
         if e.t.kind == 'num' and not e.t.dims and re.fullmatch('[xyzw]{1,4}|[rgba]{1,4}', name):
-            return E(f'{e.p}.{name}', replace(num(e.t.base, len(name)), low=e.t.low))
+            return E(f'{e.p}.{name}', replace(num(e.t.base, len(name)), low=e.t.low, thin=e.t.thin))
         raise Unsupported(f'.{name} of {e.text}')
 
     def value(self, text, name, t):
@@ -559,21 +612,22 @@ class Program:
         if name in BITS:
             to, base = BITS[name]
             # `asfloat` takes no 16 bit integers, and `asuint` no 16 bit floats
-            wide = f'({num("float" if a[0].t.base == "float" else "int", a[0].t.n).text}){a[0].p}' if a[0].t.low else a[0].text
+            wide = f'({num("float" if a[0].t.base == "float" else "int", a[0].t.n).text}){a[0].p}' if a[0].t.low or a[0].t.thin else a[0].text
             return E(f'{to}({wide})', num(base, a[0].t.n))
         if name in ('dot', 'length', 'distance'):
-            return E(f'{name}({", ".join(x.text for x in a)})', num(a[0].t.base))
+            return E(f'{name}({", ".join(x.text for x in a)})', replace(num(a[0].t.base), **joined(a)))
         if name in ('any', 'all'):
             return E(f'{name}({a[0].text})', num('bool'))
         if name in ('not', 'select'):
-            return E(f'!{a[0].p}', a[0].t, False) if name == 'not' else E(f'{a[2].p} ? {a[1].p} : {a[0].p}', a[0].t, False)
+            return E(f'!{a[0].p}', a[0].t, False) if name == 'not' else chosen(a[2], a[1], a[0])
         if name == 'mix' and a[2].t.base == 'bool':
-            return E(f'{a[2].p} ? {a[1].p} : {a[0].p}', a[0].t, False)
+            return chosen(a[2], a[1], a[0])
         if name == 'atan' and len(a) == 2:
-            return E(f'atan2({a[0].text}, {a[1].text})', a[0].t)
+            return E(f'atan2({a[0].text}, {a[1].text})', replace(a[0].t, **joined(a)))
         if name == 'mod':
             self.helpers.add('gl_mod')
-            return E(f'({a[0].t.text})gl_mod({a[0].text}, {a[1].text})', a[0].t, False)
+            x, y = (E(f'({num("float", a[0].t.n).text}){e.p}', num('float', a[0].t.n), False) if e.t.low or e.t.n != a[0].t.n else e for e in a)
+            return E(f'gl_mod({x.text}, {y.text})', num('float', a[0].t.n))
         if name in ('packHalf2x16', 'unpackHalf2x16'):
             h = 'gl_pack_half' if name[0] == 'p' else 'gl_unpack_half'
             self.helpers.add(h)
@@ -581,11 +635,17 @@ class Program:
         if name in ('bitfieldInsert', 'bitFieldInsert', 'bitfieldExtract', 'extract_bits', 'insert_bits') and a[0].t.n == 1:
             h = 'gl_insert' if 'nsert' in name else 'gl_extract'
             self.helpers.add(h)
-            return E(f'{h}({", ".join(x.text for x in a)})', a[0].t)
+            return E(f'{h}({", ".join([said(a[0]), *(x.text for x in a[1:])])})', num(a[0].t.base))
         if name in RENAMED or name in SAME:
             n = max(x.t.n for x in a)
-            base = 'bool' if name in ('isnan', 'isinf') else 'uint' if 'irstbit' in RENAMED.get(name, '') and a[0].t.base == 'uint' else a[0].t.base
-            return E(f'{RENAMED.get(name, name)}({", ".join(x.text for x in a)})', num(base, n))
+            base = 'bool' if name in ('isnan', 'isinf') else a[0].t.base
+            if name == 'sign' and base == 'float':
+                return signs(a[0])
+            if RENAMED.get(name) in ('firstbithigh', 'firstbitlow', 'countbits'):       # unsigned in HLSL, also of an `int`
+                base = 'int' if self.counts_signed else base
+                e = E(f'{RENAMED[name]}({a[0].text})', num('uint', n))
+                return e if base == 'uint' else E(f'({num(base, n).text}){e.text}', num(base, n), False)
+            return E(f'{RENAMED.get(name, name)}({", ".join(x.text for x in a)})', replace(num(base, n), **({} if base == 'bool' else joined(a))))
         got = self.dialect_call(name, a)
         if got is None:
             raise Unsupported(f'function {name}')
@@ -812,7 +872,7 @@ class Program:
         """Metal turns integers into floats by itself; said aloud, so that no one takes them for bits."""
         if to.base == 'float' and e.t.base in ('int', 'uint', 'bool') and e.t.kind == 'num' and not to.dims:
             return E(f'({num("float", e.t.n).text}){e.p}', num('float', e.t.n), False)
-        return e
+        return widened(e) if to.base == 'float' and to.kind == 'num' and not to.low and not to.dims else e
 
     def stage_struct(self, name, t):
         return False
@@ -938,6 +998,39 @@ SPACING = {'equal_spacing': 'integer', 'pow2': 'pow2', 'fractional_even_spacing'
 SM5 = re.compile(r'\b(StructuredBuffer|ByteAddressBuffer|RW\w+<|firstbit(?:low|high)|countbits|reversebits|f16tof32|f32tof16|mad|ddx_(?:fine|coarse)|ddy_(?:fine|coarse)|Gather\w*|CalculateLevelOfDetail\w*|SV_SampleIndex|SV_Coverage|InterlockedAdd)\b')
 
 
+def plain_loops(text: str) -> str:
+    """Without the `continue`s after which nothing of the loop's turn is left anyway. Unity's translator to GLSL and SPIR-V writes
+    broken code for some of them; the program is the same without. Braces are on lines of their own, as d3dasm writes them."""
+    lines = text.split('\n')
+    code = [x.strip() for x in lines]
+    opened, stack = {}, []                              # line of a `}` -> line of its `{`
+    for i, x in enumerate(code):
+        if x == '{':
+            stack.append(i)
+        elif x.startswith('}') and stack:
+            opened[i] = stack.pop()
+    closes = {a: b for b, a in opened.items()}
+
+    def last(i):
+        j = i + 1
+        while j < len(code):
+            if not code[j]:
+                j += 1
+                continue
+            if j not in opened:
+                return False
+            head = code[opened[j] - 1]
+            if re.match(r'(\[\w+(\(\w+\))?\] )?(while|for)\b|do$', head):
+                return True
+            if not (head.startswith(('if', 'else')) or head == '{' or head.endswith((';', '}'))):
+                return False                            # a switch or one of its cases: it would fall through
+            j += 1
+            while j < len(code) and code[j].startswith('else'):     # the other ways of the same `if`
+                j = closes.get(j + 1, len(code)) + 1
+        return False
+    return '\n'.join(x for i, x in enumerate(lines) if code[i] != 'continue;' or not last(i))
+
+
 def plain_elements(text):
     """Buffers and group memory whose elements are one number in a struct are declared as that number: Unity's compiler for
     OpenGL loses the sign of a minimum or maximum inside a struct."""
@@ -1052,6 +1145,7 @@ class Writer(Program):
             body, carriers = bits.keep(body, {n for n, t in mine.items() if t.base == 'float' and not t.low and t.kind == 'num'} | shared)
         except ValueError as e:
             raise Unsupported(str(e)) from None
+        body = without_marks(body)
         head = [line.replace('float', 'uint', 1) if line.startswith('groupshared float') and re.split(r'[\[;]', line.split()[2])[0] in carriers else line for line in head]
         head += [f'static {"uint" + t.text[5:] if n in carriers else t.text} {n}{"".join(f"[{d}]" for d in t.dims)};' for n, t in self.private.items()]
         return body, head
@@ -1201,6 +1295,7 @@ class OpenGL(Writer):
     """One stage of an OpenGL, OpenGL ES 3 or ES 2 program."""
 
     inherits = True                     # an operation or constructor has the precision of what goes into it
+    counts_signed = True                # `findMSB` and its kin give an `int`
 
     def __init__(self, text, stage, defines=None):
         if stage == 'geometry':                                     # `gl_in` is the only block of its kind: an array of its own
