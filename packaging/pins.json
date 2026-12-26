@@ -203,6 +203,14 @@
    "https://raw.githubusercontent.com/lz4/lz4/085ae19ef0cf48e0e8a25688482cef69e849acda/lib/LICENSE",
    "8b58c446121a109ccf32edc094bba3010a3d85e4ee3702950db55e4d3e87736c"
   ],
+  "Capstone (in TypeTreeGeneratorAPI)": [
+   "https://raw.githubusercontent.com/capstone-engine/capstone/1d230532840a37ac032c6ab80128238fc930c6c1/LICENSE.TXT",
+   "65e9ed46a59976eda8f5bd1ea79a680dea38dd299c760bc9a8d87a764ef5029b"
+  ],
+  "Capstone: LLVM (in TypeTreeGeneratorAPI)": [
+   "https://raw.githubusercontent.com/capstone-engine/capstone/1d230532840a37ac032c6ab80128238fc930c6c1/LICENSE_LLVM.TXT",
+   "dfdca2d7fdbabfd937f9dc41b7f61647b0e6cb1f9ee767ecb4520f979ebe91da"
+  ],
   "Tpk type tree database (in UnityPy)": [
    "https://raw.githubusercontent.com/AssetRipper/Tpk/e5bfcfd666a25ec028ba0cd2fc44153a2e220dff/License.md",
    "2e4b4c1be7e38d4c2dce751139eb038c173e783fb993b6930b78e7450dab047d"

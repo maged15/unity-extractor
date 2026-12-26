@@ -10,10 +10,7 @@ import lift  # noqa: E402
 import machine  # noqa: E402
 import roles  # noqa: E402
 
-try:
-    DIS = machine.Disassembler('x64')
-except RuntimeError:
-    DIS = None
+DIS = machine.Disassembler('x64')            # not skipped without its library: that hid for four releases that the downloads had none
 
 # invented addresses: methods' code, helpers, slots, a table of addresses, a constructor
 CODE, HELPER, OTHER, NEW = 0x10000, 0x20000, 0x20100, 0x20200
@@ -73,7 +70,6 @@ def runtime(methods, windows=True, fixed=None, helpers=(), imports=None, known=(
     return r.role
 
 
-@unittest.skipIf(DIS is None, 'no Capstone library')
 class Metadata(unittest.TestCase):
     """The helper that looks up what a slot stands for is the one that is handed the slot's address."""
     def role(self, rows, n=3, **kw):
@@ -127,7 +123,6 @@ class Metadata(unittest.TestCase):
         self.assertIsNone(runtime([[lea(RCX, TEXT), call(CTOR), ret]] * 3).get(CTOR))
 
 
-@unittest.skipIf(DIS is None, 'no Capstone library')
 class Objects(unittest.TestCase):
     """What makes an object is told the class by a slot, and a constructor is run on what it returns."""
     def made(self, rows, **kw):
@@ -149,14 +144,12 @@ class Objects(unittest.TestCase):
         self.assertIsNone(self.made([load(RCX, STRING), call(NEW), move(RCX, RAX), call(CTOR)]))
 
 
-@unittest.skipIf(DIS is None, 'no Capstone library')
 class Nothing(unittest.TestCase):
     def test_what_a_test_for_nothing_jumps_to(self):
         got = runtime([[test(RCX), je(1), ret, call(HELPER)]] * 3)
         self.assertEqual(got.get(HELPER), 'null')
 
 
-@unittest.skipIf(DIS is None, 'no Capstone library')
 class Shapes(unittest.TestCase):
     """Helpers that are told by their own code."""
     def role(self, *rows, **kw):
@@ -194,7 +187,6 @@ class Shapes(unittest.TestCase):
         self.assertIsNone(self.role(*rows[:7], raw(0x49, 0x83, 0xf8, 0x1f), *rows[8:]))
 
 
-@unittest.skipIf(DIS is None, 'no Capstone library')
 class Unnamed(unittest.TestCase):
     """A method put into another file as a copy is in no table. It begins with looking up what it refers to, like any method."""
     def role(self, *rows):

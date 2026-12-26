@@ -127,6 +127,14 @@ def main():
     names = [n.m_Name for n in g.get_nodes_up('Game', 'Game.Gun').m_Children]
     check('layout generator reads an assembly', {'rounds', 'label'} <= set(names), names)
 
+    sys.path.insert(0, str(app / 'il2cpp'))
+    import machine
+    try:
+        read = machine.Disassembler('x64')(bytes.fromhex('8d047fc3'), 0x1000)
+    except RuntimeError as error:
+        read = error
+    check('Il2Cpp machine code reader', read == [(0x1000, 3, 'lea', 'eax, [rdi + rdi*2]'), (0x1003, 1, 'ret', '')], read)
+
     exe = '.exe' if WINDOWS else ''
     r = subprocess.run([str(app / f'bundled/ilspy/ilspycmd{exe}'), '--disable-updatecheck', str(fixture / 'Game.dll')], capture_output=True, text=True, timeout=300)
     check('C# decompiler', r.returncode == 0 and 'class Gun' in r.stdout, r.stdout + r.stderr)

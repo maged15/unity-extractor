@@ -156,8 +156,8 @@ def type_tree_generator(work, cache, site, lic):
     home = site / 'TypeTreeGeneratorAPI'
     for old in [*home.glob('*.dll'), *home.glob('*.so')]:
         old.unlink()
-    name = 'TypeTreeGeneratorAPI.dll' if WINDOWS else 'libTypeTreeGeneratorAPI.so'
-    shutil.copy2(out / name, home / name)      # capstone, which only its ARM reader for Il2Cpp would load, stays out
+    for name in ('TypeTreeGeneratorAPI.dll', 'capstone.dll') if WINDOWS else ('libTypeTreeGeneratorAPI.so', 'libcapstone.so'):
+        shutil.copy2(out / name, home / name)       # the second is what il2cpp/machine.py reads machine code with
     lic.add('TypeTreeGeneratorAPI (MIT, built from its source)', (src / 'LICENSE').read_text(encoding='utf-8'))
     assets = json.loads((project.parent / 'obj/project.assets.json').read_text(encoding='utf-8'))
     for key, v in sorted(assets['libraries'].items()):
