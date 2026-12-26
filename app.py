@@ -48,6 +48,18 @@ def game_folder(path):
     return None, None
 
 
+def scene_list(text):
+    """The typed scene numbers as the command takes them ('' for all), or None when they are not written like 0,3,7-9."""
+    parts = [re.sub(r'\s', '', x) for x in text.split(',') if x.strip()]
+    return ','.join(parts) if all(re.fullmatch(r'\d+(-\d+)?', x) for x in parts) else None
+
+
+def package_file(text):
+    """The file that an export under this name writes, or None while there is no name yet."""
+    p = Path(text).expanduser()
+    return None if not p.name else p if p.suffix == '.unitypackage' else p.with_name(p.name + '.unitypackage')
+
+
 def look(path):
     """What can be said about a game without reading all of it."""
     folder, data = game_folder(path)
@@ -353,8 +365,8 @@ class App:
         ttk.Button(row, image=self.t.icon('more', 'soft', 'card'), style='Flat.TButton', command=lambda: step(1)).pack(side='left')
         self.scenes = tk.StringVar(self.root)
         ttk.Entry(row, textvariable=self.scenes, width=12).pack(side='right')
-        ttk.Label(row, text='Only scenes (such as 0,3,7-9)', style='Card.TLabel').pack(side='right', padx=(0, px(8)))
-        self.scenes.trace_add('write', lambda *_: self.tell())
+        ttk.Label(row, text='Only scenes (0,3,7-9)', style='Card.TLabel').pack(side='right', padx=(0, px(8)))
+        self.scenes.trace_add('write', lambda *_: (self.tell(), self.later(self.check_recover)))
         self.words(left, "Use this only with games you own, and don't share what you extract.", 'PageSoft', side='bottom')
 
         self.start_recover = ttk.Button(right, text='Start', style='Main.TButton', command=self.go_recover)
@@ -373,11 +385,11 @@ class App:
 
     def recover_args(self):
         """What to add to `recover <game> <project>`, without what is so anyway."""
-        kind, jobs, scenes = CODE[self.code.current()][0], self.number(self.jobs.get()), self.scenes.get().strip()
+        kind, jobs, scenes = CODE[self.code.current()][0], self.number(self.jobs.get()), scene_list(self.scenes.get())
         args = ['--scripts', kind] if kind != 'auto' else []
         args += [flag for v, flag in self.flags.values() if v.get() == (flag == '--new-prefabs')]
         args += ['--jobs', jobs] if jobs != '4' else []
-        args += ['--scenes', scenes.replace(' ', '')] if re.fullmatch(r'[\d, -]+', scenes) else []
+        args += ['--scenes', self.scenes.get().strip() if scenes is None else scenes] if scenes != '' else []
         return args + (['--editor', self.kept['editor']] if self.kept.get('editor') else [])
 
     def tell(self):
@@ -469,6 +481,9 @@ class App:
                 have, need = free(p), 2.5 * self.sizes.get(str(g['folder']), 0) if g else 0
                 self.say(self.out_note, f'{nice(have)} free' + (f'. A project can need about {nice(need)}, so this may not be enough.' if need > have else ''), 'Warn' if need > have else 'Soft')
         rows = []
+        if scene_list(self.scenes.get()) is None:                       # leaving them out would recover the whole game instead
+            rows.append(('Only scenes', 'Bad', '', 'Write their numbers like 0,3,7-9, or nothing for all scenes.', None))
+            ok = False
         if self.ready is None:
             rows.append(('Python packages', 'Soft', 'looking', '', None))
             self.root.after(300, lambda: self.page == 'recover' and self.check_recover())
@@ -661,14 +676,12 @@ class App:
         real = bool(t) and (Path(t).expanduser() / 'Assets').is_dir()
         self.say(self.pack_note, 'Found' if real else 'This is not a Unity project: it has no Assets folder.' if t else '', 'Good' if real else 'Bad')
         out = self.vars['pack-out'].get().strip()
-        there = bool(out) and Path(out).expanduser().exists()
-        self.say(self.save_note, 'This file exists and will be replaced.' if there else '', 'Warn')
-        self.start_package.state(['!disabled' if real and out and self.picked() else 'disabled'])
+        to = package_file(out)
+        self.say(self.save_note, f'{to.name} exists and will be replaced.' if to and to.exists() else '', 'Warn')
+        self.start_package.state(['!disabled' if real and to and self.picked() else 'disabled'])
 
     def go_package(self):
-        out = Path(self.vars['pack-out'].get().strip()).expanduser()
-        if out.suffix != '.unitypackage':
-            out = out.with_name(out.name + '.unitypackage')
+        out = package_file(self.vars['pack-out'].get().strip())
         args = [self.python, HERE / 'unity_extractor.py', 'package', Path(self.vars['pack-project'].get().strip()).expanduser(), out, *self.picked()] + (['--alone'] if self.alone.get() else []) + ([] if self.code_too.get() else ['--no-scripts'])
         self.begin('Exporting assets', args, lambda code: self.finish('The package is ready' if code == 0 else 'The export did not finish', f'{out}   ·   {nice(out.stat().st_size)}' if code == 0 and out.exists() else 'The last lines below say why.', 'Good' if code == 0 else 'Bad', out.parent))
 
