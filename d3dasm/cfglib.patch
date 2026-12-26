@@ -19,12 +19,14 @@ index b8f235c..27b2f54 100644
      ///
      /// A materialized block receives every pending edge; landing with
 diff --git a/crates/cfglib/src/ir/ast/lift.rs b/crates/cfglib/src/ir/ast/lift.rs
-index d40c501..ba95a4d 100644
+index d40c501..359bfcf 100644
 --- a/crates/cfglib/src/ir/ast/lift.rs
 +++ b/crates/cfglib/src/ir/ast/lift.rs
-@@ -49,6 +49,12 @@ struct LoopContext {
+@@ -48,7 +48,14 @@ struct LoopContext {
+ }
  
  struct LiftState<'a> {
++    dom: &'a DominatorTree,
      pdom: &'a DominatorTree,
 +    /// The dominator tree when branches may also join where only some of
 +    /// their paths meet again; `None` for the ordinary walk.
@@ -35,11 +37,11 @@ index d40c501..ba95a4d 100644
      /// Dominance-proven and explicitly tagged back-edge endpoint pairs.
      ///
      /// Machine frontends normally describe every native jump as
-@@ -267,11 +273,40 @@ fn lift_with_report_by<'a, I, E, O>(
+@@ -267,11 +274,42 @@ fn lift_with_report_by<'a, I, E, O>(
          .collect();
      let order = cfg.reverse_postorder();
      let anchors = try_catch::region_anchors(cfg, &order);
-+    let mut walk = |joins| lift_all(cfg, &pdom, joins, &back_edges, &natural_loops, &anchors, &order, map);
++    let mut walk = |joins| lift_all(cfg, &dom, &pdom, joins, &back_edges, &natural_loops, &anchors, &order, map);
 +    let first = walk(None);
 +    // Exception regions bound what may move; their transfers stay explicit.
 +    if first.1.is_fully_structured() || !cfg.regions().is_empty() {
@@ -58,6 +60,7 @@ index d40c501..ba95a4d 100644
 +#[allow(clippy::too_many_arguments)]
 +fn lift_all<'a, I, E, O>(
 +    cfg: &'a Cfg<I, E>,
++    dom: &DominatorTree,
 +    pdom: &DominatorTree,
 +    joins: Option<&DominatorTree>,
 +    back_edges: &BTreeSet<(u32, u32)>,
@@ -71,6 +74,7 @@ index d40c501..ba95a4d 100644
 -        back_edges: &back_edges,
 -        loops: &natural_loops,
 -        anchors: &anchors,
++        dom,
 +        pdom,
 +        joins,
 +        stops: Vec::new(),
@@ -80,7 +84,7 @@ index d40c501..ba95a4d 100644
          visited: alloc::vec![false; cfg.block_count()],
          goto_targets: BTreeSet::new(),
          labeled_blocks: BTreeSet::new(),
-@@ -356,7 +391,7 @@ fn lift_region<'a, I, E, O>(
+@@ -356,7 +394,7 @@ fn lift_region<'a, I, E, O>(
              result.push(node);
              break;
          }
@@ -89,7 +93,38 @@ index d40c501..ba95a4d 100644
              // Convergence is only silent at `stop`; any other transfer into
              // already-emitted code is a real control transfer.
              push_goto(cfg, state, &mut result, block, GotoReason::RevisitedTarget);
-@@ -423,13 +458,13 @@ fn lift_block<'a, I, E, O>(
+@@ -371,7 +409,10 @@ fn lift_region<'a, I, E, O>(
+             // explicit and the completeness sweep emits the target under
+             // the matching label.
+             if cfg.predecessor_edges(block).len() == 1 && !region_member(cfg, block) {
+-                result.extend(lift_region(cfg, state, block, None, stop, map));
++                // Only what it owns moves along: code that other paths
++                // reach as well would be lost to them.
++                let owned = dominated(state.dom, block);
++                result.extend(lift_region(cfg, state, block, Some(&owned), stop, map));
+             } else {
+                 push_goto(cfg, state, &mut result, block, GotoReason::BoundaryEscape);
+             }
+@@ -397,6 +438,18 @@ fn lift_region<'a, I, E, O>(
+     result
+ }
+ 
++/// The blocks only reached through `block`, itself included.
++fn dominated(dom: &DominatorTree, block: BlockId) -> BTreeSet<BlockId> {
++    let mut owned = BTreeSet::new();
++    let mut open = alloc::vec![block];
++    while let Some(next) = open.pop() {
++        if owned.insert(next) {
++            open.extend(dom.children(next));
++        }
++    }
++    owned
++}
++
+ /// Classify one already-visited block, emit its lifted form, and return the
+ /// block sequential flow continues at (if any).
+ ///
+@@ -423,13 +476,13 @@ fn lift_block<'a, I, E, O>(
      }
  
      if flow == BlockFlowKind::Conditional {
@@ -105,7 +140,7 @@ index d40c501..ba95a4d 100644
          result.push(node);
          return advance_merge(cfg, state, block, allowed_blocks);
      }
-@@ -483,6 +518,11 @@ fn lift_block<'a, I, E, O>(
+@@ -483,6 +536,11 @@ fn lift_block<'a, I, E, O>(
  
      if successor_edges.is_empty() {
          let insts = map_block(cfg, block, map);
@@ -117,7 +152,7 @@ index d40c501..ba95a4d 100644
          if !insts.is_empty() {
              result.push(AstNode::Return {
                  id: block,
-@@ -607,15 +647,78 @@ fn push_goto<I, E, O>(
+@@ -607,15 +665,78 @@ fn push_goto<I, E, O>(
  /// The post-dominator merge of `block`, kept only when it stays inside the
  /// enclosing structural bound.
  fn effective_merge<I, E>(
@@ -199,7 +234,7 @@ index d40c501..ba95a4d 100644
  }
  
  /// Get the in-bound post-dominator merge point if it hasn't been visited yet.
-@@ -634,6 +737,7 @@ fn lift_conditional<'a, I, E, O>(
+@@ -634,6 +755,7 @@ fn lift_conditional<'a, I, E, O>(
      state: &mut LiftState<'_>,
      block: BlockId,
      allowed_blocks: Option<&BTreeSet<BlockId>>,
@@ -207,7 +242,7 @@ index d40c501..ba95a4d 100644
      map: &mut impl FnMut(&'a I) -> O,
  ) -> AstNode<O> {
      let mut true_target = None;
-@@ -647,13 +751,16 @@ fn lift_conditional<'a, I, E, O>(
+@@ -647,13 +769,16 @@ fn lift_conditional<'a, I, E, O>(
      }
  
      let merge = effective_merge(cfg, state, block, allowed_blocks);
@@ -230,7 +265,7 @@ index d40c501..ba95a4d 100644
  
      AstNode::IfThenElse {
          condition: block,
-@@ -669,9 +776,11 @@ fn lift_switch<'a, I, E, O>(
+@@ -669,9 +794,11 @@ fn lift_switch<'a, I, E, O>(
      state: &mut LiftState<'_>,
      block: BlockId,
      allowed_blocks: Option<&BTreeSet<BlockId>>,
@@ -242,7 +277,7 @@ index d40c501..ba95a4d 100644
  
      // Group dispatch edges by target in first-encounter order, and find the
      // explicit default edge (the sequential non-case successor).
-@@ -714,7 +823,9 @@ fn lift_switch<'a, I, E, O>(
+@@ -714,7 +841,9 @@ fn lift_switch<'a, I, E, O>(
      let mut cases = Vec::new();
      for target in case_targets {
          let edges = case_edges.remove(&target.0).unwrap_or_default();
@@ -253,7 +288,7 @@ index d40c501..ba95a4d 100644
          cases.push(SwitchCase {
              id: target,
              edges,
-@@ -722,7 +833,11 @@ fn lift_switch<'a, I, E, O>(
+@@ -722,7 +851,11 @@ fn lift_switch<'a, I, E, O>(
          });
      }
      let default_body = default_target
@@ -267,10 +302,112 @@ index d40c501..ba95a4d 100644
  
      AstNode::Switch {
 diff --git a/crates/cfglib/src/ir/ast/lift/loops.rs b/crates/cfglib/src/ir/ast/lift/loops.rs
-index 7373486..91a91fc 100644
+index 7373486..b153c8a 100644
 --- a/crates/cfglib/src/ir/ast/lift/loops.rs
 +++ b/crates/cfglib/src/ir/ast/lift/loops.rs
-@@ -364,13 +364,13 @@ fn lift_header_body<'a, I, E, O>(
+@@ -195,6 +195,66 @@ fn endless_follow<I, E>(
+     fallback
+ }
+ 
++/// The empty blocks from `from` up to `to`, or `None` when something runs or
++/// branches on the way.
++fn empty_way<I, E>(cfg: &Cfg<I, E>, from: BlockId, to: BlockId) -> Option<Vec<BlockId>> {
++    let mut way = Vec::new();
++    let mut current = from;
++    while current != to {
++        if !cfg.block(current).instructions().is_empty() || way.contains(&current) {
++            return None;
++        }
++        way.push(current);
++        let successors = flow_successors(cfg, current);
++        let [next] = successors.as_slice() else {
++            return None;
++        };
++        current = *next;
++    }
++    Some(way)
++}
++
++/// The first block that every way out of the loop comes to, starting from the
++/// exit `first`: there the code behind the loop begins. An exit that shares no
++/// block with the others, such as one that returns, has no say in it, and
++/// neither has one that goes to an enclosing loop.
++fn meeting_point<I, E>(
++    cfg: &Cfg<I, E>,
++    state: &LiftState<'_>,
++    natural: &NaturalLoop,
++    first: BlockId,
++    allowed_blocks: Option<&BTreeSet<BlockId>>,
++) -> BlockId {
++    let mut exits = BTreeSet::new();
++    for &block in &natural.body {
++        for &eid in cfg.successor_edges(block) {
++            let edge = cfg.edge(eid);
++            if !is_exception_edge(edge.kind()) && !natural.body.contains(&edge.target()) {
++                exits.insert(edge.target());
++            }
++        }
++    }
++    let meet = |exits: &mut dyn Iterator<Item = BlockId>| {
++        exits.fold(first, |met, exit| {
++            core::iter::successors(Some(met), |&block| state.pdom.idom(block))
++                .find(|&block| block == exit || state.pdom.dominates(block, exit))
++                .filter(|&block| block_is_allowed(allowed_blocks, block))
++                .unwrap_or(met)
++        })
++    };
++    let all = meet(&mut exits.iter().copied());
++    if exits.iter().all(|&exit| empty_way(cfg, exit, all).is_some()) {
++        return all;
++    }
++    let outer = |exit: BlockId| {
++        state
++            .loop_stack
++            .iter()
++            .any(|context| context.continue_target == exit.0 || context.follow == Some(exit.0))
++    };
++    meet(&mut exits.iter().copied().filter(|&exit| !outer(exit)))
++}
++
+ /// Lift the loop anchored at `header` (already visited by the caller) and
+ /// return the lifted node with the loop's sequential continuation.
+ pub(super) fn lift_loop<'a, I, E, O>(
+@@ -225,11 +285,29 @@ pub(super) fn lift_loop<'a, I, E, O>(
+         Some(allowed) => natural.body.intersection(allowed).copied().collect(),
+     };
+ 
+-    let shape = classify_loop(cfg, natural, header);
+-    let (follow, continue_target) = match &shape {
+-        LoopShape::While { exit, .. } | LoopShape::SelfLoop { exit, .. } => (Some(*exit), header),
+-        LoopShape::DoWhile { latch, exit, .. } => (Some(*exit), *latch),
+-        LoopShape::Endless => (endless_follow(cfg, natural, allowed_blocks), header),
++    let mut shape = classify_loop(cfg, natural, header);
++    let tested = match &shape {
++        LoopShape::While { exit, .. }
++        | LoopShape::SelfLoop { exit, .. }
++        | LoopShape::DoWhile { exit, .. } => Some(*exit),
++        LoopShape::Endless => None,
++    };
++    let first = tested.or_else(|| endless_follow(cfg, natural, allowed_blocks));
++    let follow = first.map(|first| meeting_point(cfg, state, natural, first, allowed_blocks));
++    if let (Some(exit), Some(follow)) = (tested, follow) {
++        if let Some(empty) = empty_way(cfg, exit, follow) {
++            for block in empty {
++                state.visit(block);
++            }
++        } else {
++            // The other exits pass by code that only the test's exit runs,
++            // so that code belongs before a `break` inside the loop.
++            shape = LoopShape::Endless;
++        }
++    }
++    let continue_target = match &shape {
++        LoopShape::DoWhile { latch, .. } => *latch,
++        _ => header,
+     };
+ 
+     // A multi-block condition chain belongs to the loop's test, not its
+@@ -364,13 +442,13 @@ fn lift_header_body<'a, I, E, O>(
      let has_switch = has_edge_kind(cfg, successor_edges, EdgeKind::SwitchCase);
  
      if is_conditional {
@@ -287,7 +424,7 @@ index 7373486..91a91fc 100644
          if let Some(merge) = advance_merge(cfg, state, header, Some(bound)) {
              body.extend(lift_region(cfg, state, merge, Some(bound), stop, map));
 diff --git a/crates/cfglib/src/ir/ast/lift/tests.rs b/crates/cfglib/src/ir/ast/lift/tests.rs
-index a7a0a13..fa54a36 100644
+index a7a0a13..9db03b6 100644
 --- a/crates/cfglib/src/ir/ast/lift/tests.rs
 +++ b/crates/cfglib/src/ir/ast/lift/tests.rs
 @@ -791,8 +791,8 @@ fn lift_jump_to_the_merge_converges_silently() {
@@ -311,7 +448,7 @@ index a7a0a13..fa54a36 100644
      cfg.add_edge(normal, target, EdgeKind::ConditionalTrue);
      cfg.add_edge(normal, other, EdgeKind::ConditionalFalse);
  
-@@ -823,6 +824,89 @@ fn lift_jump_target_gets_label() {
+@@ -823,6 +824,160 @@ fn lift_jump_target_gets_label() {
      );
  }
  
@@ -394,6 +531,77 @@ index a7a0a13..fa54a36 100644
 +    assert!(report.is_fully_structured(), "{report:?} {ast:?}");
 +    assert!(
 +        has_node_kind(&ast, |n| matches!(n, AstNode::Break { label: None })),
++        "{ast:?}"
++    );
++}
++
++/// if (entry) { while (!head) { body; if (body) break; } } tail
++///
++/// `test` runs only when the loop's own test ends it.
++fn loop_with_two_exits(test: Option<&'static str>) -> (Cfg<MockInst>, BlockId, BlockId) {
++    let mut cfg: Cfg<MockInst> = Cfg::new();
++    let [head, tested, body, broken, latch, tail] = [(); 6].map(|()| cfg.new_block());
++    let entry = cfg.entry();
++    for (block, name) in [(entry, "entry"), (head, "head"), (body, "body"), (tail, "tail")] {
++        cfg.block_mut(block).push(ff(name));
++    }
++    if let Some(name) = test {
++        cfg.block_mut(tested).push(ff(name));
++    }
++    cfg.add_edge(entry, head, EdgeKind::ConditionalTrue);
++    cfg.add_edge(entry, tail, EdgeKind::ConditionalFalse);
++    cfg.add_edge(head, tested, EdgeKind::ConditionalTrue);
++    cfg.add_edge(head, body, EdgeKind::ConditionalFalse);
++    cfg.add_edge(tested, tail, EdgeKind::Fallthrough);
++    cfg.add_edge(body, broken, EdgeKind::ConditionalTrue);
++    cfg.add_edge(body, latch, EdgeKind::ConditionalFalse);
++    cfg.add_edge(broken, tail, EdgeKind::Fallthrough);
++    cfg.add_edge(latch, head, EdgeKind::Back);
++    (cfg, tested, tail)
++}
++
++/// The blocks whose statements the loop holds, and the last node of the tree.
++fn inside_the_loop(ast: &AstNode<MockInst>) -> (Vec<BlockId>, &AstNode<MockInst>) {
++    let AstNode::Sequence { body } = ast else {
++        panic!("a sequence: {ast:?}")
++    };
++    let mut inside = Vec::new();
++    ast.visit(&mut |node| {
++        if let AstNode::Loop { body, .. } = node {
++            for statement in body {
++                statement.visit(&mut |node| {
++                    if let AstNode::Block { id, .. } | AstNode::Return { id, .. } = node {
++                        inside.push(*id);
++                    }
++                });
++            }
++        }
++    });
++    (inside, body.last().expect("the tree is not empty"))
++}
++
++#[test]
++fn the_code_behind_a_loop_with_two_exits_stays_behind_it() {
++    let (cfg, _, tail) = loop_with_two_exits(None);
++    let (ast, report) = lift_with_report(&cfg);
++    assert!(report.is_fully_structured(), "{report:?}");
++    let (inside, last) = inside_the_loop(&ast);
++    assert!(inside.is_empty(), "{ast:?}");
++    assert!(
++        matches!(last, AstNode::Return { id, .. } if *id == tail),
++        "{ast:?}"
++    );
++}
++
++#[test]
++fn code_of_the_tested_exit_alone_runs_before_its_break() {
++    let (cfg, tested, tail) = loop_with_two_exits(Some("tested"));
++    let (ast, report) = lift_with_report(&cfg);
++    assert!(report.is_fully_structured(), "{report:?}");
++    let (inside, last) = inside_the_loop(&ast);
++    assert_eq!(inside, [tested], "{ast:?}");
++    assert!(
++        matches!(last, AstNode::Return { id, .. } if *id == tail),
 +        "{ast:?}"
 +    );
 +}

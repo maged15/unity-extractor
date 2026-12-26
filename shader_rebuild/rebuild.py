@@ -112,6 +112,24 @@ def without_names(dxbc: bytes) -> bytes:
     return dxbc[:24] + struct.pack(f'<II{len(kept)}I', at, len(kept), *offsets) + b''.join(kept)
 
 
+def early_depth(dxbc: bytes) -> bool:
+    """Whether a fragment program was marked `[earlydepthstencil]`: a pixel that the depth buffer hides then writes to no buffer
+    either. The mark is a flag at the start of the code, which d3dasm does not write."""
+    for at in struct.unpack_from(f'<{struct.unpack_from("<I", dxbc, 28)[0]}I', dxbc, 32):
+        if dxbc[at:at + 4] not in (b'SHEX', b'SHDR'):
+            continue
+        end, at = at + 8 + struct.unpack_from('<I', dxbc, at + 4)[0], at + 16
+        while at + 4 <= end:
+            token = struct.unpack_from('<I', dxbc, at)[0]
+            if token & 0x7ff == 106:
+                return bool(token >> 13 & 1)
+            size = struct.unpack_from('<I', dxbc, at + 4)[0] if token & 0x7ff == 53 else token >> 24 & 127        # 53: a table, with its length behind it
+            if not size:
+                break
+            at += 4 * size
+    return False
+
+
 def decompile(dxbc: bytes, stamp: str) -> str:
     dxbc = without_names(dxbc)
     if stamp is None:
@@ -135,6 +153,7 @@ def decompile(dxbc: bytes, stamp: str) -> str:
     text = out.read_text(encoding='utf-8')
     if 'not decompiled' in text:
         raise RebuildError(f'{sha[:12]}: ' + re.search(r'not decompiled: (.*)', text).group(1))
+    text = re.sub(r'^(?=\w+ main\()', '[earlydepthstencil]\n', text, count=1, flags=re.M) if early_depth(dxbc) else text
     return cross.plain_loops(text)
 
 

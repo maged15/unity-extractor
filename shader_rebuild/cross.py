@@ -320,6 +320,7 @@ class Program:
     inherits = False
     counts_signed = False
     widened = False                     # whether a value the program computes at reduced precision comes back at full
+    early = False                       # a pixel hidden by the depth buffer does not run at all: what it would write to buffers stays out
 
     def __init__(self, text, stage, defines=None):
         self.stage = stage
@@ -1126,6 +1127,7 @@ class Writer(Program):
             return self.geometry_file(head, body, ins, outs, own, made, member)
         wrap = ['struct StageIn', '{'] + [member(p, i) for i, p in enumerate(ins)] + ['};'] if ins else []
         wrap += ['struct StageOut', '{'] + [member(p, i) for i, p in enumerate(outs)] + ['};'] if outs else []
+        wrap += ['[earlydepthstencil]'] if self.early and self.stage == 'fragment' else []
         wrap += [f'{"StageOut" if outs else "void"} {entry}({"StageIn i" if ins else ""})', '{']
         for i, p in enumerate(ins):
             if p.name:
@@ -1373,6 +1375,7 @@ class OpenGL(Writer):
                                 self.corners(*port)
                         elif place == 'out' and k in STREAMS:
                             self.output_shape = k
+                self.early |= 'early_fragment_tests' in lay
                 if self.stage == 'hull' and 'vertices' in lay:
                     self.points = int(lay['vertices'].rstrip('uU'), 0)
                 if self.stage == 'domain':
@@ -1765,7 +1768,7 @@ class Metal(Writer):
                 self.next()
                 self.program()
             elif t == '[[':
-                self.attributes()
+                self.early |= 'early_fragment_tests' in self.attributes()
             elif t == ';':
                 self.next()
             elif t in ('constant', 'constexpr') or self.type_of(t) or t in SKIP or t in ('static', 'inline'):
@@ -1853,6 +1856,8 @@ class Metal(Writer):
         return 'return;' if e is None or e.special[:1] == ('flat',) else f'return {e.text};'
 
     def program(self):
+        if self.peek() == '[[':
+            self.early |= 'early_fragment_tests' in self.attributes()
         self.next()                                                 # result type: its struct is declared again inside
         self.next()
         self.need('(')
