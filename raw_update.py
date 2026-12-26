@@ -32,10 +32,10 @@ class Update:
         print(f'[{time.time() - self.t0:.0f}s] {text}', flush=True)
 
     def free(self, rel):
-        p, n = Path(rel), 0
+        first, n = rel, 0
         while (self.project / rel).exists() or (self.out / rel).exists():
             n += 1
-            rel = p.with_name(f'{p.stem}_{n}{p.suffix}').as_posix()
+            rel = pf.numbered(first, n)
         return rel
 
 

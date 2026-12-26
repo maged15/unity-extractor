@@ -32,10 +32,8 @@ class NewScenes(recover.Recover):
         self.index = pickle.load(open(run / 'project-index.pkl', 'rb'))
         self.at = {n: links[o] for n, o in d['pairs'].items() if o in links} | d['made']
         self.taken = {rel.lower() for rel in self.index.values()} | {p.relative_to(out).as_posix().lower() for p in out.rglob('*')}
-        self.code, self.codeless, self.loops, self.folders = None, False, set(), {}      # the project has its code already; looping clips are assets
-        for rel in self.index.values():                                     # its folders keep their spelling
-            for at in (i for i, c in enumerate(rel) if c == '/'):
-                self.folders.setdefault(rel[:at].lower(), rel[:at])
+        self.code, self.codeless, self.loops = None, False, set()           # the project has its code already; looping clips are assets
+        self.folders = pf.spellings(self.index.values())                    # and its folders keep their spelling
         self.m = m = Merge.__new__(Merge)                                   # knows which project file a script is
         m.new, m.project, m.index, m.scripts = new, project, self.index, {}
 

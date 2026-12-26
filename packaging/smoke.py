@@ -41,8 +41,18 @@ def blank(node):
     return 0.0 if kind in ('float', 'double') else False if kind == 'bool' else 0
 
 
-def serialized(path, objects):
-    """A binary asset file with these objects, [(path id, class id, values that are not empty)]."""
+def filled(node, value):
+    """`value` with everything that it leaves out empty."""
+    kids = {k.m_Name: k for k in node.m_Children}
+    if isinstance(value, dict):
+        return {n: filled(k, value[n]) if n in value else blank(k) for n, k in kids.items()}
+    if isinstance(value, list) and 'Array' in kids and node.m_Type != 'map':
+        return [filled(kids['Array'].m_Children[1], v) for v in value]
+    return value
+
+
+def serialized(path, objects, files=()):
+    """A binary asset file with these objects, [(path id, class id, values that are not empty)]. `files`: the names of the files that a reference's m_FileID counts, from 1."""
     import binary_writer
     from UnityPy.helpers.Tpk import get_typetree_node
     from UnityPy.helpers.TypeTreeHelper import write_typetree
@@ -54,7 +64,7 @@ def serialized(path, objects):
         if class_id not in [c for c, _ in types]:
             types.append((class_id, root))
         w = EndianBinaryWriter(endian='<')
-        write_typetree({**blank(root), **values}, root, w)
+        write_typetree(filled(root, values), root, w)
         data += bytes(-len(data) % 8)
         rows.append((path_id, len(data), len(w.bytes), [c for c, _ in types].index(class_id)))
         data += w.bytes
@@ -64,7 +74,7 @@ def serialized(path, objects):
     meta += struct.pack('<i', len(rows))
     for row in rows:
         meta += bytes(-(48 + len(meta)) % 4) + struct.pack('<qqIi', *row)
-    meta += struct.pack('<iii', 0, 0, 0) + b'\0'
+    meta += struct.pack('<ii', 0, len(files)) + b''.join(bytes(21) + name.encode() + b'\0' for name in files) + struct.pack('<i', 0) + b'\0'
     start_at = (48 + len(meta) + 15) // 16 * 16
     head = struct.pack('>IIIIB3x', 0, 0, 22, 0, 0) + struct.pack('>Iqqq', len(meta), start_at + len(data), start_at, 0)
     path.write_bytes(head + meta + bytes(start_at - len(head) - len(meta)) + data)

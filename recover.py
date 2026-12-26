@@ -172,46 +172,15 @@ class Recover:
         listed = broken.tree(by['BuildSettings'])
         numbers = sorted(int(p.name[5:]) for p in self.data.glob('level*') if p.name[5:].isdigit())
         self.scenes = listed['scenes'] if listed else [f'Assets/Scenes/level{i}.unity' for i in numbers]         # their names are lost with that object
-        self.given = {}                       # (file, path id) -> path the game itself records
-        self.bare = set()                     # those of them that come without an extension
         self.variants = collections.defaultdict(list)       # shader -> its other copies
-        if 'ResourceManager' in by:
-            for path, p in (broken.tree(by['ResourceManager']) or {'m_Container': ()})['m_Container']:
-                t = self.b.target(ggm, p)
-                if t and t[1] is not None and (t[1].name, t[2]) not in self.given:
-                    self.given[(t[1].name, t[2])] = f'Assets/Resources/{path}'
-                    self.bare.add((t[1].name, t[2]))
-        self.catalog, read = [], set()
-        for f in [f for name in ('catalog*.json', 'catalog*.bin', 'catalog.bundle') for f in sorted((self.data / 'StreamingAssets').rglob(name))]:
-            if f.with_suffix('') in read:                                          # one catalog in two forms
-                continue
-            try:
-                self.catalog += catalog.decode(f)
-                read.add(f.with_suffix(''))
-            except Exception as e:  # noqa: BLE001
-                self.notes['addressables catalog not readable'].append(f'{f.name}: {type(e).__name__} {e}. Its assets come back from their bundles, but their addresses, labels and original GUIDs are lost')
+        self.catalog, unread = catalog.shipped(self.data)
+        for f, why in unread:
+            self.notes['addressables catalog not readable'].append(f'{f}: {why}. Its assets come back from their bundles, but their addresses, labels and original GUIDs are lost')
         for rel, why in side.bundles_left:
             self.notes['asset bundle not read'].append(f'{rel}: {why}')
         for rel in side.own_bundles:
             self.notes['asset bundle also written as assets: the game still loads the shipped file, so changes to them show only once the bundle is built again'].append(rel)
-        entry = {r['internal'].lower(): r for r in self.catalog}
-        self.catalog_file = {}
-        for sf in side.bundle_files:
-            for o in sf.objects.values():
-                if o.type.name == 'AssetBundle':
-                    for path, info in (broken.tree(o) or {'m_Container': ()})['m_Container']:
-                        p = info['asset']
-                        if p['m_FileID'] or not p['m_PathID']:
-                            continue
-                        r = entry.get(path.lower())
-                        k = (sf.name, p['m_PathID'])
-                        rel = r['internal'] if r else path
-                        if not rel.lower().startswith('assets/'):
-                            rel = 'Assets/' + (rel if '.' in rel.rsplit('/', 1)[-1] else f'AssetBundles/{rel}')
-                        if k not in self.given:
-                            self.given[k] = 'Assets/' + rel[7:]
-                        if r and r['guid']:
-                            self.catalog_file.setdefault(k, r)
+        self.given, self.bare, self.catalog_file = catalog.recorded(self.b, self.catalog)
         self.shared = [side.file(p.name) for p in sorted(self.data.iterdir(), key=lambda p: (p.name != 'resources.assets', len(p.name), p.name)) if p.suffix == '.assets'] + list(side.bundle_files)
         self.log(f'{len(self.scenes)} scenes, {len(self.shared)} asset files, {len(self.given)} assets with a recorded path')
         self.picked()                                  # a wrong scene number is said now, not after minutes
@@ -261,17 +230,10 @@ class Recover:
     # ---- a file, GUID and file ID for every object ----------------------------------------------
     def stem(self, k):
         """The recorded path of an asset without its extension."""
-        rel = self.given[k]
-        return rel if k in self.bare or not re.fullmatch(r'\.\w{1,16}', Path(rel).suffix) else rel[:-len(Path(rel).suffix)]
+        return self.given[k] if k in self.bare else pf.without_extension(self.given[k])
 
     def spell(self, rel):
-        """Folders whose names differ only in capitals are one folder to Unity: all paths use the spelling seen first.
-        What the game's data records is not followed out of the project."""
-        parts = pf.inside(rel).split('/')
-        for n in range(1, len(parts)):
-            f = '/'.join(parts[:n])
-            parts[:n] = self.folders.setdefault(f.lower(), f).split('/')
-        return '/'.join(parts)
+        return pf.spelled(rel, self.folders)
 
     def free(self, rel):
         rel = first = self.spell(rel)
@@ -289,11 +251,7 @@ class Recover:
         if chosen:
             return self.free(chosen)
         if k in self.given:
-            stem = self.stem(k)
-            shown = pf.file_name(self.b.ident(sf, pid)[1].split('/')[-1]) if t != 'MonoScript' else ''
-            if shown and shown.lower() == Path(stem).name.lower():                      # Resources paths are recorded in lower case; the object knows its capitals
-                stem = stem[:len(stem) - len(Path(stem).name)] + shown
-            return self.free(stem + ext)
+            return self.free(pf.with_capitals(self.stem(k), self.b.ident(sf, pid)[1] if t != 'MonoScript' else '') + ext)
         i = self.b.ident(sf, pid)
         name = pf.file_name(i[1].split('/')[-1] if t == 'Shader' else i[1]) or t
         folder = t
