@@ -1,5 +1,5 @@
 """The parts of the window that can be checked without a screen."""
-import base64, re, sys, types, unittest, zlib
+import base64, re, subprocess, sys, types, unittest, unittest.mock, zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
@@ -71,6 +71,14 @@ class Window(unittest.TestCase):
             args = lambda: self.app.App.recover_args(types.SimpleNamespace(code=types.SimpleNamespace(current=lambda: 0), jobs=types.SimpleNamespace(get=lambda: '4'), number=str, flags={}, kept={},
                                                                            scenes=types.SimpleNamespace(get=lambda: text)))
             self.assertEqual(args(), [] if want == '' else ['--scenes', text if want is None else want])
+
+    def test_installed_packages_are_found(self):
+        """The window shows what is missing of requirements.txt. A line it misunderstood made it say that everything is."""
+        run, asked, window = subprocess.run, [], types.SimpleNamespace(python=sys.executable, ready=None)
+        with unittest.mock.patch.object(self.app.subprocess, 'run', lambda line, **more: asked.extend(line[3:]) or run(line, **more)):
+            self.app.App.check_python(window)
+        self.assertEqual(asked, ['UnityPy', 'TypeTreeGeneratorAPI', 'fmod_toolkit', 'numpy', 'Pillow', 'texture2ddecoder'])
+        self.assertEqual(window.ready, [])
 
     def test_an_export_names_the_file_it_writes(self):
         for text, want in ('a/Tank', 'Tank.unitypackage'), ('a/Tank.unitypackage', 'Tank.unitypackage'), ('a/Tank 1.2', 'Tank 1.2.unitypackage'):

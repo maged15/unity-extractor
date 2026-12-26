@@ -30,6 +30,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 
 ### Fixed
 
+- **The downloads recovered no code of Il2Cpp games**, in every version up to 0.3.1: the library that reads machine code
+  (Capstone) was left out of them. Such projects came back without scripts and without the values of their components, and
+  the report said "the Capstone library was not found". It is in the downloads now. Who ran the tool from source had it.
 - Shaders from Direct3D 11, the code of nearly every Windows game: **code could be lost.** Where a `switch` or an `if` held a loop
   that ends in two places (its condition and a `break`), what follows it was written into the `break` alone, so every other way
   through the program skipped it, without an error. In other places the same fault refused the shader ("control flow did not
@@ -98,6 +101,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 ### Tested
 
 - Every push is checked for names that do not exist and for imports and values that nobody uses, and what this found is gone.
+- A download is not published unless it can read Il2Cpp machine code. The tests that need Capstone fail without it now; they
+  were skipped before.
 - The Il2Cpp recovery of plain calculations, against the processor: `tests/il2cpp_fuzz/run.py` writes random methods, compiles them
   with clang or gcc, recovers them and compares what both return. In the last runs none of about 25,000 recovered methods differed.
   519 of them are kept with their machine code and run as unit tests. Objects, strings and calls are not part of this.

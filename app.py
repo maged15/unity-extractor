@@ -408,7 +408,7 @@ class App:
 
     def check_python(self):
         """Whether the Python packages the extractor needs are there."""
-        need = [re.split(r'[=<>]', l)[0].strip() for l in (HERE / 'requirements.txt').read_text(encoding='utf-8').splitlines() if l.strip()]
+        need = list(dict.fromkeys(re.findall(r'(?m)^\w[\w-]*', (HERE / 'requirements.txt').read_text(encoding='utf-8'))))         # the names alone; one can have a line for older Pythons too
         code = 'import importlib.util as u, os, sys; sys.path += [p for p in [os.environ.get("UNITY_EXTRACTOR_NUMPY")] if p]; print(",".join(n for n in sys.argv[1:] if u.find_spec({"Pillow": "PIL"}.get(n, n)) is None))'
         try:
             r = subprocess.run([self.python, '-c', code, *need], capture_output=True, encoding='utf-8', errors='replace', timeout=60, **HIDDEN)
