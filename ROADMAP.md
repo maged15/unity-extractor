@@ -21,7 +21,7 @@ and [not there yet](README.md#not-there-yet).
 - Tessellation from Metal.
 - Sprites packed turned by 90 degrees or scaled down.
 - Android and web packages.
-- Testing with game folders from macOS.
+- A released game built for macOS.
 
 ## Not planned
 

@@ -883,6 +883,10 @@ class MetalKernels(unittest.TestCase):
                      'RWByteAddressBuffer Raw;', 'GroupMemoryBarrierWithGroupSync();', 'DeviceMemoryBarrier();', 'AllMemoryBarrierWithGroupSync();', 'Raw.Store('):
             self.assertIn(line, text)
 
+    def test_elements_of_one_number_are_declared_as_it(self):
+        self.assertEqual(cross.only_values('Out[In[k].value[0]].value[(0 >> 2)] = In[Out[1].value[0]].value[0];', 'Out'), 'Out[In[k].value[0]] = In[Out[1]].value[0];')
+        self.assertIsNone(cross.only_values('Item x = Out[3];', 'Out'))             # used as a whole: it stays a struct
+
     def test_a_table_of_constants(self):
         text = self.body('u_xlat0 = ImmCB_0[int(u_xlatu1)].y;', 'constant float4 ImmCB_0[2] =\n{\n\tfloat4(1.0,0.0,0.0,0.0),\n\tfloat4(0.0,1.0,0.0,0.0)\n};')
         self.assertIn('static const float4 ImmCB_0[2] = {float4(1.0, 0.0, 0.0, 0.0), float4(0.0, 1.0, 0.0, 0.0)};', text)

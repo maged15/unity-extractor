@@ -79,11 +79,19 @@ def library(guid, orders=None, apart=False):
 
 def native_library(guid, cpu='x86_64'):
     """A native Windows DLL: used in 64-bit Windows players and in the Windows editor."""
-    target = 'Win64' if cpu == 'x86_64' else 'Win'
-    return HEAD.format(guid) + 'PluginImporter:\n  externalObjects: {}\n  serializedVersion: 2\n  iconMap: {}\n  executionOrder: {}\n  defineConstraints: []\n' \
+    return plugin(guid, 'Windows', 'Win64' if cpu == 'x86_64' else 'Win', cpu)
+
+
+def mac_library(guid, folder=False):
+    """A native macOS plugin, a .dylib or the folder of a .bundle: used in macOS players and in the macOS editor."""
+    return plugin(guid, 'OSX', 'OSXUniversal', 'AnyCPU', folder)
+
+
+def plugin(guid, system, target, cpu, folder=False):
+    return HEAD.format(guid) + ('folderAsset: yes\n' if folder else '') + 'PluginImporter:\n  externalObjects: {}\n  serializedVersion: 2\n  iconMap: {}\n  executionOrder: {}\n  defineConstraints: []\n' \
         '  isPreloaded: 0\n  isOverridable: 1\n  isExplicitlyReferenced: 0\n  validateReferences: 1\n  platformData:\n' \
         '  - first:\n      Any: \n    second:\n      enabled: 0\n      settings: {}\n' \
-        f'  - first:\n      Editor: Editor\n    second:\n      enabled: 1\n      settings:\n        CPU: {cpu}\n        DefaultValueInitialized: true\n        OS: Windows\n' \
+        f'  - first:\n      Editor: Editor\n    second:\n      enabled: 1\n      settings:\n        CPU: {cpu}\n        DefaultValueInitialized: true\n        OS: {system}\n' \
         f'  - first:\n      Standalone: {target}\n    second:\n      enabled: 1\n      settings:\n        CPU: {cpu}\n' + TAIL
 
 

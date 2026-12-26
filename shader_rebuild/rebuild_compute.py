@@ -82,6 +82,7 @@ def translate(variant: dict, unique: dict, language: str, widened: list) -> str:
     inline = {s['bindPoint']: s['sampler'] for s in unique['builtinSamplers'] if s['sampler'] & UNSET != UNSET}
     for t in sorted(unique['textures'], key=lambda t: -len(t['generatedName'])):
         name = t['generatedName'] or t['name']
+        name = name.removeprefix('hlslcc_zcmp')                     # a texture read with a comparison, declared without that mark
         joined = re.fullmatch(r'.+TEX_with_SMP(sampler\w+)', name)
         sampler = naming._sampler_name(inline[t['bindPoint']]) if t['bindPoint'] in inline else joined[1] if joined else None
         if sampler:
@@ -90,7 +91,7 @@ def translate(variant: dict, unique: dict, language: str, widened: list) -> str:
             text = re.sub(rf'(?<!\w){re.escape(name)}(?!\w)', t['name'], text)
     lines, seen = [], set()
     for line in text.split('\n'):
-        if re.match(r'(SamplerState|Texture\w+<\w+>) \w+;$', line):
+        if re.match(r'(Sampler\w*State|Texture\w+<\w+>) \w+;$', line):
             if line in seen:
                 continue
             seen.add(line)

@@ -4,7 +4,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / 'shader_rebuild'), str(ROOT / 'il2cpp')]
-import animation_clips, broken, game_settings, project_text, recover, restore_burst, smolv, unpack  # noqa: E401,E402
+import animation_clips, broken, game_settings, project_files, project_text, recover, restore_burst, smolv, unpack  # noqa: E401,E402
 import assembly  # noqa: E402
 import UnityPy  # noqa: E402
 import compare_player_data as cpd  # noqa: E402
@@ -199,6 +199,24 @@ class NativeFilesTest(unittest.TestCase):
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_bytes(b'x')
             self.assertEqual({f.name for f in game_settings.native_files(Path(d), {'left.dll'})}, {'libgame.so', 'game.dll'})
+
+    def test_a_macos_game_keeps_its_plugins_beside_its_resources(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d) / 'Game.app/Contents/Resources/Data'
+            data.mkdir(parents=True)
+            for f in ('libsound.dylib', 'store.bundle/Contents/MacOS/store', 'store.bundle/Contents/Info.plist', 'left.bundle/Contents/MacOS/left', 'lib_burst_generated.bundle'):
+                p = Path(d) / 'Game.app/Contents/PlugIns' / f
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b'x')
+            w = project_files.Writer(Path(d) / 'project')
+            r = types.SimpleNamespace(data=data, w=w, catalog=None, skip_plugins={'left.bundle'}, stats=collections.Counter())
+            game_settings.loose(r)
+            made = {str(p.relative_to(w.root / 'Assets/Plugins')) for p in (w.root / 'Assets/Plugins').rglob('*') if p.is_file()}
+            self.assertEqual(made, {'libsound.dylib', 'libsound.dylib.meta', 'store.bundle.meta', 'store.bundle/Contents/MacOS/store', 'store.bundle/Contents/Info.plist'})
+            self.assertEqual(r.stats['native plugins'], 2)
+            meta = (w.root / 'Assets/Plugins/store.bundle.meta').read_text()
+            self.assertIn('folderAsset: yes\nPluginImporter:', meta)
+            self.assertIn('Standalone: OSXUniversal', meta)
 
 
 if __name__ == '__main__':

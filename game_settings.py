@@ -303,9 +303,14 @@ def written_by_packages(project):
 
 def native_files(data, skip):
     """The native plugins of the game that the project gets: not the library of Burst, which every build makes anew and refuses to write twice."""
-    plugins = data / 'Plugins'
-    return [f for f in sorted(plugins.rglob('*')) if f.is_file() and f.name.lower() not in skip
-            and not any(x.split('.')[0] == 'lib_burst_generated' for x in f.relative_to(plugins).parts)] if plugins.exists() else []
+    plugins = plugin_folder(data)
+    left = lambda parts: any(x.split('.')[0] == 'lib_burst_generated' for x in parts) or {x.lower() for x in parts} & set(skip)
+    return [f for f in sorted(plugins.rglob('*')) if f.is_file() and not left(f.relative_to(plugins).parts)] if plugins.exists() else []
+
+
+def plugin_folder(data):
+    """Where the build put them. A macOS game has them beside its Resources: <Name>.app/Contents/PlugIns."""
+    return data.parents[1] / 'PlugIns' if data.parts[-3:] == ('Contents', 'Resources', 'Data') else data / 'Plugins'
 
 
 def loose(r):
@@ -320,13 +325,28 @@ def loose(r):
             shutil.copyfile(f, w.root / to)
             Path(f'{w.root / to}.meta').write_text(pf.default(pf.guid_for(to)), encoding='utf-8', newline='\n')
             r.stats['streaming files'] += 1
-    plugins = data / 'Plugins'
+    plugins, bundles = plugin_folder(data), set()
     for f in native_files(data, r.skip_plugins):
         rel = f.relative_to(plugins)
         to = f'Assets/Plugins/{rel}'
+        bundle = next((p for p in reversed(rel.parents) if p.suffix == '.bundle'), None)
+        if bundle:                                                  # macOS: a folder that Unity takes for one plugin, with one .meta
+            whole = f'Assets/Plugins/{bundle}'
+            (w.root / to).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(f, w.root / to)
+            if bundle not in bundles:
+                bundles.add(bundle)
+                w.folder(Path(whole).parent)
+                Path(f'{w.root / whole}.meta').write_text(pf.mac_library(pf.guid_for(whole), True), encoding='utf-8', newline='\n')
+                r.stats['native plugins'] += 1
+            continue
         w.folder(Path(to).parent)
         shutil.copyfile(f, w.root / to)
         g = pf.guid_for(to)
+        if f.suffix == '.dylib':
+            Path(f'{w.root / to}.meta').write_text(pf.mac_library(g), encoding='utf-8', newline='\n')
+            r.stats['native plugins'] += 1
+            continue
         Path(f'{w.root / to}.meta').write_text(pf.native_library(g, 'x86' if rel.parts[0] == 'x86' else 'x86_64') if f.suffix == '.dll' else pf.default(g), encoding='utf-8', newline='\n')
         r.stats['native plugins'] += 1
     if r.catalog:

@@ -1051,6 +1051,8 @@ class Vulkan(Writer):
             v, c = self.use(a[6]), self.use(a[7])
             args = [c.text, v.text]
         else:
+            if op in (236, 238) and p.t.base == 'uint':              # Unity's compiler for Vulkan never makes one: it loses the sign itself
+                raise Unsupported('a signed minimum or maximum')
             args = [('-' if op == 235 else '') + self.use(a[5]).p]
         self.changing('memory')
         old = self.fresh(t)

@@ -938,6 +938,36 @@ SPACING = {'equal_spacing': 'integer', 'pow2': 'pow2', 'fractional_even_spacing'
 SM5 = re.compile(r'\b(StructuredBuffer|ByteAddressBuffer|RW\w+<|firstbit(?:low|high)|countbits|reversebits|f16tof32|f32tof16|mad|ddx_(?:fine|coarse)|ddy_(?:fine|coarse)|Gather\w*|CalculateLevelOfDetail\w*|SV_SampleIndex|SV_Coverage|InterlockedAdd)\b')
 
 
+def only_values(text, name):
+    """`name[i].value[0]` becomes `name[i]`; None if an element is used as a whole."""
+    if not text:
+        return None
+    out, at = [], 0
+    for m in re.finditer(rf'(?<![\w.]){name}\[', text):
+        if m.start() < at or text[:m.start()].rsplit('\n', 1)[-1].startswith('groupshared '):
+            continue
+        end = closing(text, m.end() - 1)
+        if not text.startswith('.value[', end):
+            return None
+        # what is between the brackets can hold another element of the same buffer
+        inside = only_values(text[m.end():end - 1], name)
+        if inside is None and text[m.end():end - 1]:
+            return None
+        out += [text[at:m.end()], inside or '', ']']
+        at = closing(text, end + 6)
+    return ''.join(out) + text[at:]
+
+
+def closing(text, k):
+    """The place after the bracket that closes the one at k."""
+    depth = 0
+    while True:
+        depth += (text[k] == '[') - (text[k] == ']')
+        k += 1
+        if not depth:
+            return k
+
+
 class Writer(Program):
     """The parts both languages end with: resources, the ports, and an entry that fills and returns them."""
 
@@ -982,7 +1012,7 @@ class Writer(Program):
         if self.stage == 'compute':
             sig = ', '.join(f'{p.t.text} {p.name}_in : {p.semantic}' for p in ins)
             wrap = [f'[numthreads({", ".join(map(str, self.group))})]', f'void {entry}({sig})', '{'] + [f'\t{p.name} = {p.name}_in;' for p in ins] + ['\tgl_main();', '}']
-            return '\n'.join(head) + '\n\n' + body + '\n\n' + '\n'.join(wrap) + '\n'
+            return self.plain_elements('\n'.join(head) + '\n\n' + body + '\n\n' + '\n'.join(wrap) + '\n')
         member = lambda p, i: f'\t{p.how + " " if p.how else ""}{STORED.get(p.name) or p.t.text} m{i}{"".join(f"[{d}]" for d in p.t.dims)} : {p.semantic};'
         if self.stage in ('hull', 'domain'):
             return self.tessellation_file(head, body, ins, outs, own, made, member)
@@ -999,6 +1029,22 @@ class Writer(Program):
         if outs:
             wrap += ['\tStageOut o;'] + [f'\to.m{i} = {fitted(p.name, made[p.semantic].t if p.semantic in made else p.t, p.t)};' if p.name else f'\to.m{i} = ({p.t.text})0;' for i, p in enumerate(outs)] + ['\treturn o;']
         return '\n'.join(head) + '\n\n' + body + '\n\n' + '\n'.join([*wrap, '}']) + '\n'
+
+    def plain_elements(self, text):
+        """Buffers and group memory whose elements are one number in a struct are declared as that number: Unity's compiler for
+        OpenGL loses the sign of a minimum or maximum inside a struct."""
+        for name, fields in self.structs.items():
+            t = fields.get('value')
+            whole = f'struct {name}\n{{\n\t{t.text} value[1];\n}};\n' if t and len(fields) == 1 and t.kind == 'num' and t.n == 1 and t.dims == (1,) else None
+            if not whole or whole not in text:
+                continue
+            rest = text.replace(whole, '')
+            new = re.sub(rf'(StructuredBuffer<|groupshared ){name}\b', rf'\g<1>{t.text}', rest)
+            for held in re.findall(rf'(?:StructuredBuffer<{name}>|groupshared {name}) (\w+)[;\[]', rest):
+                new = only_values(new, held)
+            if new and not re.search(rf'\b{name}\b', new):
+                text = new
+        return text
 
     def kept_bits(self, body, head):
         """Variables that hold integer bits become uint (bits.py). Inputs, outputs and built-ins stay as they are declared."""
@@ -1770,11 +1816,7 @@ class Metal(Writer):
             self.scope[0][name] = E(n, f)
         elif ref == '*':
             rw = 'const' not in words and 'device' in words
-            if t.kind == 'struct' and self.one_word(t):
-                base = self.structs[t.base]['value'].base
-                self.resources[name] = Resource(name, 'buffer', f'{"RW" if rw else ""}StructuredBuffer<{base}> {name};', rw)
-                self.scope[0][name] = E(name, T(base, 1, (0,)), True, ('word',))
-            elif t.kind == 'struct':
+            if t.kind == 'struct':
                 self.shown.add(t.base)
                 self.resources[name] = Resource(name, 'buffer', f'{"RW" if rw else ""}StructuredBuffer<{t.base}> {name};', rw)
                 self.scope[0][name] = E(name, T(t.base, 1, (0,), 'struct'))
@@ -1822,23 +1864,7 @@ class Metal(Writer):
             seen.add('float' if before == ['as_type', '<', 'float', '>', '('] or after == ['=', 'as_type', '<', 'uint', '>'] else 'uint')
         return 'uint' if len(seen) != 1 else seen.pop()
 
-    def one_word(self, t):
-        """Whether elements of this type are one number. They are declared as that: Unity's compiler for OpenGL loses the sign
-        of a minimum or maximum inside a struct."""
-        fields = self.structs[t.base]
-        return self.stage == 'compute' and list(fields) == ['value'] and fields['value'].dims == (1,)
-
-    def member(self, e, name):
-        if e.special and e.special[0] == 'worditem' and name == 'value':
-            self.need('[')                                          # `buffer[i].value[(0x0 >> 2)]`: there is no other
-            self.expression()
-            self.need(']')
-            return E(e.text, e.t)
-        return super().member(e, name)
-
     def index(self, e, i):
-        if e.special and e.special[0] == 'word':
-            return E(f'{e.text}[{i.text}]', num(e.t.base), True, ('worditem',))
         if e.special and e.special[0] == 'typed':
             text = f'{e.text}[{i.text}]'
             return E(f'asuint({text})' if e.special[1] == 'float' else text, num('uint'), True, ('typeditem', text, e.special[1]))
@@ -1894,12 +1920,9 @@ class Metal(Writer):
             t = replace(t, dims=self.dims())
             if name in self.signed and t.base == 'uint':
                 t = replace(t, base='int')
-            word = t.kind == 'struct' and self.one_word(t)
-            if word:
-                t = T(self.structs[t.base]['value'].base, 1, t.dims)
             self.shown |= {t.base} if t.kind == 'struct' else set()
             self.resources[name] = Resource(name, 'shared', f'groupshared {t.text} {name}{"".join(f"[{d}]" for d in t.dims)};')
-            self.scope[-1][name] = E(name, t, True, ('word',) if word else ())
+            self.scope[-1][name] = E(name, t)
             return ''
         if self.peek() == 'constexpr' and self.peek(1) == 'sampler':     # an inline sampler: Unity makes it again from its name
             self.at += 2

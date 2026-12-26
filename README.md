@@ -93,7 +93,7 @@ ignore rule like `*~` leaves these folders out.
 
 | | Works | Not yet |
 |---|---|---|
-| **Game folders** | Windows and Linux, also builds packed into one `data.unity3d`. Those from macOS are untested | Android, web and console builds |
+| **Game folders** | Windows and Linux, also builds packed into one `data.unity3d`. From macOS only the small test game (Mono) was tried | Android, web and console builds |
 | **Unity versions** | 2022.3, which most of the work was done with. 2019.4 with two games, 2020.3 with one. 2023.2 with one game, not opened in Unity yet | 6000.3: recovered without its code. 6000.6: only some scenes came back. Other versions are untried |
 | **Code** | Mono. Il2Cpp for 64-bit x86, with [limits](#not-there-yet): not every method comes back, and some can be wrong | Il2Cpp for ARM |
 | **Shaders** | Direct3D 11, Direct3D 12, Vulkan, Metal, OpenGL, OpenGL ES | Some features of shader model 6, listed [below](#not-there-yet). DXIL was tested with shaders made for it, not yet with a game that ships it |
@@ -115,7 +115,7 @@ ignore rule like `*~` leaves these folders out.
 short time. The large game has not been built again since the last fixes. In detail:
 
 - **A small game made for testing** (Unity 2022.3) was recovered from nothing, opened and built in Unity, and the result
-  compared with the original.
+  compared with the original. Its macOS build (Mono, Metal shaders, two native plugins) too; nothing was run on a Mac.
 - **One large released game** (Unity 2022.3, Mono, Built-in Render Pipeline, Windows x64, Addressables, 166 scenes) is
   recovered completely, without a reference that leads nowhere. Unity opened the project and built it with all 166 scenes.
   Every object of that build was compared with the shipped game: 98.8 % of the 309,523 objects in its bundles and 98.5 %
@@ -156,7 +156,7 @@ a build made with Unity 6000.6 (some scenes and all shaders). Values in four of 
 shipped ones. Every Direct3D 11 shader of both could be decompiled, and a random sample of 640 programs gave the same
 results as the shipped ones. Expect other games and versions to need changes.
 
-Works with a game folder from Windows, Linux or macOS (macOS untested), and with builds packed into one `data.unity3d`.
+Works with a game folder from Windows, Linux or macOS (from macOS only a small test game was tried), and with builds packed into one `data.unity3d`.
 Android and web packages are not supported.
 
 ## Not there yet
@@ -200,7 +200,10 @@ Work in progress. This list is meant to be complete; the [issues](https://github
   - from Direct3D 12 with shader model 6 (`use_dxc`, DXIL): ray tracing and ray queries, mesh shaders, arrays of textures or
     buffers and the descriptor heap, register spaces, 16 and 64 bit values in buffers, prefix operations over chosen lanes,
     sampler feedback, and gradients in a compute program. Programs compiled to DXBC, Unity's default, are read like Direct3D 11
-  - from Metal: tessellation, and compute shaders that write a typed buffer with several values in each element
+  - from Metal: tessellation, and compute shaders that write a typed buffer with several values in each element,
+    or use one buffer for both signed and unsigned minima or maxima
+  - Unity 2020.3 compiles `firstbithigh` for Vulkan and OpenGL to another number, and does it again with recovered code: such a
+    compute shader gives the game's numbers in Unity 2022.3, not in 2020.3
     (`RWBuffer<float4>`), because Unity's Metal code keeps only the last value
 - **Shaders that can draw differently.** On the graphics API they come from, recovered shaders drew the same as their originals
   in nearly every test. On another one there are limits:

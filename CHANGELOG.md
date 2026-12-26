@@ -11,6 +11,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
   barriers, inline samplers and constant tables. The 21 test kernels were compiled for Metal, recovered, and compared with
   their originals on Vulkan and OpenGL. All but one give the same bytes; in that one Unity's own Metal code shifts a signed
   number as if it had no sign, and the recovered kernel does the same. Nothing was run on a Mac.
+- Games built for macOS: native plugins (`.dylib`, `.bundle`) come back. They were left out without a word before. The small
+  test game's macOS build was recovered, opened in Unity and built for macOS again, with the same plugins and only the usual
+  differences.
+
+### Fixed
+
+- Compute shaders from OpenGL code: a texture read with an inline comparison sampler got a name of its own and stayed empty.
+
+### Tested
+
+- Compute shaders from Unity 2020.3, with builds made by that version: all 21 test kernels come back, from Vulkan and from OpenGL
+  code, and return what the shipped programs returned. Unity 2020.3 itself compiles `firstbithigh` for Vulkan and OpenGL to another
+  number than later versions do, and does so again with the recovered code: a kernel that uses it gives the game's numbers in
+  Unity 2022.3, not in 2020.3.
 
 ## 0.3.1 - 2026-12-26
 
