@@ -3,6 +3,17 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). What is proven and what is not is in the
 [README](README.md#what-has-been-tested).
 
+## 0.3.1 - 2026-12-26
+
+### Fixed
+
+- Windows: a missing script layout could stop the entire recovery. Redirecting output to NUL closed the handle the
+  native layout generator used to print its errors. The generator now keeps its output handle on Windows.
+- A missing layout is looked up only once per generator until more code is loaded. A scene with many instances of
+  the same missing class no longer repeats the native error for each one.
+- Linux and macOS: trying to hide the generator's output when the process was almost out of file descriptors could
+  use up its last one.
+
 ## 0.3.0 - 2026-12-25
 
 ### Changed
