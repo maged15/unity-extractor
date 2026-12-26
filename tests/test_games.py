@@ -1,5 +1,5 @@
 """Whole runs on small games made up on the spot, with the commands a user types. No Unity and no game is needed."""
-import gc, json, re, subprocess, sys, tempfile, unittest
+import gc, json, re, struct, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
@@ -19,6 +19,19 @@ def thing(i, name, x, *components, father=0, children=()):
     return [(i, 1, {'m_Component': [{'component': ref(c)} for c in (i + 1, *components)], 'm_Name': name, 'm_IsActive': True}),
             (i + 1, 4, {'m_GameObject': ref(i), 'm_LocalRotation': {'x': 0.0, 'y': 0.0, 'z': 0.0, 'w': 1.0}, 'm_LocalPosition': {'x': x, 'y': 0.0, 'z': 0.0},
                         'm_LocalScale': {'x': 1.0, 'y': 1.0, 'z': 1.0}, 'm_Father': ref(father), 'm_Children': [ref(c) for c in children]})]
+
+
+def mesh(i, name, *parts):
+    """A Mesh with a part for each list of four corners."""
+    corners = [c for part in parts for c in part]
+    numbers = [4 * n + k for n in range(len(parts)) for k in (0, 1, 2, 0, 2, 3, 0, 3, 1, 1, 3, 2)]
+    return (i, 43, {'m_Name': name, 'm_IsReadable': True, 'm_IndexBuffer': struct.pack(f'<{len(numbers)}H', *numbers),
+                    'm_SubMeshes': [{'firstByte': 24 * n, 'indexCount': 12, 'firstVertex': 4 * n, 'vertexCount': 4} for n in range(len(parts))],
+                    'm_VertexData': {'m_VertexCount': len(corners), 'm_Channels': [{'dimension': 3 if k == 0 else 0} for k in range(14)], 'm_DataSize': b''.join(struct.pack('<3f', *c) for c in corners)}})
+
+
+def corners(size, x=0.0):
+    return [(x, 0.0, 0.0), (x + size, 0.0, 0.0), (x, size, 0.0), (x, 0.0, 1.0)]
 
 
 def scene(name, x, *more):
@@ -212,6 +225,74 @@ class Games(unittest.TestCase):
                 tank = read('Resources/units/Tank.prefab')
                 for words in ('m_Intensity: 3.5', 'm_LocalPosition: {x: 2.75, y: 0, z: 0}', 'm_Name: Wheel'):
                     self.assertIn(words, tank)
+
+    def test_an_update_in_place_leaves_objects_their_own_meshes(self):
+        self.update_static('own')
+
+    def test_an_update_in_place_leaves_objects_their_own_meshes_when_the_merged_one_is_in_the_scene(self):
+        self.update_static('own', inside=True)
+
+    def test_an_update_in_place_keeps_merged_meshes_merged(self):
+        self.update_static('merged', '--no-separate')
+
+    def update_static(self, form, *options, inside=False):
+        """A build draws static objects as parts of one merged mesh. Its numbers mean nothing in a project whose objects have their own meshes again."""
+        import smoke
+
+        def build(name, scenes, shipped=()):
+            """scenes: {path: [(object number, name, x, size)]}, the order being that in the merged mesh; shipped: other meshes"""
+            data = self.game(name, {path: [] for path in scenes})
+            for n, (path, things) in enumerate(scenes.items()):
+                objects = [(900, 104, {})]
+                for part, (i, title, x, _) in enumerate(things):
+                    objects += [*thing(i, title, x, i + 2, i + 3), (i + 2, 33, {'m_GameObject': ref(i), 'm_Mesh': ref(800) if inside else ref(1, 1)}),
+                                (i + 3, 23, {'m_GameObject': ref(i), 'm_Enabled': True, 'm_Materials': [ref(2, 1)], 'm_StaticBatchInfo': {'firstSubMesh': part, 'subMeshCount': 1}})]
+                whole = mesh(800 if inside else 1, 'Combined Mesh (root: scene)', *(corners(size, x) for _, _, x, size in things))
+                smoke.serialized(data / f'sharedassets{n}.assets', [(2, 21, {'m_Name': f'Stone{n}'}), *shipped] + [whole] * (not inside))
+                smoke.serialized(data / f'level{n}', objects + [whole] * inside, [f'sharedassets{n}.assets'])
+            return data.parent
+        old = build('old', {'Assets/Main.unity': [(10, 'Rock', 1.0, 1.0), (20, 'Post', 5.0, 2.0), (30, 'Gate', 7.0, 5.0)]})
+        new = build('new', {'Assets/Main.unity': [(40, 'Wall', 9.0, 3.0), (20, 'Post', 6.0, 2.0), (50, 'Boulder', 11.0, 1.0), (30, 'Gate', 7.0, 6.0), (60, 'Arch', 20.0, 7.0), (10, 'Rock', 1.0, 1.0)],
+                            'Assets/Second.unity': [(10, 'Tower', 2.0, 8.0), (20, 'Fence', 4.0, 3.0)]}, [mesh(5, 'ArchShape', corners(7.0))])
+        project, work = self.root / 'project', self.root / 'work'
+        self.good('recover', old, project, '--jobs', '1', *options)
+        (project / 'recovery-report.json').unlink()
+        rock = project / 'Assets/Mesh/Separated/Rock.asset'
+        was = rock.read_bytes() if form == 'own' else b''
+        r = self.run_tool('update', old, new, project, work, '--apply', self.root / 'backup', '--jobs', '1')
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:] + ''.join(p.read_text(encoding='utf-8', errors='replace')[-1500:] for p in sorted(work.glob('*.log'))))
+        files = {re.search('guid: (.*)', p.read_text(encoding='utf-8'))[1]: p.with_suffix('') for p in (project / 'Assets').rglob('*.meta')}
+
+        def drawn(path):
+            """{object: (its mesh file, first part, number of parts)}"""
+            docs = {m[1]: m[0] for m in re.finditer(r'(?ms)^--- !u!\d+ &(\d+)\n.*?(?=^--- |\Z)', (project / path).read_text(encoding='utf-8'))}
+            of = lambda d: re.search(r'm_GameObject: \{fileID: (\d+)\}', d)[1]
+            names = {i: re.search('m_Name: (.*)', d)[1] for i, d in docs.items() if '\nGameObject:' in d}
+            at = {of(d): files[re.search(r'm_Mesh: \{fileID: 4300000, guid: (\w+)', d)[1]] for d in docs.values() if '\nMeshFilter:' in d}
+            return {names[of(d)]: (at[of(d)], *(int(re.search(f'{k}: (.*)', d)[1]) for k in ('firstSubMesh', 'subMeshCount'))) for d in docs.values() if '\nMeshRenderer:' in d}
+        first, second = drawn('Assets/Main.unity'), drawn('Assets/Second.unity')
+        self.assertEqual((sorted(first), sorted(second)), (['Arch', 'Boulder', 'Gate', 'Post', 'Rock', 'Wall'], ['Fence', 'Tower']))
+        if form == 'merged':
+            self.assertEqual({n: x[1:] for n, x in first.items()}, {'Wall': (0, 1), 'Post': (1, 1), 'Boulder': (2, 1), 'Gate': (3, 1), 'Arch': (4, 1), 'Rock': (5, 1)})
+            self.assertEqual({n: x[1:] for n, x in second.items()}, {'Tower': (0, 1), 'Fence': (1, 1)})
+            self.assertEqual([len({x[0] for x in d.values()}) for d in (first, second)], [1, 1])
+            self.assertEqual(self.width(first['Rock'][0]), 26.0)                      # the whole scene, up to the end of the arch
+            return
+        self.assertEqual({x[1:] for x in (*first.values(), *second.values())}, {(0, 0)})
+        self.assertEqual({n: self.width(x[0]) for n, x in (*first.items(), *second.items())}, {'Rock': 1.0, 'Boulder': 1.0, 'Post': 2.0, 'Wall': 3.0, 'Fence': 3.0, 'Gate': 6.0, 'Arch': 7.0, 'Tower': 8.0})
+        self.assertEqual((first['Rock'][0], first['Boulder'][0], first['Arch'][0].name), (rock, rock, 'ArchShape.asset'))
+        self.assertEqual(first['Wall'][0], second['Fence'][0])                        # the same shape, whatever its object is called
+        self.assertEqual(rock.read_bytes(), was)
+        self.assertEqual([p.name for p in (project / 'Assets').rglob('*') if p.is_file() and b'Combined Mesh' in p.name.encode() + p.read_bytes()], [])
+        self.assertIn('m_LocalPosition: {x: 6, y: 0, z: 0}', (project / 'Assets/Main.unity').read_text(encoding='utf-8'))
+
+    def width(self, file):
+        """How far a mesh reaches along x."""
+        t = file.read_text(encoding='utf-8')
+        size, data = int(re.search('m_DataSize: (.*)', t)[1]), bytes.fromhex(re.search('_typelessdata: (.*)', t)[1])
+        self.assertEqual(size, len(data))
+        x = struct.unpack(f'<{size // 4}f', data)[::3]
+        return max(x) - min(x)
 
     def test_a_scene_outside_the_project_is_refused(self):
         import update

@@ -25,8 +25,8 @@ def mesh_data(r, sf, tree):
     return sm.MeshData(sf, inline(r.b, sf, 'Mesh', tree))
 
 
-def scene(r, i):
-    """Every batched renderer of a scene, with its geometry in the world."""
+def scene(r, i, keep=False):
+    """Every batched renderer of a scene, with its geometry in the world. `keep`: the scene stays loaded."""
     side = r.b.side
     sf = side.file(f'level{i}')
     todo, filters, unread = [], {}, []
@@ -69,8 +69,21 @@ def scene(r, i):
         t = r.b.target(sf, ptr) if ptr['m_PathID'] else None
         if t and t[1] is not None:
             rows.append((i, pid, mf, go, (t[1].name, t[2]), 'not readable'))
-    side.unload(f'level{i}')
+    if not keep:
+        side.unload(f'level{i}')
     return rows
+
+
+def own_space(x):
+    """(how far rounding can have moved them, the vertices in the object's own space) of a row of scene()."""
+    pos, m = x[9].astype('f8'), x[10]
+    inv = np.linalg.inv(m)
+    return (np.abs(pos).max() + 1) * sm.EPS * float(np.abs(inv[:3, :3]).sum(axis=1).max()), ((pos - m[:3, 3]) @ inv[:3, :3].T).astype('f4')
+
+
+def agree(a, b):
+    """Whether two of them, with the same triangles, are the same mesh."""
+    return float(np.abs(a[1] - b[1]).max()) <= sm.LIMIT * (a[0] + b[0])
 
 
 def originals(r, item):
@@ -99,8 +112,12 @@ def originals(r, item):
 
 def find(r, scenes):
     """Decide the mesh of every batched renderer. Sets r.batched {(level, object): change} and r.rebuilt [recipe]."""
+    decide(r, [x for part in r.map(scene, scenes) for x in part])
+
+
+def decide(r, rows):
+    """The same for these rows of scene()."""
     r.batched, r.rebuilt, r.unmerged = {}, [], set()
-    rows = [x for part in r.map(scene, scenes) for x in part]
     if not rows:
         return
     wanted = collections.defaultdict(set)
@@ -124,9 +141,7 @@ def find(r, scenes):
             stats['original mesh'] += 1
             r.batched[(level, mf)] = ('mesh', best[1], best[2])
         else:
-            inv = np.linalg.inv(m)
-            local = ((pos - m[:3, 3]) @ inv[:3, :3].T).astype('f4')
-            noise = (np.abs(pos).max() + 1) * sm.EPS * float(np.abs(inv[:3, :3]).sum(axis=1).max())
+            noise, local = own_space(x)
             groups[(x[7], x[8])].append((noise, len(r.rebuilt), x, local))
             stats['cut out'] += 1
         r.batched[(level, pid)], r.batched[(level, go)] = ('renderer',), ('object',)
@@ -134,7 +149,7 @@ def find(r, scenes):
         reps = []
         for noise, _, x, local in sorted(items, key=lambda v: v[0]):
             for rep in reps:
-                if float(np.abs(rep['at'] - local).max()) <= sm.LIMIT * (noise + rep['noise']):
+                if agree((rep['noise'], rep['at']), (noise, local)):
                     break
             else:
                 rep = {'at': local, 'noise': noise, 'mesh': x[4], 'part': x[6], 'matrix': x[10], 'name': sm.clean(x[11]), 'index': len(r.rebuilt)}

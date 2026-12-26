@@ -25,10 +25,11 @@ class NewScenes(recover.Recover):
         self.version = game_settings.unity_version(self.data)
         self.w = pf.Writer(out)
         self.missing, self.stats, self.notes = collections.Counter(), collections.Counter(), collections.defaultdict(list)
-        self.names, self.words, self.field_names, self.files, self.batched, self.prefabs = ef.PathNames(), {}, {}, {}, {}, {}
+        self.names, self.words, self.field_names, self.files, self.prefabs = ef.PathNames(), {}, {}, {}, {}
         self.lists_roots = tuple(int(x) for x in self.version.split('.')[:2]) >= (2022, 2)
         d = pickle.load(open(run / 'merge.pkl', 'rb'))
         links = pickle.load(open(run / 'links.pkl', 'rb'))['links']
+        self.batched, self.rebuilt_at, self.unmerged = d['own']             # objects that got their mesh out of a merged one
         self.index = pickle.load(open(run / 'project-index.pkl', 'rb'))
         self.at = {n: links[o] for n, o in d['pairs'].items() if o in links} | d['made']
         self.taken = {rel.lower() for rel in self.index.values()} | {p.relative_to(out).as_posix().lower() for p in out.rglob('*')}
