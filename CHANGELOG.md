@@ -18,6 +18,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 ### Changed
 
 - Sounds compressed as ADPCM are decoded about 40 times faster, to the same bytes.
+- Il2Cpp: divisions by a constant come back as divisions in many more cases: `a / 7`, `a % 360`, `a / 2`, `a % 8`, `a % 7 == 0`
+  and the like were right but written as the products and shifts that compilers make of them. Tables of floats and floats that
+  meet from several ways are written as floats, no longer as whole numbers read through a pointer.
+- Il2Cpp: methods that divide 8- and 16-bit numbers, or keep only the lower part of a 64-bit division, are recovered.
 
 ### Fixed
 
@@ -43,6 +47,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 - A game whose Addressables catalog is in the newer binary form is said to have one that this tool cannot read, instead of
   nothing being said. One bundle that lies in no folder no longer costs the whole catalog.
 - An export to a `.unitypackage` that fails leaves no half-written file that looks finished.
+- Il2Cpp: some methods came back with other results than the game's. A division by a constant was made of products that only look
+  like one, or lost upper bits; half of a register that was already overwritten got its old value back where two ways meet; 8- and
+  16-bit shifts by more than the width kept bits. Methods with more than 32 values at once on the stack could not run at all.
+- Il2Cpp: a table looked up with a byte was read as 256 entries, past its end, whatever the code before it had checked.
 - Own copies of packages (`--originals`): a folder with a `.git` in it was read with its whole history; one `package.json` or
   assembly definition that cannot be read stopped everything; two versions whose folders have one name counted as one. A method
   with `int[,]` among its parameters was never found. A package with long chains of small methods could take for ever, or stop
@@ -53,6 +61,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 
 ### Tested
 
+- The Il2Cpp recovery of plain calculations, against the processor: `tests/il2cpp_fuzz/run.py` writes random methods, compiles them
+  with clang or gcc, recovers them and compares what both return. In the last runs none of about 25,000 recovered methods differed.
+  519 of them are kept with their machine code and run as unit tests. Objects, strings and calls are not part of this.
 - Whole recoveries and an update in place run as tests now, on small games that are made up on the spot.
 - Compute shaders from Unity 2020.3, with builds made by that version: all 21 test kernels come back, from Vulkan and from OpenGL
   code, and return what the shipped programs returned. Unity 2020.3 itself compiles `firstbithigh` for Vulkan and OpenGL to another

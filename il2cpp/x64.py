@@ -1579,8 +1579,7 @@ class X64(Lifter):
 
     def stamp(self, v):
         """Note where a value was made, so that it can be kept in a variable there."""
-        if v.block is None and v.op not in ('const', 'fconst', 'param', 'undef', 'sp', 'phi', 'same'):
-            v.block, v.seq = self.b, self.seq
+        mc.placed(v, self.b, self.seq)
 
     def bytes_of(self, text):
         if text in PART:
@@ -1839,6 +1838,12 @@ class X64(Lifter):
     def do_cwde(self):
         self.put('eax', sx(self.reg('ax'), 32))
 
+    def do_cbw(self):
+        self.put('ax', sx(self.reg('al'), 16))
+
+    def do_cwd(self):
+        self.put('dx', binary('sar', self.reg('ax'), const(15, 8)))
+
     def do_cdq(self):
         self.put('edx', binary('sar', self.reg('eax'), const(31, 8)))
 
@@ -1972,7 +1977,11 @@ class X64(Lifter):
         def do(self, d, s='1'):
             x = as_int(self.value(d))
             y = tr(self.value(s, 1), 8)
-            r = binary(op, x, const(y.a & (x.w - 1), 8) if isc(y) else y)
+            n = y.a & (63 if x.w == 64 else 31) if isc(y) else 0                # of a byte or a short, more bits can be pushed out than there are
+            if n >= x.w and op in ('shl', 'shr'):
+                r = const(0, x.w)
+            else:
+                r = binary(op, x, const(min(n, x.w - 1) if op == 'sar' else n % x.w, 8) if isc(y) else y)
             if op in ('shl', 'shr', 'sar') and isc(y):
                 self.flag('result', r)
             else:
@@ -2039,8 +2048,20 @@ class X64(Lifter):
     def divide(kind):
         def do(self, s):
             y = as_int(self.value(s))
-            if y.w not in (32, 64):
-                raise Unknown('a division of small numbers')
+            if y.w == 8:                                                # what ax holds; the answer is in al, what is left over in ah
+                x, wider = as_int(self.reg('ax')), sx if kind == 's' else zx
+                r = [tr(E(kind + n, (wider(x, 32), wider(y, 32)), 32), 8) for n in ('div', 'rem')]
+                self.put('ax', insert(binary('shl', zx(r[1], 16), const(8, 8)), r[0]))
+                self.b.defs['flags'] = E('undef', 'flags')
+                return
+            if y.w == 16:
+                x, h, wider = as_int(self.reg('ax')), as_int(self.reg('dx')), sx if kind == 's' else zx
+                if kind == 'u' and not isc(h, 0) or kind == 's' and not (h.op == 'sar' and isc(h.a[1], 15) and same(h.a[0], x)):
+                    raise Unknown('a division of a wider number')
+                for r, n in ('ax', 'div'), ('dx', 'rem'):
+                    self.put(r, tr(E(kind + n, (wider(x, 32), wider(y, 32)), 32), 16))
+                self.b.defs['flags'] = E('undef', 'flags')
+                return
             lo, hi = ('eax', 'edx') if y.w == 32 else ('rax', 'rdx')
             x, h = as_int(self.reg(lo)), as_int(self.reg(hi))
             if kind == 'u' and not isc(h, 0) or kind == 's' and not (h.op == 'sar' and isc(h.a[1], y.w - 1) and same(h.a[0], x) or isc(h) and isc(x) or isc(h, 0) and known_bits(x) < x.w):

@@ -1504,9 +1504,12 @@ class Lifter:
             other, lower = self.partner(v)
             e = E('phi', [], 64, hint.get('f', False), hint.get('t'))
             a, c = (v, other) if lower else (other, v)
-            b.defs[a], b.defs[c] = low(e), high(e)
-            if b.defs[a].op == 'tr':
-                b.defs[a] = E('tr', (e,), 32)
+            halves = {a: low(e), c: high(e)}
+            if halves[a].op == 'tr':
+                halves[a] = E('tr', (e,), 32)
+            for x in halves:
+                if x == v or x not in b.defs:                       # the other half can have been given a new value here already
+                    b.defs[x] = halves[x]
             e.a = {'at': (b.index, v), 'of': (a, c), 'kind': 'pair', 'args': []}
         elif hint.get('scaled'):
             e = E('phi', {'at': (b.index, v), 'of': (v,), 'kind': 'scaled', 'size': hint['scaled'], 'rest': hint.get('rest', 0), 'args': []}, 32, False, INT)
@@ -1590,7 +1593,7 @@ class Lifter:
                     elif mc.known_bits(x) > e.w or x.f:
                         self.ban(e, 'narrow')
                     x = tr(as_int(x), e.w) if not x.f else x
-            if e.f and x.op == 'const':
+            if e.f and (x.op == 'const' or x.op == 'table' and len(x.a) == 3):
                 x = as_float(x)
             rows.append((q, x))
         e.a['args'] = rows
@@ -1692,6 +1695,11 @@ class Lifter:
             if hint.get('guess') and not hint.get('t') and not all(isc(x, 0) or x.t is not None and self.s.reference(x.t) for x in args):
                 self.ban(e, 'guess')
                 continue
+            if e.a.get('float') and not e.f and e.a['kind'] in ('whole', 'pair') and all(x.f or isc(x) or x.op == 'table' and len(x.a) == 3 or x.op == 'phi' and isinstance(x.a, dict) and x.a['kind'] == e.a['kind'] for x in args):
+                for x in args:                                              # nothing but constants come together, and they are read as floats
+                    if x.op == 'phi':
+                        x.a['float'] = True
+                note('f', True)
             v = at[1]
             partly = [real(x.a[1]).w for x in args if x.op == 'ins' and self.vague(x.a[0])] if e.a['kind'] in ('whole', 'narrow') else ()
             if partly:

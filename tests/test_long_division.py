@@ -55,7 +55,7 @@ class LongDivision(unittest.TestCase):
             s = rng.randrange(0, 40)
             m = max(1, (1 << 64 + s) // rng.choice((rng.randrange(2, 300), rng.randrange(2, 1 << 40))) + rng.randrange(-1, 3))
             for kind in (1, -1, 0):
-                d = mc.divisor_of_long(m, 64 + s, kind)
+                d = mc.divisor(m, 64 + s, *((-(1 << 63), (1 << 63) - 1) if kind == 1 else (1 - (1 << 63), 1 << 63) if kind else (0, MASK)))
                 if d is None:
                     continue
                 found += 1

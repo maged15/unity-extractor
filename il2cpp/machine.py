@@ -68,6 +68,7 @@ MASK = {1: 1, 8: 0xff, 16: 0xffff, 32: 0xffffffff, 64: (1 << 64) - 1}
 SIGN = lambda v, w: v - (1 << w) if v >> (w - 1) & 1 else v
 NOT = {'eq': 'ne', 'ne': 'eq', 'slt': 'sge', 'sge': 'slt', 'sgt': 'sle', 'sle': 'sgt', 'ult': 'uge', 'uge': 'ult', 'ugt': 'ule', 'ule': 'ugt',
        'feq': 'fne', 'fne': 'feq', 'flt': 'fnlt', 'fnlt': 'flt', 'fgt': 'fngt', 'fngt': 'fgt', 'fle': 'fnle', 'fnle': 'fle', 'fge': 'fnge', 'fnge': 'fge', 'ford': 'funo', 'funo': 'ford', 'fueq': 'fone', 'fone': 'fueq'}
+ARITHMETIC = {'add', 'sub', 'mul', 'and', 'or', 'xor', 'shl', 'shr', 'sar', 'tr', 'zx', 'sx', 'cmp', 'select', 'neg', 'not'}
 SWAP = {'eq': 'eq', 'ne': 'ne', 'slt': 'sgt', 'sgt': 'slt', 'sle': 'sge', 'sge': 'sle', 'ult': 'ugt', 'ugt': 'ult', 'ule': 'uge', 'uge': 'ule'}
 
 
@@ -115,9 +116,13 @@ def as_float(e):
     if e.op == 'undef':
         return E('undef', e.a, e.w, True)
     if e.op == 'const':
-        return fconst(struct.unpack('<f' if e.w == 32 else '<d', struct.pack('<I' if e.w == 32 else '<Q', e.a))[0], e.w)
+        v = struct.unpack('<f' if e.w == 32 else '<d', struct.pack('<I' if e.w == 32 else '<Q', e.a))[0]
+        if bits_of(v, e.w) == e.a:                                # some that are no numbers do not survive the way: those keep their bits
+            return fconst(v, e.w)
     if e.op == 'bits':
         return e.a[0]
+    if e.op == 'phi' and isinstance(e.a, dict):
+        e.a['float'] = True                                       # whoever made it can see what it was taken for
     if e.op == 'cat' and e.w == 64 and all(real(x).op == 'undef' for x in e.a):
         return E('undef', real(e.a[0]).a, 64, True)
     if e.op == 'cat' and e.w == 64 and all(real(x).op in ('const', 'fconst') for x in e.a):
@@ -138,6 +143,8 @@ def zx(e, w):
         return const(e.a, w)
     if e.op == 'zx':
         return E('zx', e.a, w)
+    if e.op == 'tr' and largest(e.a[0]) < 1 << e.w:                 # nothing was cut off
+        return zx(e.a[0], w)
     return E('zx', (e,), w)
 
 
@@ -149,6 +156,8 @@ def sx(e, w):
         return const(SIGN(e.a, e.w), w)
     if e.op == 'zx' and e.a[0].w < e.w:
         return zx(e.a[0], w)
+    if e.op == 'tr' and real(e.a[0]).op in ('srem', 'sdiv', 'sx', 'mul') and all(-1 << e.w - 1 <= v < 1 << e.w - 1 for v in span(e.a[0])):
+        return sx(e.a[0], w)
     return E('sx', (e,), w)
 
 
@@ -211,6 +220,10 @@ def tr(e, w):
         return tr(e.a[1], w) if e.a[1].w >= w else E('tr', (e,), w)
     if e.op == 'cat' and w <= 32:
         return tr(e.a[0], w)
+    if e.op in ('add', 'sub') and w < 32 and not e.f:
+        d = division(e.op, real(e.a[0]), real(e.a[1]), w)
+        if d is not None:
+            return tr(d, w)
     if e.op in ('add', 'sub', 'mul', 'and', 'or', 'xor') and w == 32 and e.w == 64 and not e.f and e.t is None:
         if e.lower is None:                                       # the low half of a sum needs only the low halves
             x, y = real(e.a[0]), real(e.a[1])
@@ -220,7 +233,7 @@ def tr(e, w):
         return binary('shl', tr(e.a[0], 32), e.a[1])
     if e.op in ('shr', 'sar') and w == 32 and e.w == 64 and isc(real(e.a[1])):
         if e.lower is None:
-            e.lower = quotient(e, real(e.a[1]).a) or E('tr', (e,), 32)
+            e.lower = E('tr', (e,), 32)
         return e.lower
     if e.f and w < e.w:
         return E('lo', (e,), w)
@@ -293,84 +306,59 @@ def alike(x, y, depth=0):
     return isinstance(x.a, tuple) and len(x.a) == len(y.a) and all(alike(p, q, depth + 1) if isinstance(p, E) and isinstance(q, E) else p == q for p, q in zip(x.a, y.a))
 
 
+# ---- divisions by a constant ---------------------------------------------------------------------
+# Compilers write them as a product with 2^n / d, rounded up, of which they drop n bits. Whether that is x / d depends on how large x can be:
+# a division is only named here where the numbers are the same for every x there can be.
+def largest(e, depth=0):
+    """An upper bound of a value, as a number without a sign."""
+    e = real(e)
+    if e.op == 'const':
+        return e.a
+    if e.op == 'zx' and depth < 8:
+        return largest(e.a[0], depth + 1)
+    if e.op == 'and' and depth < 8:
+        return min(largest(e.a[0], depth + 1), largest(e.a[1], depth + 1))
+    if e.op in ('shr', 'udiv', 'urem') and depth < 8 and isc(real(e.a[1])) and real(e.a[1]).a:
+        x, c = largest(e.a[0], depth + 1), real(e.a[1]).a
+        return x >> min(c, e.w) if e.op == 'shr' else x // c if e.op == 'udiv' else min(x, c - 1)
+    return (1 << e.w) - 1
+
+
+def span(e, depth=0):
+    """(the least, the most) a value can be, as a number with a sign."""
+    e = real(e)
+    half = 1 << e.w - 1
+    if e.op == 'const':
+        return (SIGN(e.a, e.w),) * 2
+    if e.op == 'sx' and depth < 8:
+        return span(e.a[0], depth + 1)
+    if e.op == 'tr' and depth < 8:
+        lo, hi = span(e.a[0], depth + 1)
+        if -half <= lo and hi < half:
+            return lo, hi
+    if e.op in ('sdiv', 'srem') and depth < 8 and isc(real(e.a[1])) and 0 < real(e.a[1]).a < half:
+        d, (lo, hi) = real(e.a[1]).a, span(e.a[0], depth + 1)
+        lo, hi = min(lo, 0), max(hi, 0)
+        return (-(-lo // d), hi // d) if e.op == 'sdiv' else (max(lo, 1 - d), min(hi, d - 1))
+    if e.op == 'mul' and depth < 8 and isc(real(e.a[1])):
+        ends = [v * SIGN(real(e.a[1]).a, e.w) for v in span(e.a[0], depth + 1)]
+        if -half <= min(ends) and max(ends) < half:
+            return min(ends), max(ends)
+    top = largest(e, depth)
+    return (0, top) if top < half else (-half, half - 1)
+
+
+def known_bits(e):
+    """An upper bound of a value, as a number of bits."""
+    return largest(e).bit_length()
+
+
 def scaled(e, ext):
     """(a, M) of a 64-bit product of an extended 32-bit value with a constant."""
     e = real(e)
     if e.op == 'mul' and isc(real(e.a[1])) and real(e.a[0]).op == ext and real(e.a[0]).a[0].w == 32:
         return real(real(e.a[0]).a[0]), SIGN(real(e.a[1]).a, 64)
     return None, 0
-
-
-def divisor(m, n, bits):
-    """d when multiplying by m and shifting by n divides every number of so many bits by d."""
-    if m <= 0:
-        return None
-    d = ((1 << n) + m - 1) // m
-    for d in (d, d - 1):
-        rest = m * d - (1 << n)
-        if d > 1 and (0 <= rest <= 1 << max(n - 32, 0) if bits == 32 else 0 < rest <= 1 << max(n - 31, 0)) and n >= 32:
-            return d
-    return None
-
-
-def quotient(e, n):
-    """An unsigned division compiled to a multiplication, as the division."""
-    a, m = scaled(e.a[0], 'zx')
-    if a is None or e.op != 'shr':
-        return None
-    d = divisor(m & MASK[64], n, 32)
-    return E('udiv', (a, const(d, 32)), 32) if d else None
-
-
-def signed_part(e):
-    """(a, M, n) of floor(a * M / 2^n) as 32-bit value, before the correction for negative numbers."""
-    e, more = real(e), 0
-    if e.op == 'sar' and e.w == 32 and isc(real(e.a[1])):
-        more, e = real(e.a[1]).a, real(e.a[0])
-    if e.op == 'add' and e.w == 32:                                 # the constant was too large to be a positive one
-        for x, y in ((e.a[0], e.a[1]), (e.a[1], e.a[0])):
-            a, m, n = signed_part(x) if real(x).op in ('tr', 'hi') else (None, 0, 0)
-            if a is not None and n == 32 and alike(a, y):
-                return a, m + (1 << 32), n + more
-        return None, 0, 0
-    if e.op == 'tr' and real(e.a[0]).op in ('shr', 'sar') and isc(real(real(e.a[0]).a[1])):
-        n = real(real(e.a[0]).a[1]).a
-        a, m = scaled(real(e.a[0]).a[0], 'sx')
-        if a is not None and n >= 32 and (real(e.a[0]).op == 'sar' or n == 32 or not more):
-            return a, m, n + more
-    if e.op == 'hi':
-        a, m = scaled(e.a[0], 'sx')
-        if a is not None:
-            return a, m, 32 + more
-    return None, 0, 0
-
-
-def division(x, y):
-    """x + y as a signed division, if that is what they are."""
-    for p, q in ((x, y), (y, x)):
-        a, m, n = signed_part(p)
-        if a is None:
-            continue
-        q = real(q)
-        sign = False
-        if q.op == 'shr' and isc(real(q.a[1]), 31):
-            sign = alike(q.a[0], a) or alike(q.a[0], p)
-        elif q.op == 'tr' and real(q.a[0]).op == 'shr' and isc(real(real(q.a[0]).a[1]), 63):
-            sign = alike(scaled(real(q.a[0]).a[0], 'sx')[0] or const(0), a) and scaled(real(q.a[0]).a[0], 'sx')[1] == m
-        d = divisor(m, n, 31) if sign and m > 0 else None
-        if d:
-            return E('sdiv', (a, const(d, 32)), 32)
-    return None
-
-
-def divisor_of_long(m, n, signed, bits=64):
-    """d when multiplying by m and dropping n bits divides every number of so many bits by d (for a negative one, once 1 is added)."""
-    for d in range((1 << n) // m, (1 << n) // m + 2) if m > 0 else ():
-        rest = m * d - (1 << n)
-        most = (1 << n - 63) - (signed < 0 and (1 << 63) % d == d - 1) if signed else 1 << n - bits    # by -d the smallest number counts too, one further out
-        if 1 < d < 1 << 63 and (signed and 1 or 0) <= rest <= most:
-            return d
-    return None
 
 
 def factor(e, op):
@@ -383,50 +371,246 @@ def factor(e, op):
     return None, 0
 
 
-def long_division(x, y):
-    """x + y as a signed division of a 64-bit number by a constant, if that is what they are."""
-    for p, q in ((x, y), (y, x)):
-        q, n, top = real(q), 64, real(p)
-        if q.op != 'shr' or not isc(real(q.a[1]), 63):
-            continue
-        if top.op == 'sar' and isc(real(top.a[1])):
-            n, top = n + real(top.a[1]).a, real(top.a[0])
-        a, m = factor(top, 'smulh')
-        m = SIGN(m, 64)
-        for u, v in (top.a, top.a[::-1]) if a is None and top.op == 'add' else (top.a,) if a is None and top.op == 'sub' else ():
-            a, m = factor(u, 'smulh')                                   # the constant was too large: the number itself is added, or taken away
-            if a is not None and alike(a, v):
-                m = SIGN(m, 64) + (1 << 64 if top.op == 'add' else -1 << 64)
-                break
-            a = None
-        d = divisor_of_long(abs(m), n, m > 0 or -1) if a is not None and any(alike(q.a[0], v) for v in ((a, p, top) if m > 0 else (p, top))) else None
-        if d:
-            return E('sdiv', (a, const(d if m > 0 else -d, 64)), 64)
+def divisor(m, n, lo, hi):
+    """d, when x * m / 2^n, rounded down, is x / d for every x from lo to hi: rounded towards zero, but 1 less where x is negative."""
+    if m <= 0:
+        return None
+    d = (1 << n) // m + 1 if lo < 0 else -(-(1 << n) // m)
+    if not 1 < d <= max(hi, -lo):
+        return None
+    rest = m * d - (1 << n)                                         # x * rest / 2^n is what the product is too large by: it shows first in the largest x just below a multiple of d
+    up, down = (v - (v + 1) % d for v in (hi, -lo))
+    return d if rest * up < 1 << n and rest * down <= 1 << n and rest * max(hi, -lo) < 2 << n else None
+
+
+def divided(x, m, n, w):
+    """x * m >> n, of numbers without a sign, as a division."""
+    d = divisor(m, n, 0, largest(x))
+    if d is None or not d & d - 1:
+        return None
+    x = real(x)
+    while True:
+        if x.op == 'zx' and real(x.a[0]).w >= 32 and d < 1 << real(x.a[0]).w:
+            x = real(x.a[0])
+        elif x.op == 'shr' and isc(real(x.a[1])) and d << real(x.a[1]).a < 1 << x.w:             # the zeros at the divisor's end were taken off first
+            d, x = d << real(x.a[1]).a, real(x.a[0])
+        else:
+            x = real(zx(x, max(x.w, 32)))
+            small = x.op == 'zx' and real(x.a[0]).w < 32                  # C# makes an int of a byte or a short first
+            q = E('sdiv' if small else 'udiv', (x, const(d, x.w)), x.w)
+            return zx(q, w) if x.w <= w else tr(q, w)
+
+
+def signed(e):
+    """The value that was widened."""
+    e = real(e)
+    while e.op == 'sx':
+        e = real(e.a[0])
+    return e
+
+
+def floored(e, b, depth=0):
+    """(a, m, n), when the low b bits of a value are those of a * m / 2^n, rounded down, whatever a is."""
+    e = real(e)
+    if e.w < b or e.f or depth > 6:
+        return None
+    if e.op in ('tr', 'zx', 'sx') and real(e.a[0]).w >= b:
+        return floored(e.a[0], b, depth + 1)
+    if e.op == 'hi' and not real(e.a[0]).f:
+        a, m, n = exact(e.a[0], depth + 1)
+        return a, m, n + 32
+    if e.op == 'smulh':
+        a, m = factor(e, 'smulh')
+        return (signed(a), SIGN(m, 64), 64) if a is not None else None
+    if e.op in ('shr', 'sar', 'mul') and isc(real(e.a[1])):
+        c = real(e.a[1]).a
+        if e.op == 'mul':
+            m, half = SIGN(c, e.w), 1 << e.w - 1
+            return (signed(e.a[0]), m, 0) if all(-half <= v * m < half for v in span(e.a[0])) else None
+        if 0 < c < e.w and (e.op == 'sar' or b <= e.w - c):                                       # which shift it was does not show in the lower bits
+            a, m, n = b <= e.w - c and floored(e.a[0], b + c, depth + 1) or exact(e.a[0], depth + 1)
+            return a, m, n + c
+    if e.op in ('add', 'sub'):
+        for u, v in ((e.a[0], e.a[1]), (e.a[1], e.a[0]))[:1 if e.op == 'sub' else 2]:              # the constant was too large: the number itself is added, or taken away
+            got = floored(u, b, depth + 1) if real(v).op != 'const' else None
+            if got and got[2] and alike(signed(v), got[0]):
+                a, m, n = got
+                return a, m + (1 << n if e.op == 'add' else -1 << n), n
     return None
+
+
+def exact(e, depth=0):
+    """(a, m, n), when a value, as a number with a sign, is a * m / 2^n, rounded down."""
+    e = signed(e)
+    got = floored(e, e.w, depth)
+    if got:
+        ends, half = [v * got[1] >> got[2] for v in span(got[0])], 1 << e.w - 1
+        if all(-half <= v < half for v in ends):
+            return got
+    return e, 1, 0
+
+
+def sign_of(q, mask=False, b=0):
+    """v, when a value is 1 where v is negative and 0 elsewhere (or -1 and 0), as far as its low b bits go."""
+    q = real(q)
+    while q.op in (('tr', 'sx') if mask else ('tr', 'zx', 'sx')) or q.op == 'ins' and 0 < b <= real(q.a[1]).w:
+        q = real(q.a[q.op == 'ins'])
+    if q.op != ('sar' if mask else 'shr') or not isc(real(q.a[1])):
+        return None
+    v, n = real(q.a[0]), real(q.a[1]).a
+    while not mask and v.op == 'zx' and real(v.a[0]).w > n:
+        v = real(v.a[0])
+    return v if n == v.w - 1 else None
+
+
+def divide(op, a, d, w):
+    """The low w bits of a signed division, in the width that C# divides in."""
+    n = max(32, w, a.w)
+    return tr(E(op, (sx(a, n), const(d, n)), n), w)
+
+
+def division(op, x, y, b):
+    """x + y, or x - y, as a signed division by a constant, when the low b bits are those of one."""
+    for p, q in (x, y), (y, x):
+        v = sign_of(q, op == 'sub', b)
+        if v is None:
+            continue
+        got = floored(p, b)
+        if got is None and p.op == 'tr' and b == 32 and real(p.a[0]).op == 'shr' and isc(real(real(p.a[0]).a[1])):
+            a, m, n = exact(real(p.a[0]).a[0])                                                    # `shr` instead of `sar` is what compilers write where only fewer bits of the result are used
+            got = a, m, n + real(real(p.a[0]).a[1]).a
+        if got is None or not got[2]:
+            continue
+        (a, m, n), (u, k, _) = got, exact(v)
+        if k * m <= 0 or not alike(u, a):
+            continue
+        lo, hi = span(a)
+        d = divisor(m, n, lo, hi) if m > 0 else divisor(-m, n, -hi, -lo)
+        if d and d < 1 << max(x.w, a.w) - 1:
+            return divide('sdiv', a, d if (m > 0) == (op == 'add' or p is x) else -d, x.w)
+    return None
+
+
+def rounding(t, a, k):
+    """True when t is 2^k - 1 where a is negative, and 0 elsewhere."""
+    t = real(t)
+    if k == 1:
+        v = sign_of(t)
+        return v is not None and v.w == t.w and alike(v, a)
+    if t.op not in ('shr', 'and') or not isc(real(t.a[1]), t.w - k if t.op == 'shr' else (1 << k) - 1):
+        return False
+    v = sign_of(t.a[0], True)
+    return v is not None and v.w == t.w and alike(v, a)
+
+
+def rounded(e, k):
+    """a, when a value is a, and 2^k - 1 more where a is negative: a shift by k then rounds towards zero."""
+    e = real(e)
+    if e.op == 'add':
+        return next((real(a) for a, t in (e.a, e.a[::-1]) if rounding(t, a, k)), None)
+    if e.op == 'select' and real(e.a[0]).op == 'cmp' and real(real(e.a[0]).a[2]).op == 'const':
+        (op, a, c), x, y = real(e.a[0]).a, real(e.a[1]), real(e.a[2])
+        if op in ('slt', 'sle'):
+            x, y = y, x
+        if isc(real(c), 0 if op in ('sge', 'slt') else MASK[e.w]) and op in ('sge', 'slt', 'sgt', 'sle') and alike(a, x) and y.op == 'add' and isc(real(y.a[1]), (1 << k) - 1) and alike(y.a[0], x):
+            return x
+    return None
+
+
+def divisible(op, x, y):
+    """A comparison that only says whether a number can be divided by a constant: the product with the inverse of an odd one is small just then."""
+    e, w, k, add = real(x), x.w, 0, 0
+    most = y.a - (op in ('ult', 'uge'))
+    if e.op == 'ror' and isc(real(e.a[1])):
+        e, k = real(e.a[0]), real(e.a[1]).a
+    if e.op == 'add' and isc(real(e.a[1])):
+        e, add = real(e.a[0]), real(e.a[1]).a
+    if w not in (32, 64) or e.op != 'mul' or not isc(real(e.a[1])) or not real(e.a[1]).a & 1 or most < 0:
+        return None
+    odd = pow(real(e.a[1]).a, -1, 1 << w)
+    d = odd << k
+    if not 1 < odd < 1 << w - 1 or d >= 1 << w - 1:
+        return None
+    ends = ((1 << w - 1) - 1) // odd >> k << k
+    kind = 'srem' if add and add == ends and most == 2 * ends >> k else 'urem' if not add and most == MASK[w] // d else None
+    return E('cmp', ('eq' if op in ('ult', 'ule') else 'ne', E(kind, (e.a[0], const(d, w)), w), const(0, w)), 1) if kind else None
+
+
+def placed(e, block, seq):
+    """Note where a value was made, and those it is worked out from that have no place yet: only then can it be kept in a variable there."""
+    todo = [e]
+    while todo:
+        e = todo.pop()
+        if e.block is None and e.op not in ('const', 'fconst', 'param', 'undef', 'sp', 'phi', 'same'):
+            e.block, e.seq = block, seq
+            if e.op in ARITHMETIC or e.op in ('sdiv', 'udiv', 'srem', 'urem'):
+                todo += [real(x) for x in e.a if isinstance(x, E)]
+
+
+def halved(e, found=None):
+    """True when a value is worked out from the upper half of a product of two 64-bit numbers."""
+    found = {} if found is None else found
+    e = real(e)
+    if id(e) not in found:
+        found[id(e)] = False
+        found[id(e)] = e.op in ('umulh', 'smulh') or e.op in ARITHMETIC and any(halved(x, found) for x in e.a if isinstance(x, E))
+    return found[id(e)]
+
+
+def completed(e, b):
+    """A value with the same low b bits, in which divisions stand for products whose upper bits were left out, as nothing asked for them."""
+    e = real(e)
+    if not halved(e):
+        return e
+    op, w, x, y = e.op, e.w, real(e.a[0]) if isinstance(e.a[0], E) else None, real(e.a[1]) if len(e.a) > 1 else None
+    c = y.a if y is not None and isc(y) else None
+    fit = lambda v: tr(v, w) if v.w > w else zx(v, w)
+    if op in ('umulh', 'smulh'):
+        a, m = factor(e, op)
+        return op == 'umulh' and a is not None and divided(a, m, 64, 64) or e
+    if op == 'cmp':
+        return compare(e.a[0], completed(y, y.w), completed(e.a[2], real(e.a[2]).w))
+    if op == 'select':
+        return select(completed(x, 1), completed(y, b), completed(e.a[2], b))
+    if op == 'neg':
+        return E('neg', (completed(x, b),), w)
+    if op == 'not':
+        return negate(completed(x, 1))
+    if op in ('tr', 'zx', 'sx'):
+        return {'tr': tr, 'zx': zx, 'sx': sx}[op](completed(x, min(b, x.w)), w)
+    if op in ('add', 'sub'):
+        return division(op, x, y, b) or binary(op, completed(x, b), completed(y, b))
+    if op == 'mul' and c or op == 'shl' and c is not None:
+        zeros = (c & -c).bit_length() - 1 if op == 'mul' else c
+        return binary(op, completed(x, b - zeros), y) if zeros < b else const(0, w)
+    if op == 'and' and c and c == -(c & -c) & MASK[w] and c & 1 == 0:                               # shifted down and up again
+        k = const((c & -c).bit_length() - 1, 8)
+        return binary('shl', completed(binary('shr', x, k), max(b - k.a, 1)), k)
+    if op == 'and' and c is not None:
+        return binary(op, completed(x, max(min(b, c.bit_length()), 1)), y)
+    if op in ('shr', 'sar') and c is not None:
+        if b + c > w:
+            return binary(op, completed(x, w), y)
+        while x.op == 'tr':                                                                     # what lies above does not count
+            x = real(x.a[0])
+        v = binary('shr', x, y)
+        return fit(binary('shr', completed(x, b + c), y) if halved(v) else v)
+    if op in ('mul', 'and', 'or', 'xor'):
+        return binary(op, completed(x, b), completed(y, b))
+    return e
 
 
 def times(e):
     """(x, factor) of a multiple."""
     e = real(e)
-    if e.op == 'mul' and isc(real(e.a[1])):
-        return real(e.a[0]), SIGN(real(e.a[1]).a, e.w)
-    if e.op == 'shl' and isc(real(e.a[1])):
-        return real(e.a[0]), 1 << real(e.a[1]).a
+    if e.op in ('mul', 'shl') and isc(real(e.a[1])):
+        c = real(e.a[1]).a
+        x, m = times(e.a[0])
+        if e.w == 64 and x.op not in ('udiv', 'sdiv'):                                             # of others the steps say where something lies
+            x, m = real(e.a[0]), 1
+        k = m * (SIGN(c, e.w) if e.op == 'mul' else 1 << c)
+        return x, SIGN(k & MASK[32], 32) if e.w == 32 else k
     return e, 1
-
-
-def known_bits(e):
-    """An upper bound of a value, as a number of bits."""
-    e = real(e)
-    if e.op == 'const':
-        return e.a.bit_length()
-    if e.op == 'zx':
-        return known_bits(e.a[0])
-    if e.op == 'and':
-        return min(known_bits(e.a[0]), known_bits(e.a[1]))
-    if e.op == 'shr' and isc(real(e.a[1])):
-        return max(known_bits(e.a[0]) - e.a[1].a, 0)
-    return e.w
 
 
 def binary(op, x, y):
@@ -458,11 +642,18 @@ def binary(op, x, y):
         v = y.a
         if op in ('add', 'sub', 'or', 'xor', 'shl', 'shr', 'sar', 'rol', 'ror') and v == 0:
             return x
+        if op in ('shl', 'mul') and w == 32 and x.op in ('shl', 'mul') and isc(real(x.a[1])) and (op == 'mul' or v < 32):       # x * 5 << 1
+            p, k = times(E(op, (x, y), w))
+            k &= MASK[w]
+            return E('mul', (p, const(k, w)), w) if k & (k - 1) or not k else E('shl', (p, const(k.bit_length() - 1, 8)), w) if k > 1 else p
         if op == 'and':
             if v == 0:
                 return const(0, w)
             if v == MASK[w]:
                 return x
+            k = (v & -v).bit_length() - 1
+            if k and v == -1 << k & MASK[w] and x.op == 'udiv' and isc(real(x.a[1])) and real(x.a[1]).a << k < 1 << w:          # x / 3 & ~3 is x / 12 * 4
+                return binary('shl', E('udiv', (x.a[0], const(real(x.a[1]).a << k, w)), w), const(k, 8))
             if x.op == 'zx' and x.a[0].w in (8, 16, 32) and v == MASK[x.a[0].w]:
                 return x
             for n in (8, 16, 32):
@@ -484,71 +675,60 @@ def binary(op, x, y):
             if x.op == 'sp':
                 return E('sp', x.a + SIGN(v, 64))
             if x.op == 'add' and isc(real(x.a[1])):
-                return binary('add', x.a[0], const(x.a[1].a + v, w))
-        if op in ('shr', 'sar') and x.op == 'shl' and isc(x.a[1], v) and w - v in (8, 16, 32):
+                return binary('add', x.a[0], const(real(x.a[1]).a + v, w))
+        if op in ('shr', 'sar') and x.op == 'shl' and isc(real(x.a[1]), v) and w - v in (8, 16, 32):
             return (zx if op == 'shr' else sx)(tr(x.a[0], w - v), w)
         if op == 'shr' and x.op == 'cat' and v == 32:
             return zx(as_int(x.a[1]), 64)
         if op == 'shr' and w == 64 and v == 32:
             return zx(high(x), 64)
-    if op in ('add', 'sub') and w in (32, 64) and x.op != 'const' and y.op != 'const' and x.t is None or op in ('add', 'sub') and w == 32:
+    p = real(x.a[0]) if op == 'shr' and x.op == 'tr' else x
+    if op == 'shr' and y.op == 'const' and y.a and (p.op == 'mul' and isc(real(p.a[1])) and largest(p.a[0]) * real(p.a[1]).a <= MASK[w] or x.op == 'umulh'):
+        a, m = (p.a[0], real(p.a[1]).a) if p.op == 'mul' else factor(x, 'umulh')
+        d = divided(a, m, y.a + (64 if x.op == 'umulh' else 0), w) if a is not None else None
+        if d is not None:
+            return d
+    if op == 'sar' and y.op == 'const' and 0 < y.a < w - 1:
+        a = rounded(x, y.a)
+        if a is not None:
+            return divide('sdiv', a, 1 << y.a, w)
+    if op in ('add', 'sub') and w in (32, 64) and x.op != 'const' and y.op != 'const' and (x.t is None or x.t.kind == 'prim' and x.t.value) or op in ('add', 'sub') and w == 32:
         (p, m), (q, n) = times(x), times(y)
         n = -n if op == 'sub' else n
-        if q.op in ('udiv', 'sdiv') and w == 32 and m == 1 and isc(real(q.a[1])) and real(q.a[1]).a == -n and alike(q.a[0], p):
-            return E(q.op[0] + 'rem', q.a, w)
-        if p.op in ('udiv', 'sdiv') and w == 32 and n == 1 and isc(real(p.a[1])) and real(p.a[1]).a == -m and alike(p.a[0], q):
-            return E(p.op[0] + 'rem', p.a, w)
+        for u, i, v, j in ((p, m, q, n), (q, n, p, m)):                 # x - x / d * d
+            t = real(u.a[0]) if u.op == 'tr' and w == 32 else u           # or its lower half
+            if t.op in ('udiv', 'sdiv') and j == 1 and isc(real(t.a[1])) and SIGN(real(t.a[1]).a, t.w) == -i and (alike(t.a[0], v) if t is u else alike(tr(t.a[0], 32), v)):
+                return tr(E(t.op[0] + 'rem', t.a, t.w), w)
         if alike(p, q) and p.op not in ('sp', 'const') and (p.t is None or p.w == 32):
-            return binary('shl', p, const((m + n).bit_length() - 1, 8)) if m + n > 0 and not (m + n) & (m + n - 1) else binary('mul', p, const(m + n, w))
-        if op == 'add' and w == 64:
-            d = long_division(x, y)
-            if d is not None:
-                return d
-        if op == 'add' and w == 64:
-            for u, v in ((x, y), (y, x)):                          # ((a - t) / 2 + t): an unsigned division by a constant of 65 bits
-                if u.op == 'shr' and isc(real(u.a[1]), 1) and real(u.a[0]).op == 'sub' and alike(real(u.a[0]).a[1], v):
+            k = m + n
+            return binary('shl', p, const(k.bit_length() - 1, 8)) if 0 < k <= MASK[w] and not k & (k - 1) else binary('mul', p, const(k, w))
+        if op == 'sub' and y.op == 'and' and isc(real(y.a[1])) and (k := (-real(y.a[1]).a & MASK[w]).bit_length() - 1) > 0 and real(y.a[1]).a == -1 << k & MASK[w]:
+            a = rounded(y.a[0], k)
+            if a is not None and alike(a, x):
+                return divide('srem', x, 1 << k, w)
+        if op == 'sub' and x.op == 'and' and isc(real(x.a[1])) and (k := real(x.a[1]).a.bit_length()) and real(x.a[1]).a == (1 << k) - 1:         # (a + t & 7) - t
+            a = rounded(x.a[0], k)
+            if a is not None and rounding(y, a, k):
+                return divide('srem', a, 1 << k, w)
+        d = division(op, x, y, w)
+        if d is not None:
+            return d
+        for u, v in ((x, y), (y, x)) if op == 'add' else ():         # ((a - t) / 2 + t): an unsigned division by a constant of one bit more than fits
+            if u.op == 'shr' and isc(real(u.a[1]), 1) and real(u.a[0]).op == 'sub' and alike(real(u.a[0]).a[1], v):
+                if w == 64:
                     a, m = factor(v, 'umulh')
-                    if a is not None and alike(a, real(u.a[0]).a[0]):
-                        return E('long', (a, m + (1 << 64), 65, E('add', (x, y), 64)), 64)
-        if op == 'add' and w == 32 and x.op == 'tr' == y.op and real(x.a[0]).w == 64 == real(y.a[0]).w:
-            for u, v in ((x, y), (y, x)):                          # only the lower half of the result is asked for: which shift it was does not show there
-                u, v = real(u.a[0]), real(v.a[0])
-                if u.op == 'shr' and isc(real(u.a[1])) and real(u.a[1]).a <= 32:
-                    u = E('sar', u.a, 64)
-                d = long_division(u, v)
-                if d is not None:
-                    return tr(d, 32)
-        if op == 'add' and w == 32:
-            d = division(x, y)
-            if d is not None:
-                return d
-            for u, v in ((x, y), (y, x)):                          # ((a - t) / 2 + t): an unsigned division by a constant of 33 bits
-                if u.op == 'shr' and isc(real(u.a[1]), 1) and real(u.a[0]).op == 'sub' and alike(real(u.a[0]).a[1], v):
+                else:
                     a, m = scaled(real(v.a[0]).a[0], 'zx') if v.op == 'tr' and real(v.a[0]).op == 'shr' and isc(real(real(v.a[0]).a[1]), 32) else scaled(v.a[0], 'zx') if v.op == 'hi' else (None, 0)
-                    if a is not None and alike(a, real(u.a[0]).a[0]):
-                        return E('long', (a, m + (1 << 32), 33, E('add', (x, y), 32)), 32)
-    if op == 'shl' and w == 64 and y.op == 'const' and x.op == 'add':
-        for u, v in (x.a, x.a[::-1]):                                  # the upper bits are pushed out: which shift it was does not show
-            u = real(u)
-            if u.op == 'shr' and isc(real(u.a[1])) and real(u.a[1]).a <= y.a:
-                d = long_division(E('sar', u.a, 64), v)
-                if d is not None:
-                    return binary('shl', d, y)
-    if op == 'shr' and x.op == 'umulh' and y.op == 'const':
-        a, m = factor(x, 'umulh')
-        d = divisor_of_long(m, 64 + y.a, False, min(known_bits(a), 64)) if a is not None else None
-        if d and a.op == 'shr' and isc(real(a.a[1])) and d << real(a.a[1]).a < 1 << 63:                # the zeros at the divisor's end were taken off first
-            return E('udiv', (a.a[0], const(d << real(a.a[1]).a, 64)), 64)
+                if a is not None and alike(a, real(u.a[0]).a[0]):
+                    return E('long', (a, m + (1 << w), w + 1, E('add', (x, y), w)), w)
+    if op == 'shl' and w == 64 and y.op == 'const' and x.op == 'add':        # the upper bits are pushed out: which shift it was does not show
+        d = division('add', *map(real, x.a), 64 - y.a)
+        if d is not None:
+            return binary('shl', d, y)
+    if op == 'shr' and x.op == 'long' and y.op == 'const':
+        d = divisor(x.a[1], x.a[2] + y.a, 0, largest(x.a[0]))
         if d:
-            return E('udiv', (a, const(d, 64)), 64)
-    if op == 'shr' and x.op == 'long' and x.w == 64 and y.op == 'const':
-        d = divisor_of_long(x.a[1], x.a[2] + y.a, False)
-        if d:
-            return E('udiv', (x.a[0], const(d, 64)), 64)
-    if op == 'shr' and x.op == 'long' and x.w == 32 and y.op == 'const':
-        d = divisor(x.a[1], x.a[2] + y.a, 32)
-        if d:
-            return E('udiv', (x.a[0], const(d, 32)), 32)
+            return E('udiv', (x.a[0], const(d, w)), w)
     if x.op == 'long' or y.op == 'long':
         x, y = (v.a[3] if v.op == 'long' else v for v in (x, y))
     if x.w == 1 or y.w == 1:
@@ -607,6 +787,10 @@ def compare(op, x, y):
             return const(1, 1)
         if op == 'ult':
             return const(0, 1)
+    if isc(y) and op in ('ult', 'ule', 'ugt', 'uge') and x.op in ('mul', 'add', 'ror'):
+        d = divisible(op, x, y)
+        if d is not None:
+            return d
     if isc(y, 1) and x.op == 'zx' and x.a[0].w == 1 and op in ('eq', 'ne'):
         return x.a[0] if op == 'eq' else negate(x.a[0])
     if x.op == 'zx' and isc(y) and x.a[0].w >= 8 and y.a <= MASK[x.a[0].w] and op in ('eq', 'ne', 'ult', 'ule', 'ugt', 'uge'):
