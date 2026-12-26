@@ -23,9 +23,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Wha
 - A recovery waited for ever when one of its processes was ended from outside: by Linux when the memory ran out, or by a crash in
   a library. What that process was doing is now done again, with fewer processes if the memory ran out. A scene, asset or
   Il2Cpp assembly that ends its process a second time is left out and named in the report.
+- Updating a project of another tool failed whenever the new build had a new scene. Its step had fallen behind the code it
+  shares with a recovery from scratch. Objects of a new scene that cannot be read are now named in its log.
+- `--paths` with such a project took only an older form of the file, not the one in the documentation, and stopped with an error.
+  Both forms work everywhere now, and a mistake in the file is named before anything is done.
+- Paths that a game's data records could lead out of the new project, and on Windows an archive's could too: a prepared "game"
+  could write anywhere. They stay inside now. Two scenes from outside `Assets` with one name no longer overwrite each other.
+- After a run that was stopped, or refused for a wrong scene number, the same folder was called "not empty".
+- Assets named like a Windows device (`aux`, `con`, `nul`) get an underscore; Windows cannot write such files.
+- Windows: updating a project of another tool looked for its files under paths written with `\`, which it does not have; folders
+  and streaming files got other GUIDs than on Linux and macOS; run from source, a shader with a name outside the Windows code
+  page came back as a property list only.
+- A game whose Addressables catalog is in the newer binary form is said to have one that this tool cannot read, instead of
+  nothing being said. One bundle that lies in no folder no longer costs the whole catalog.
+- An export to a `.unitypackage` that fails leaves no half-written file that looks finished.
 
 ### Tested
 
+- Whole recoveries and an update in place run as tests now, on small games that are made up on the spot.
 - Compute shaders from Unity 2020.3, with builds made by that version: all 21 test kernels come back, from Vulkan and from OpenGL
   code, and return what the shipped programs returned. Unity 2020.3 itself compiles `firstbithigh` for Vulkan and OpenGL to another
   number than later versions do, and does so again with the recovered code: a kernel that uses it gives the game's numbers in

@@ -44,7 +44,7 @@ def references(project, path):
                     if p.suffix.lower() in ('.asmdef', '.asmref'):
                         found.update(x.decode() for x in re.findall(rb'GUID:([0-9a-f]{32})', f.read()))
     if path.endswith(('.shader', '.compute')):                   # a decompiled shader includes files beside it
-        text = (project / path).read_text(errors='replace')
+        text = (project / path).read_text(encoding='utf-8', errors='replace')
         found.update(f'path:{posixpath.normpath(posixpath.join(posixpath.dirname(path), i))}' for i in re.findall(r'#include "([^"]+)"', text))
     return found
 
@@ -166,7 +166,8 @@ def main():
         print('\n'.join(sorted(chosen)))
         return
     now = int(time.time())
-    with open(a.out, 'xb') as raw, gzip.GzipFile('', 'wb', 6, raw, now) as z, tarfile.open(fileobj=z, mode='w', format=tarfile.USTAR_FORMAT) as t:
+    part = a.out.with_name(a.out.name + '.part')                  # an export that is stopped leaves no package that looks complete
+    with open(part, 'wb') as raw, gzip.GzipFile('', 'wb', 6, raw, now) as z, tarfile.open(fileobj=z, mode='w', format=tarfile.USTAR_FORMAT) as t:
         def put(name, data):
             i = tarfile.TarInfo(name)
             i.size, i.mtime = len(data), now
@@ -184,6 +185,7 @@ def main():
             put(f'{g}/asset', (a.project / q).read_bytes())
             put(f'{g}/asset.meta', f'fileFormatVersion: 2\nguid: {g}\nShaderIncludeImporter:\n  externalObjects: {{}}\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n'.encode())
             put(f'{g}/pathname', c.encode())
+    os.replace(part, a.out)
     print(f'{a.out}: {a.out.stat().st_size / 1e6:.1f} MB')
 
 

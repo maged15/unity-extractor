@@ -30,7 +30,7 @@ def decode(path):
     for i, (internal, provider, dep, _, _, primary, _) in enumerate(rows):
         if not d['m_ProviderIds'][provider].endswith('BundledAssetProvider'):
             continue
-        bundle = full(ids[rows[members[dep][0]][0]]).replace('\\', '/').rsplit('/', 1)[1] if dep >= 0 else ''
+        bundle = full(ids[rows[members[dep][0]][0]]).replace('\\', '/').rsplit('/', 1)[-1] if dep >= 0 else ''
         text = [k for k in of.get(i, []) if isinstance(k, str)]
         guid = next((k for k in text if re.fullmatch('[0-9a-f]{32}', k)), '')
         out.append({'internal': full(ids[internal]), 'address': names[primary], 'bundle': bundle,

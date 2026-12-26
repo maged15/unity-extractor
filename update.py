@@ -19,14 +19,17 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import changes, compare_player_data as cpd, game_settings, layouts, recover, unpack  # noqa: E402
+import changes, compare_player_data as cpd, game_settings, layouts, project_files, recover, unpack  # noqa: E402
 
 NOT_READY = 3                                                             # exit code: compared, but installing it would break something
 
 
 def scenes(game):
     side = cpd.Side(game, version=game_settings.unity_version(cpd.data_dir(game)))
-    return next(o for o in side.file('globalgamemanagers').objects.values() if o.type.name == 'BuildSettings').read_typetree()['scenes']
+    out = next(o for o in side.file('globalgamemanagers').objects.values() if o.type.name == 'BuildSettings').read_typetree()['scenes']
+    if wrong := [s for s in out if project_files.leads_out(s)]:             # they are looked up in the project and written to
+        raise SystemExit(f'the scene path {wrong[0]} in {game} leads out of the project')
+    return out
 
 
 def work_folder(work, project, *games):
@@ -107,6 +110,9 @@ def main():
     p.add_argument('--jobs', type=int, default=2, help='scenes compared at the same time (keep it low on a hard disk)')
     p.add_argument('--paths', help='JSON with the paths some assets should get')
     a = p.parse_args()
+    a.jobs = max(a.jobs, 1)
+    if a.paths:
+        project_files.chosen_paths(a.paths)                       # a mistake in it is said now, not after the first game
     work = a.work.resolve()
     work_folder(work, a.project, a.old, a.new)
     a.folders = a.old, a.new, a.project
@@ -161,7 +167,7 @@ def main():
     if absent:
         print(f'{len(absent)} scenes are not in the project and stay out, e.g. {absent[0]}')
     print(f'{len(both)} scenes to compare, {len(set(after) - set(before))} new, {len(set(before) - set(after))} no longer shipped', flush=True)
-    with ThreadPoolExecutor(max(a.jobs, 1)) as ex:
+    with ThreadPoolExecutor(a.jobs) as ex:
         list(ex.map(lambda k: step(f'scenes, part {k + 1} of {a.jobs}', f'scenes-{k}of{a.jobs}', HERE / 'patch_scenes.py', a.old, a.new, types, a.project, work / 'patches', *both[k::a.jobs]), range(a.jobs)))
     step('linking assets', 'links', HERE / 'link_assets.py', a.old, types, a.project, work)
     step('changed and new assets', 'assets', HERE / 'merge_assets.py', a.old, a.new, types, a.project, work, work / 'staged', *(['--paths', a.paths] if a.paths else []))

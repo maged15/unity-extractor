@@ -21,7 +21,7 @@ TYPE = re.compile(r'^[ \t]*(?:\[[^\]\n]*\]\s*)*(?:(?:public|internal|private|pro
 
 def guid_of(path):
     meta = Path(f'{path}.meta')
-    m = GUID.search(meta.read_text(errors='replace')) if meta.exists() else None
+    m = GUID.search(meta.read_text(encoding='utf-8', errors='replace')) if meta.exists() else None
     return m[1] if m else None
 
 
@@ -87,7 +87,7 @@ def shader_table(args):
             name = json.loads((folder / 'package.json').read_text(encoding='utf-8-sig'))['name']
             if name not in out and (found := shaders(folder)):
                 out[name] = found
-    Path(args[-1]).write_text(json.dumps(out, indent=0, sort_keys=True))
+    Path(args[-1]).write_text(json.dumps(out, indent=0, sort_keys=True), encoding='utf-8')
     print(len(out), 'packages,', sum(len(p.get('shaders', ())) for p in out.values()), 'shaders,', sum(len(p.get('compute', ())) for p in out.values()), 'compute shaders')
 
 
@@ -129,7 +129,7 @@ def main():
                                  **({'source': sources_of[info['name']]} if info['name'] in sources_of else {})}
     if more:
         out = later(json.loads(Path(args[-1]).read_text(encoding='utf-8')), out)
-    Path(args[-1]).write_text(json.dumps(out, indent=0, sort_keys=True))
+    Path(args[-1]).write_text(json.dumps(out, indent=0, sort_keys=True), encoding='utf-8')
     print(len(out), 'packages,', sum(len(p['assemblies']) for p in out.values()), 'assemblies,', sum(len(t) for p in out.values() for t in p['assemblies'].values()), 'classes')
 
 

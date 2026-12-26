@@ -160,14 +160,14 @@ def decompile(dxbc: bytes, stamp: str) -> str:
         try:
             src.write_bytes(dxbc)
             result = subprocess.run([str(D3DASM), str(src), '--emit', 'hlsl', '-o', str(part)],
-                                    capture_output=True, text=True, timeout=120)
+                                    capture_output=True, encoding='utf-8', errors='replace', timeout=120)
             if result.returncode:
                 raise RebuildError(f'd3dasm failed on {sha}: {result.stderr[:300]}')
             os.replace(part, out)
         finally:
             src.unlink(missing_ok=True)
             part.unlink(missing_ok=True)
-    text = out.read_text()
+    text = out.read_text(encoding='utf-8')
     if 'not decompiled' in text:
         raise RebuildError(f'{sha[:12]}: ' + re.search(r'not decompiled: (.*)', text).group(1))
     return plain_loops(text)
@@ -436,18 +436,18 @@ def rebuild_from(tree: dict, shader_path: Path, assets: Path, stamp: str, platfo
     lines.append('}')
 
     folder.mkdir(parents=True, exist_ok=True)
-    rel_folder = str(folder.relative_to(assets))
+    rel_folder = folder.relative_to(assets).as_posix()
     if visible:
-        (folder.parent / (folder.name + '.meta')).write_text(meta_folder(guid_for(rel_folder)))
+        (folder.parent / (folder.name + '.meta')).write_text(meta_folder(guid_for(rel_folder)), encoding='utf-8', newline='\n')
     for existing in folder.glob('*.hlsl'):
         if existing.name not in files:
             existing.unlink()
             existing.with_name(existing.name + '.meta').unlink(missing_ok=True)
     for fname, text in files.items():
-        (folder / fname).write_text(text)
+        (folder / fname).write_text(text, encoding='utf-8', errors='surrogateescape', newline='\n')
         if visible:
-            (folder / (fname + '.meta')).write_text(meta_include(guid_for(f'{rel_folder}/{fname}')))
-    shader_path.write_text('\n'.join(lines) + '\n')
+            (folder / (fname + '.meta')).write_text(meta_include(guid_for(f'{rel_folder}/{fname}')), encoding='utf-8', newline='\n')
+    shader_path.write_text('\n'.join(lines) + '\n', encoding='utf-8', errors='surrogateescape', newline='\n')
     whitelist['programs'] = len(files)
     whitelist['api'] = api
     return whitelist

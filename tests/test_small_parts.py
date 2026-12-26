@@ -2,7 +2,7 @@
 
 Everything here is made up on the spot, needs no UnityPy, no network, and writes only inside
 temporary folders."""
-import io, json, math, pickle, shutil, struct, sys, tempfile, unittest, zlib
+import ast, io, json, math, pickle, shutil, struct, sys, tempfile, unittest, zlib
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -287,6 +287,49 @@ class ProjectNamingAndVersions(unittest.TestCase):
         self.assertEqual(project_files.file_name('hello...world', limit=8), 'hello')
         self.assertEqual(project_files.file_name('normal.v2'), 'normal.v2')
         self.assertEqual(project_files.file_name('.hidden'), '.hidden')
+
+    def test_file_name_avoids_windows_devices(self):
+        """Windows takes these names for devices, with any extension: such a file cannot be written there, or checked out."""
+        for name, want in (('aux', 'aux_'), ('CON', 'CON_'), ('nul.v2', 'nul_.v2'), ('COM1', 'COM1_'), ('Lpt9 .x', 'Lpt9_ .x'),
+                           ('auxiliary', 'auxiliary'), ('my aux', 'my aux'), ('com', 'com'), ('COM10', 'COM10')):
+            self.assertEqual(project_files.file_name(name), want)
+
+    def test_recorded_paths_stay_in_the_project(self):
+        """Paths in a game's data are somebody else's: following one with .. in it writes over files that are none of the project's."""
+        for rel, want in (('Assets/../../a/b.mat', 'Assets/a/b.mat'), ('Assets\\..\\b.mat', 'Assets/b.mat'), ('Assets/./a//b.mat', 'Assets/a/b.mat'), ('Assets/.. /b.mat', 'Assets/b.mat'),
+                          ('Assets/What?: a "b".mat', 'Assets/What__ a _b_.mat'), ('Assets/.hidden/My File v1..2.mat', 'Assets/.hidden/My File v1..2.mat')):
+            self.assertEqual(project_files.inside(rel), want)
+        with tempfile.TemporaryDirectory() as d:
+            w = project_files.Writer(Path(d, 'project'))
+            for rel in '../out.txt', 'Assets/../../out.txt', str(Path(d, 'out.txt')):
+                with self.assertRaisesRegex(ValueError, 'is not in the project'):
+                    w.put(rel, 'x')
+            self.assertEqual(list(Path(d).iterdir()), [])
+
+    def test_chosen_paths_in_both_forms(self):
+        """The update in place asked for another form than the one the recovery writes and the documentation shows."""
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d, 'paths.json')
+            for form in ({'CAB-1/-5': 'Assets/A.mat', 'level0/7': 'Assets\\B.mat'}, {'Files': {'CAB-1': {'-5': 'Assets/A.mat'}, 'level0': {'7': 'Assets/B.mat'}}}):
+                p.write_text(json.dumps(form), encoding='utf-8-sig')
+                self.assertEqual(project_files.chosen_paths(p), {'cab-1/-5': 'Assets/A.mat', 'level0/7': 'Assets/B.mat'})
+            for wrong in ([], {'level0/7': 5}, {'level0/7': 'Library/A.mat'}, {'level0/7': 'C:/A.mat'}):
+                p.write_text(json.dumps(wrong), encoding='utf-8')
+                with self.assertRaisesRegex(SystemExit, '^--paths: '):
+                    project_files.chosen_paths(p)
+
+    def test_the_code_does_not_depend_on_the_system_it_runs_on(self):
+        """Windows reads and writes text in another encoding unless told, and writes paths with a backslash, which gives other GUIDs and finds nothing in a project."""
+        found = []
+        for p in sorted(p for d in ('.', 'il2cpp', 'shader_rebuild') for p in (ROOT / d).glob('*.py')):
+            for n in ast.walk(ast.parse(p.read_text(encoding='utf-8'))):
+                if not isinstance(n, ast.Call):
+                    continue
+                name, given = getattr(n.func, 'attr', None) or getattr(n.func, 'id', ''), {k.arg for k in n.keywords}
+                text = name in ('read_text', 'write_text') or isinstance(n.func, ast.Name) and name == 'open' and not any('b' in str(getattr(a, 'value', '')) for a in n.args[1:2]) or name in ('run', 'Popen') and 'text' in given
+                if text and 'encoding' not in given or name == 'str' and n.args and getattr(getattr(n.args[0], 'func', None), 'attr', '') == 'relative_to':
+                    found.append(f'{p.name}:{n.lineno} {ast.unparse(n)[:80]}')
+        self.assertEqual(found, [])
 
     def test_with_scenes_appends_in_order_and_skips_existing(self):
         """New scenes must be added to EditorBuildSettings in order without duplicating existing GUIDs."""

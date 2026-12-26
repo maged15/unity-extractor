@@ -1,0 +1,139 @@
+"""Whole runs on small games made up on the spot, with the commands a user types. No Unity and no game is needed."""
+import json, os, subprocess, sys, tempfile, unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent.parent
+SMOKE = HERE / 'packaging/smoke.py'
+sys.path[:0] = [str(HERE), str(SMOKE.parent), str(HERE / 'tests')]
+import project_files as pf  # noqa: E402
+
+NOTHING = {'m_FileID': 0, 'm_PathID': 0}
+
+
+def scene(name, x, *more):
+    """The objects of a scene with one GameObject at (x, 0, 0)."""
+    ref = lambda i: {'m_FileID': 0, 'm_PathID': i}
+    return [(3, 104, {}), (1, 1, {'m_Component': [{'component': ref(2)}], 'm_Name': name, 'm_IsActive': True}),
+            (2, 4, {'m_GameObject': ref(1), 'm_LocalRotation': {'x': 0.0, 'y': 0.0, 'z': 0.0, 'w': 1.0}, 'm_LocalPosition': {'x': x, 'y': 0.0, 'z': 0.0},
+                    'm_LocalScale': {'x': 1.0, 'y': 1.0, 'z': 1.0}}), *more]
+
+
+@unittest.skipUnless(SMOKE.is_file(), 'the packaging folder is not in the downloads')
+class Games(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.root = Path(d.name).resolve()
+
+    def game(self, name, scenes, assets=()):
+        """scenes: {project path: objects}, assets: objects of sharedassets0.assets"""
+        import smoke
+        data = self.root / name / 'Probe_Data'
+        smoke.small_game(data.parent)
+        smoke.serialized(data / 'globalgamemanagers', [(1, 141, {'scenes': list(scenes), 'm_Version': smoke.UNITY}), (2, 78, {}), (3, 129, {'companyName': 'Nobody', 'productName': 'Probe'})])
+        for i, objects in enumerate(scenes.values()):
+            smoke.serialized(data / f'level{i}', objects)
+        if assets:
+            smoke.serialized(data / 'sharedassets0.assets', assets)
+        return data
+
+    def run_tool(self, *args):
+        return subprocess.run([sys.executable, str(HERE / 'unity_extractor.py'), *map(str, args)], capture_output=True, encoding='utf-8', errors='replace', timeout=300)
+
+    def good(self, *args):
+        r = self.run_tool(*args)
+        self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-3000:])
+        return r
+
+    def problems(self, project):
+        return json.loads((project / 'recovery-report.json').read_text(encoding='utf-8'))['problems']
+
+    def test_no_recorded_path_or_name_leads_out_of_the_project(self):
+        data = self.game('game', {'Assets/../../outside/Main.unity': scene('One', 1.5), 'Packages/a/Main.unity': scene('Two', 2.5), 'Packages/b/Main.unity': scene('Three', 3.5)},
+                         [(1, 21, {'m_Name': 'aux'}), (2, 21, {'m_Name': 'Auxiliary'}), (3, 49, {'m_Name': 'con', 'm_Script': 'x'})])
+        (data / 'StreamingAssets/sub').mkdir(parents=True)
+        (data / 'StreamingAssets/sub/list.txt').write_text('shipped', encoding='utf-8')
+        out = self.root / 'below/project'
+        self.good('recover', data.parent, out, '--jobs', '1')
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['below', 'game'])
+        self.assertEqual([p.name for p in out.parent.iterdir()], ['project'])
+        got = {p.relative_to(out).as_posix(): p for p in out.rglob('*') if p.suffix in ('.unity', '.mat', '.txt') and p.parts[-2] != 'ProjectSettings'}
+        self.assertEqual(sorted(got), ['Assets/Material/Auxiliary.mat', 'Assets/Material/aux_.mat', 'Assets/Scenes/1/Main.unity', 'Assets/Scenes/Main.unity', 'Assets/StreamingAssets/sub/list.txt',
+                                       'Assets/TextAsset/con_.txt', 'Assets/TextAsset/note.txt', 'Assets/outside/Main.unity'])
+        for rel, name in (('Assets/outside/Main.unity', 'One'), ('Assets/Scenes/Main.unity', 'Two'), ('Assets/Scenes/1/Main.unity', 'Three')):      # none of them over another
+            self.assertIn(f'm_Name: {name}\n', got[rel].read_text(encoding='utf-8'))
+        self.assertIn(pf.guid_for('Assets/StreamingAssets/sub'), (out / 'Assets/StreamingAssets/sub.meta').read_text(encoding='utf-8'))           # the same on Windows
+        self.assertIn(pf.guid_for('Assets/StreamingAssets/sub/list.txt'), (out / 'Assets/StreamingAssets/sub/list.txt.meta').read_text(encoding='utf-8'))
+
+    def test_a_run_that_was_stopped_can_be_started_again(self):
+        import test_more
+        data, out = self.game('game', {'Assets/Main.unity': scene('One', 1.5)}), self.root / 'project'
+        packed = {p.name: p.read_bytes() for p in data.iterdir() if p.is_file()}
+        for n in packed:
+            (data / n).unlink()
+        (data / 'data.unity3d').write_bytes(test_more.unity_fs(packed))
+        r = self.run_tool('recover', data.parent, out, '--jobs', '1', '--scenes', '7')
+        self.assertIn('this game has scenes 0 to 0; --scenes asks for 7', r.stderr)
+        (out / '.unity-extractor/unpacked/Probe_Data').mkdir(parents=True)                  # what a run leaves that is not only refused but ended
+        (out / '.unity-extractor/unpacked/Probe_Data/level9').write_bytes(b'half')
+        self.good('recover', data.parent, out, '--jobs', '1')
+        self.assertTrue((out / 'Assets/Main.unity').is_file())
+        self.assertFalse((out / '.unity-extractor/unpacked').exists())
+        r = self.run_tool('recover', data.parent, out, '--jobs', '1')
+        self.assertIn('is not empty', r.stderr)
+
+    def test_mistakes_in_the_options_are_named(self):
+        data = self.game('game', {'Assets/Main.unity': scene('One', 1.5)})
+        wrong, away, taken = (self.root / n for n in ('wrong.json', 'away.json', 'taken'))
+        wrong.write_text('{"level0/1": ', encoding='utf-8')
+        away.write_text(json.dumps({'level0/1': 'Assets/../../x.mat'}), encoding='utf-8')
+        taken.write_text('a file', encoding='utf-8')
+        for out, more, text in ((self.root / 'out', ('--paths', self.root / 'none.json'), 'none.json cannot be read'), (self.root / 'out', ('--paths', wrong), 'wrong.json is not JSON'),
+                                (self.root / 'out', ('--paths', away), '"Assets/../../x.mat" for level0/1 is not a path below Assets/'), (taken, (), 'taken is a file, not a folder')):
+            r = self.run_tool('recover', data.parent, out, *more)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(text, r.stderr)
+            self.assertNotIn('Traceback', r.stderr)
+        self.assertFalse((self.root / 'out').exists())
+
+    def test_a_binary_addressables_catalog_is_named(self):
+        data, out = self.game('game', {'Assets/Main.unity': scene('One', 1.5)}), self.root / 'project'
+        (data / 'StreamingAssets/aa').mkdir(parents=True)
+        (data / 'StreamingAssets/aa/catalog.bin').write_bytes(bytes(range(200)))
+        self.good('recover', data.parent, out, '--jobs', '1')
+        (line,) = self.problems(out)['addressables catalog not readable']
+        self.assertTrue(line.startswith('catalog.bin: it is in the binary form'), line)
+
+    def test_a_project_of_another_tool_is_updated_in_place(self):
+        """Changed and new assets, a changed scene and a new one; the writer of new scenes had fallen behind the one for whole games and always failed."""
+        material = lambda i, name, queue: (i, 21, {'m_Name': name, 'm_CustomRenderQueue': queue})
+        text = lambda words: (50, 49, {'m_Name': 'words', 'm_Script': words})
+        old = self.game('old', {'Assets/Main.unity': scene('One', 1.5)}, [material(1, 'Stone', 2000), material(2, 'Wood', 2000), text('before')])
+        new = self.game('new', {'Assets/Main.unity': scene('One', 4.25), 'Assets/Levels/Second.unity': scene('Two', 7.0, (10, 74, {'m_Name': 'Swing', 'm_SampleRate': 60.0}))},
+                        [material(1, 'Stone', 2450), material(2, 'Wood', 2000), material(3, 'Iron: cast', 3000), material(4, 'Lead', 3000), text('after')])
+        project, work, paths = self.root / 'project', self.root / 'work', self.root / 'paths.json'
+        self.good('recover', old.parent, project, '--jobs', '1')
+        (project / 'recovery-report.json').unlink()                                          # what tells a project of this tool from others
+        (project / 'Assets/Material/Wood.mat').write_text((project / 'Assets/Material/Wood.mat').read_text(encoding='utf-8').replace('2000', '2222'), encoding='utf-8', newline='\n')
+        paths.write_text(json.dumps({'sharedassets0.assets/4': 'Assets/Metals/Lead.mat'}), encoding='utf-8')      # the form that a recovery takes and writes
+        r = self.run_tool('update', old.parent, new.parent, project, work, '--apply', self.root / 'backup', '--jobs', '0', '--paths', paths)
+        logs = ''.join(p.read_text(encoding='utf-8', errors='replace')[-1500:] for p in sorted(work.glob('*.log')))
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:] + logs)
+        read = lambda rel: (project / rel).read_text(encoding='utf-8')
+        for rel, words in (('Assets/Material/Stone.mat', 'm_CustomRenderQueue: 2450'), ('Assets/Material/Wood.mat', 'm_CustomRenderQueue: 2222'), ('Assets/Material/Iron_ cast.mat', 'm_CustomRenderQueue: 3000'),
+                           ('Assets/Metals/Lead.mat', 'm_CustomRenderQueue: 3000'), ('Assets/TextAsset/words.txt', 'after'), ('Assets/Main.unity', 'm_LocalPosition: {x: 4.25, y: 0, z: 0}'),
+                           ('Assets/Levels/Second.unity', 'm_LocalPosition: {x: 7, y: 0, z: 0}'), ('Assets/Levels/Second.unity', 'm_Name: Swing'),
+                           ('ProjectSettings/EditorBuildSettings.asset', 'Assets/Levels/Second.unity')):
+            self.assertIn(words, read(rel), rel)
+        self.assertIn('m_CustomRenderQueue: 2000', (self.root / 'backup/Assets/Material/Stone.mat').read_text(encoding='utf-8'))
+        self.assertNotIn('not readable', logs)
+
+    def test_a_scene_outside_the_project_is_refused(self):
+        import update
+        data = self.game('game', {'../../Main.unity': scene('One', 1.5)})
+        with self.assertRaisesRegex(SystemExit, 'leads out of the project'):
+            update.scenes(data.parent)
+
+
+if __name__ == '__main__':
+    unittest.main()

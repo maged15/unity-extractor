@@ -68,7 +68,7 @@ def find_compiler(editor=None):
                 return [str(host), str(d / 'DotNetSdkRoslyn/csc.dll')]
     host = shutil.which('dotnet')
     if host:
-        r = subprocess.run([host, '--list-sdks'], capture_output=True, text=True, env={**os.environ, 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'})
+        r = subprocess.run([host, '--list-sdks'], capture_output=True, encoding='utf-8', errors='replace', env={**os.environ, 'DOTNET_CLI_TELEMETRY_OPTOUT': '1'})
         rows = [m for m in re.finditer(r'^((\d+)\S*) \[(.*)\]$', r.stdout, re.M)]
         for m in sorted(rows, key=lambda m: order(m[1]), reverse=True):
             csc = Path(m[3]) / m[1] / 'Roslyn/bincore/csc.dll'

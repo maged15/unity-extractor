@@ -25,16 +25,16 @@ def windows():
 
 
 def linux():
-    with open('/proc/meminfo') as f:
+    with open('/proc/meminfo', encoding='ascii') as f:
         free = next(int(x.split()[1]) << 10 for x in f if x.startswith('MemAvailable'))
-    with open('/proc/self/statm') as f:
+    with open('/proc/self/statm', encoding='ascii') as f:
         size, resident, shared = map(int, f.read().split()[:3])
     return free, (resident - shared) * os.sysconf('SC_PAGE_SIZE')             # a game's files are shared by all that read them
 
 
 def mac():
     import resource
-    total = int(subprocess.run(['sysctl', '-n', 'hw.memsize'], capture_output=True, text=True, timeout=10).stdout)
+    total = int(subprocess.run(['sysctl', '-n', 'hw.memsize'], capture_output=True, encoding='ascii', timeout=10).stdout)
     return total // 2, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
 
 

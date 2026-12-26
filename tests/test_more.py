@@ -53,10 +53,12 @@ class GameFolders(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             a, to = Path(d, 'data.unity3d'), Path(d, 'to')
             to.mkdir()
-            a.write_bytes(unity_fs({'../outside': b'x'}))
-            with self.assertRaisesRegex(ValueError, 'unsafe name'):
-                unpack.archive(a, to)
+            for name in '../outside', '/outside', '\\outside', 'C:outside', 'C:\\outside', 'in\\..\\..\\outside', '':          # those of Windows on every system
+                a.write_bytes(unity_fs({name: b'x'}))
+                with self.assertRaisesRegex(ValueError, 'unsafe name', msg=name):
+                    unpack.archive(a, to)
             self.assertFalse(Path(d, 'outside').exists())
+            self.assertEqual(list(to.iterdir()), [])
 
 
 class OwnAssetBundles(unittest.TestCase):

@@ -71,10 +71,14 @@ class Recover:
         self.workers = workers.Workers(self)
         self.out = Path(a.project).resolve()
         self.shipped = Path(a.game).resolve()            # the game's own folder; self.game has its files unpacked
-        if self.out.exists() and any(self.out.iterdir()):
+        self.overrides = pf.chosen_paths(a.paths) if a.paths else {}             # what is wrong with the options is said before anything is done
+        scene_numbers(a.scenes or '')
+        temporary = self.out / '.unity-extractor/unpacked'
+        if self.out.exists() and not self.out.is_dir():
+            raise SystemExit(f'{self.out} is a file, not a folder')
+        if unpack.in_use(self.out):
             raise SystemExit(f'{self.out} is not empty')
         self.step(0.0, 'Opening the game')
-        temporary = self.out / '.unity-extractor/unpacked'
         atexit.register(lambda pid=os.getpid(): os.getpid() == pid and shutil.rmtree(temporary, True))
         self.game = unpack.loose(self.shipped, temporary)
         self.data = cpd.data_dir(self.game)
@@ -94,7 +98,6 @@ class Recover:
         self.at, self.files, self.taken, self.same = {}, {}, set(), {}
         self.folders = {f.lower(): f for f in ('Assets', 'Assets/Editor', 'Assets/Plugins', 'Assets/Resources', 'Assets/Scripts', 'Assets/StreamingAssets')}
         self.h, self.script_refs, self.words, self.field_names = {}, {}, {}, {}
-        self.overrides = {k.lower(): v for k, v in json.loads(Path(a.paths).read_text(encoding='utf-8-sig')).items()} if a.paths else {}
         self.names = ef.PathNames()
         self.skip_plugins = {x.strip().lower() for x in (a.skip_plugins or '').split(',') if x.strip()}
         self.ready()
@@ -174,6 +177,10 @@ class Recover:
                 self.catalog += catalog.decode(f)
             except Exception as e:  # noqa: BLE001
                 self.notes['addressables catalog not readable'].append(f'{f.name}: {type(e).__name__} {e}')
+        if not self.catalog:
+            for f in sorted((self.data / 'StreamingAssets').rglob('catalog*.bin')):
+                self.notes['addressables catalog not readable'].append(f'{f.name}: it is in the binary form of newer Addressables versions, which this tool does not know yet. '
+                                                                       'Its assets come back from their bundles, but their addresses, labels and original GUIDs are lost')
         for rel, why in side.bundles_left:
             self.notes['asset bundle not read'].append(f'{rel}: {why}')
         for rel in side.own_bundles:
@@ -211,8 +218,7 @@ class Recover:
             if k not in self.bare:                          # Resources paths are recorded in lower case: the others know the capitals
                 self.spell(rel)
         for i, rel in enumerate(self.scenes):
-            rel = self.spell(rel if rel.startswith('Assets/') else f'Assets/Scenes/{Path(rel).name}')
-            self.taken.add(rel.lower())
+            rel = self.free(rel if rel.startswith('Assets/') else f'Assets/Scenes/{Path(rel).name}')
             self.scene_files[i] = (rel, self.scene_guids.get(self.scenes[i]) or pf.guid_for(rel))
         if not self.a.no_join:
             joining.join(self)
@@ -250,8 +256,9 @@ class Recover:
         return rel if k in self.bare or not re.fullmatch(r'\.\w{1,16}', Path(rel).suffix) else rel[:-len(Path(rel).suffix)]
 
     def spell(self, rel):
-        """Folders whose names differ only in capitals are one folder to Unity: all paths use the spelling seen first."""
-        parts = rel.split('/')
+        """Folders whose names differ only in capitals are one folder to Unity: all paths use the spelling seen first.
+        What the game's data records is not followed out of the project."""
+        parts = pf.inside(rel).split('/')
         for n in range(1, len(parts)):
             f = '/'.join(parts[:n])
             parts[:n] = self.folders.setdefault(f.lower(), f).split('/')

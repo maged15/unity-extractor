@@ -191,8 +191,9 @@ class Files(unittest.TestCase):
         d |= {k: base64.b64encode(v).decode() for k, v in (('m_KeyDataString', keys), ('m_BucketDataString', buckets), ('m_EntryDataString', entries))}
         with tempfile.TemporaryDirectory() as t:
             p = Path(t, 'catalog.json')
-            p.write_text(json.dumps(d))
-            self.assertEqual(catalog.decode(p), [{'internal': 'Assets/Tank.prefab', 'address': 'tank', 'bundle': 'units_assets_all.bundle', 'group': 'units', 'guid': 'a' * 32, 'labels': ['units']}])
+            for bundle in 'x/units_assets_all.bundle', 'x\\units_assets_all.bundle', 'units_assets_all.bundle':        # the last in no folder
+                p.write_text(json.dumps({**d, 'm_InternalIds': ['Assets/Tank.prefab', bundle]}))
+                self.assertEqual(catalog.decode(p), [{'internal': 'Assets/Tank.prefab', 'address': 'tank', 'bundle': 'units_assets_all.bundle', 'group': 'units', 'guid': 'a' * 32, 'labels': ['units']}])
 
     def test_package_brings_what_an_asset_needs(self):
         with tempfile.TemporaryDirectory() as t:

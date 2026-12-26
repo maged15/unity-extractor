@@ -113,7 +113,7 @@ def dark():
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize') as k:
                 return not winreg.QueryValueEx(k, 'AppsUseLightTheme')[0]
         cmd = ['defaults', 'read', '-g', 'AppleInterfaceStyle'] if MAC else ['gsettings', 'get', 'org.gnome.desktop.interface', 'color-scheme']
-        return 'dark' in subprocess.run(cmd, capture_output=True, text=True, timeout=3).stdout.lower()
+        return 'dark' in subprocess.run(cmd, capture_output=True, encoding='utf-8', errors='replace', timeout=3).stdout.lower()
     except Exception:  # noqa: BLE001 -- a matter of taste only
         return False
 
@@ -399,7 +399,7 @@ class App:
         need = [re.split(r'[=<>]', l)[0].strip() for l in (HERE / 'requirements.txt').read_text(encoding='utf-8').splitlines() if l.strip()]
         code = 'import importlib.util as u, os, sys; sys.path += [p for p in [os.environ.get("UNITY_EXTRACTOR_NUMPY")] if p]; print(",".join(n for n in sys.argv[1:] if u.find_spec({"Pillow": "PIL"}.get(n, n)) is None))'
         try:
-            r = subprocess.run([self.python, '-c', code, *need], capture_output=True, text=True, timeout=60, **HIDDEN)
+            r = subprocess.run([self.python, '-c', code, *need], capture_output=True, encoding='utf-8', errors='replace', timeout=60, **HIDDEN)
             self.ready = [x for x in r.stdout.strip().split(',') if x] if r.returncode == 0 else need
         except (OSError, subprocess.SubprocessError):
             self.ready = need
@@ -462,7 +462,7 @@ class App:
             if inside:
                 self.say(self.out_note, 'Choose a place outside the game\'s own folder.', 'Bad')
                 ok = False
-            elif p.is_file() or p.is_dir() and any(p.iterdir()):
+            elif unpack.in_use(p):
                 self.say(self.out_note, 'This folder is not empty. Choose a new or empty one.', 'Bad')
                 ok = False
             else:
@@ -539,7 +539,7 @@ class App:
     def done_recover(self, code, out):
         f = out / 'recovery-report.json'
         if code or not f.exists():
-            return self.finish('The recovery did not finish', 'The last lines below say why. ' + ('The folder keeps what was written so far; empty it before you try again.' if out.exists() and any(out.iterdir()) else ''), 'Bad', out)
+            return self.finish('The recovery did not finish', 'The last lines below say why. ' + ('The folder keeps what was written so far; empty it before you try again.' if unpack.in_use(out) else ''), 'Bad', out)
         r = json.loads(f.read_text(encoding='utf-8'))
         w, a = r['written'], collections_of(r['assemblies'])
         rows = [(w.get('scenes', 0), 'scenes'), (w.get('prefab files', 0), 'prefabs'), (w.get('native files', 0) + sum(v for k, v in w.items() if k.startswith('raw ')), 'asset files'), (w.get('shader programs decompiled', 0), 'shader programs'),
@@ -831,7 +831,7 @@ class App:
         self.kept.update({k: v.get() for k, v in self.vars.items()})
         try:
             KEEP.parent.mkdir(parents=True, exist_ok=True)
-            KEEP.write_text(json.dumps(self.kept, indent=1))
+            KEEP.write_text(json.dumps(self.kept, indent=1), encoding='utf-8')
         except OSError:
             pass
 
