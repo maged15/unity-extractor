@@ -302,7 +302,7 @@ class InPlace(unittest.TestCase):
             p = Path(d, 'project/Assets/M.mat')
             p.parent.mkdir(parents=True)
             p.write_text(text)
-            self.assertEqual(install_staged.make_native({a.encode()}, Path(d, 'project'), Path(d, 'backup')), 1)
+            self.assertEqual(install_staged.make_native({a.encode()}, Path(d, 'project'), Path(d, 'backup')), {'Assets/M.mat'})
             self.assertEqual(p.read_text(), text.replace(f'{a}, type: 3', f'{a}, type: 2'))
             self.assertEqual(Path(d, 'backup/Assets/M.mat').read_text(), text)
 

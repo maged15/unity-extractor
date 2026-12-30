@@ -33,9 +33,10 @@ def with_scenes(text, new):
 
 
 def make_native(guids, project, backup, put=None):
-    """References to textures that became native assets: their type is 2 now. With the 3 of an imported file Unity finds nothing."""
+    """References to textures that became native assets: their type is 2 now. With the 3 of an imported file Unity finds nothing.
+    Returns the project files it changed, so that they are not compared with the staged ones."""
     put = put or changes.Changes(project, backup)
-    ref, count = re.compile(rb'(guid: ([0-9a-f]{32}), type: )3\}'), 0
+    ref, changed = re.compile(rb'(guid: ([0-9a-f]{32}), type: )3\}'), set()
     for p in sorted((project / 'Assets').rglob('*')):
         if p.suffix == '.meta' or not p.is_file():
             continue
@@ -45,9 +46,9 @@ def make_native(guids, project, backup, put=None):
         data = p.read_bytes()
         new = ref.sub(lambda m: m[1] + b'2}' if m[2] in guids else m[0], data)
         if new != data:
-            put.write(p.relative_to(project), new)
-            count += 1
-    return count
+            put.write(rel := p.relative_to(project), new)
+            changed.add(rel.as_posix())
+    return changed
 
 
 def main():
@@ -136,11 +137,10 @@ def main():
         if build is not None:
             put.write(settings, build)
         native = {s['guid'].encode() for s in swap}
-        if native:
-            make_native(native, project, backup, put)
+        touched = make_native(native, project, backup, put) if native else set()
         changes.to_disk([project / p.relative_to(staged) for p in files])
-        same = lambda p, q: q.stat().st_size == p.stat().st_size and (bool(native) or filecmp.cmp(p, q, shallow=False))
-        wrong = [str(p) for p in files if p.relative_to(staged).as_posix() != settings and not same(p, project / p.relative_to(staged))]
+        same = lambda p, q, rel: q.stat().st_size == p.stat().st_size and (rel in touched or filecmp.cmp(p, q, shallow=False))
+        wrong = [str(p) for p in files if (rel := p.relative_to(staged).as_posix()) != settings and not same(p, project / rel, rel)]
         if wrong:
             sys.exit(f'{len(wrong)} files read back differently, e.g. {wrong[0]}')
     backup.mkdir(parents=True, exist_ok=True)

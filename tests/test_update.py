@@ -219,6 +219,27 @@ class InPlace(Folder):
             self.install()
         self.assertEqual(e.exception.code, update.NOT_READY)
 
+    def test_every_file_is_read_back_even_when_a_texture_became_native(self):
+        """A texture made native turned the read-back of every other file into a check of its size: a write that kept the size and lost the bytes went through."""
+        self.prepare(new=False)
+        old = 'a' * 32
+        put(self.ours, 'Assets/Tex/T.png', 'png')
+        put(self.ours, 'Assets/Tex/T.png.meta', f'guid: {old}\n')
+        put(self.work, 'replaced-files.json', json.dumps([{'guid': old, 'old': 'Assets/Tex/T.png', 'new': 'Assets/Tex/T.asset'}]))
+        put(self.work, 'staged/Assets/Tex/T.asset', '%YAML 1.1\n--- !u!28 &2800000\nTexture2D:\n  m_Name: T\n')
+        put(self.work, 'staged/Assets/Tex/T.asset.meta', f'guid: {old}\n')
+        put(self.work, 'staged/Assets/Mat/M.mat', '%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Tex: {fileID: 2800000, guid: ' + old + ', type: 3}\n')
+        put(self.work, 'staged/Assets/Mat/M.mat.meta', 'guid: ' + 'e' * 32 + '\n')
+        real = changes.to_disk
+
+        def corrupt(paths):                                             # what a write that kept its size and lost its bytes would leave
+            (self.ours / 'Assets/Sub/Test.txt').write_text('UPDATED', encoding='utf-8', newline='\n')
+            real(paths)
+        with patch.object(changes, 'to_disk', corrupt), redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as e:
+            self.install('--apply', self.backup)
+        self.assertIn('read back differently', str(e.exception))
+        self.assertEqual((self.ours / 'Assets/Sub/Test.txt').read_text(), 'original')
+
 
 class Export(Folder):
     def test_an_export_that_fails_leaves_no_package(self):
