@@ -18,6 +18,9 @@ class Changes:
     put back when something fails on the way."""
     def __init__(self, project, backup):
         self.project, self.backup = Path(project), Path(backup)
+        here, there = self.project.resolve(), self.backup.resolve()
+        if there == here or here in there.parents:                    # Unity imports what lies under Assets/ and Packages/, old .meta files and all
+            raise SystemExit(f'{backup} lies inside the project; choose a folder outside it')
         self.saved, self.added, self.folders = {}, [], []               # {path in the project: whether its place was taken over by nothing}
 
     def keep(self, rel):
