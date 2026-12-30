@@ -116,6 +116,17 @@ class Merge(Folder):
         self.assertEqual(content(self.ours), before)
         self.assertFalse((self.ours / 'Assets/New').exists())
 
+    def test_a_backup_folder_inside_the_project_is_refused(self):
+        """Unity imports what is kept there, and every old .meta brings along the GUID that its file still has."""
+        for root in (self.base, self.ours):
+            put(root, 'Assets/a.txt', 'old')
+        put(self.theirs, 'Assets/a.txt', 'new')
+        before, m = content(self.ours), self.merge()
+        self.assertTrue(m.run())
+        with self.assertRaisesRegex(SystemExit, 'inside the project'):
+            m.apply(self.ours / 'Assets/Backup')
+        self.assertEqual(content(self.ours), before)
+
 
 class Steps(Folder):
     def test_a_step_is_known_by_what_it_was_made_from(self):
@@ -218,6 +229,13 @@ class InPlace(Folder):
         with self.assertRaises(SystemExit) as e:
             self.install()
         self.assertEqual(e.exception.code, update.NOT_READY)
+
+    def test_a_backup_folder_inside_the_project_is_refused(self):
+        self.prepare()
+        before = content(self.ours)
+        with self.assertRaisesRegex(SystemExit, 'inside the project'):
+            self.install('--apply', self.ours / 'Assets/Backup')
+        self.assertEqual(content(self.ours), before)
 
     def test_every_file_is_read_back_even_when_a_texture_became_native(self):
         """A texture made native turned the read-back of every other file into a check of its size: a write that kept the size and lost the bytes went through."""
