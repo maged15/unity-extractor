@@ -117,6 +117,16 @@ class Games(unittest.TestCase):
             self.assertNotIn('Traceback', r.stderr)
         self.assertFalse((self.root / 'out').exists())
 
+    def test_a_scene_range_written_backwards_is_refused(self):
+        """`1-0` was read as no scene at all: the run said it was done and wrote a project without its scenes."""
+        data = self.game('game', {'Assets/Main.unity': scene('One', 1.5)})
+        out = self.root / 'out'
+        r = self.run_tool('recover', data.parent, out, '--jobs', '1', '--scenes', '1-0')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('"1-0" is not a scene range', r.stderr)
+        self.assertNotIn('Traceback', r.stderr)
+        self.assertFalse(out.exists())
+
     def test_addressables_keep_their_path_guid_address_and_labels(self):
         import catalogs, smoke, test_more
         part = self.root / 'part'

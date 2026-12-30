@@ -51,7 +51,11 @@ def game_folder(path):
 def scene_list(text):
     """The typed scene numbers as the command takes them ('' for all), or None when they are not written like 0,3,7-9."""
     parts = [re.sub(r'\s', '', x) for x in text.split(',') if x.strip()]
-    return ','.join(parts) if all(re.fullmatch(r'\d+(-\d+)?', x) for x in parts) else None
+
+    def ok(x):
+        m = re.fullmatch(r'(\d+)(?:-(\d+))?', x)
+        return m and (m[2] is None or int(m[2]) >= int(m[1]))
+    return ','.join(parts) if all(ok(x) for x in parts) else None
 
 
 def package_file(text):
