@@ -66,7 +66,7 @@ class Window(unittest.TestCase):
 
     def test_scenes_that_cannot_be_read_are_not_left_out(self):
         """They were, and then the whole game was recovered."""
-        for text, want in ('', ''), (' ', ''), ('0', '0'), ('0, 3,7 - 9', '0,3,7-9'), ('0,', '0'), ('0;3', None), ('all', None), ('3-', None), ('-3', None):
+        for text, want in ('', ''), (' ', ''), ('0', '0'), ('0, 3,7 - 9', '0,3,7-9'), ('7-7', '7-7'), ('0,', '0'), ('0;3', None), ('all', None), ('3-', None), ('-3', None), ('9-7', None), ('3-1,0', None):
             self.assertEqual(self.app.scene_list(text), want, text)
             args = lambda: self.app.App.recover_args(types.SimpleNamespace(code=types.SimpleNamespace(current=lambda: 0), jobs=types.SimpleNamespace(get=lambda: '4'), number=str, flags={}, kept={},
                                                                            scenes=types.SimpleNamespace(get=lambda: text)))

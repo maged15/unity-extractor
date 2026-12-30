@@ -52,7 +52,10 @@ def scene_numbers(text):
         m = re.fullmatch(r'(\d+)(?:\s*-\s*(\d+))?', part)
         if not m:
             raise SystemExit(f'"{part}" is not a scene number; write them like 0,3,7-9')
-        out += range(int(m[1]), int(m[2] or m[1]) + 1)
+        lo, hi = int(m[1]), int(m[2] or m[1])
+        if hi < lo:
+            raise SystemExit(f'"{part}" is not a scene range; write it from the lower number to the higher one, like 7-9')
+        out += range(lo, hi + 1)
     return list(dict.fromkeys(out))
 
 
