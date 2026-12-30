@@ -127,6 +127,18 @@ class Games(unittest.TestCase):
         self.assertNotIn('Traceback', r.stderr)
         self.assertFalse(out.exists())
 
+    def test_recorded_resources_paths_get_names_that_windows_can_write(self):
+        """Windows takes con for a device and drops a dot or a space at the end of a name: a Resources path with one was written as recorded and could not be opened there."""
+        import smoke
+        data = self.game('game', {'Assets/Main.unity': scene('One', 1.5)})
+        smoke.serialized(data / 'resources.assets', [(1, 21, {'m_Name': 'con'}), (2, 21, {'m_Name': 'dot'})])
+        smoke.serialized(data / 'globalgamemanagers', [(1, 141, {'scenes': ['Assets/Main.unity'], 'm_Version': smoke.UNITY}), (2, 78, {}), (3, 129, {'companyName': 'Nobody', 'productName': 'Probe'}),
+                                                       (4, 147, {'m_Container': [('units/con', ref(1, 1)), ('dir ./dot', ref(2, 1))]})], ['resources.assets'])
+        out = self.root / 'out'
+        self.good('recover', data.parent, out, '--jobs', '1')
+        got = {p.relative_to(out).as_posix() for p in (out / 'Assets/Resources').rglob('*.mat')}
+        self.assertEqual(got, {'Assets/Resources/units/con_.mat', 'Assets/Resources/dir/dot.mat'})
+
     def test_addressables_keep_their_path_guid_address_and_labels(self):
         import catalogs, smoke, test_more
         part = self.root / 'part'

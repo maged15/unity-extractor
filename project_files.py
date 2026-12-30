@@ -16,9 +16,18 @@ def leads_out(path):
     return path.startswith(('/', '\\')) or '\\' in path or ':' in path or '..' in path.split('/')
 
 
+RESERVED = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+DEVICE = re.compile(r'(?i)^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?=\s*(\.|$))')          # to Windows these are devices, with any extension
+
+
+def _part(text):
+    """One part of a path as every system can write it: no reserved character, no dot or space at its end that Windows drops, not a device name."""
+    return DEVICE.sub(r'\1_', re.sub(r'[\s.]+$', '', RESERVED.sub('_', text)))
+
+
 def inside(rel):
     """A path recorded in a game's data, as one that stays in the project and that every system can write. Those of a real game stay as they are."""
-    return '/'.join(re.sub(r'[:*?"<>|\x00-\x1f]', '_', x) for x in re.split(r'[\\/]', rel) if x.strip('. '))
+    return '/'.join(_part(x) for x in re.split(r'[\\/]', rel) if x.strip('. '))
 
 
 def spelled(rel, folders):
@@ -52,11 +61,10 @@ def with_capitals(stem, name):
 
 
 def file_name(text, limit=120):
-    text = re.sub(r'[\s.]+$', '', re.sub(r'[\\/:*?"<>|\x00-\x1f]', '_', text).lstrip())
+    text = _part(RESERVED.sub('_', text).lstrip())
     while len(text.encode('utf-8', 'replace')) > limit:
         text = text[:-1]
-    text = re.sub(r'[\s.]+$', '', text)
-    return re.sub(r'(?i)^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?=\s*(\.|$))', r'\1_', text)          # to Windows these are devices, with any extension
+    return _part(text)
 
 
 def chosen_paths(file):
