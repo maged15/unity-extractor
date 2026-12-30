@@ -306,6 +306,18 @@ class ProjectNamingAndVersions(unittest.TestCase):
                     w.put(rel, 'x')
             self.assertEqual(list(Path(d).iterdir()), [])
 
+    def test_recorded_paths_get_names_that_windows_can_write(self):
+        """A device name or a dot or space at the end of a part: Windows refuses such a file or drops the character, so a project with one cannot even be checked out there."""
+        for rel, want in (('Assets/Resources/units/con.mat', 'Assets/Resources/units/con_.mat'), ('Assets/Resources/dir ./x.mat', 'Assets/Resources/dir/x.mat'),
+                          ('Assets/Resources/aux.', 'Assets/Resources/aux_'), ('Assets/Resources/Sub/NUL .txt', 'Assets/Resources/Sub/NUL_ .txt'),
+                          ('Assets/Resources/com1/x', 'Assets/Resources/com1_/x'), ('Assets/Resources/COM10/x', 'Assets/Resources/COM10/x')):
+            self.assertEqual(project_files.inside(rel), want)
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d, 'paths.json')
+            p.write_text(json.dumps({'level0/1': 'Assets/Resources/con.mat'}), encoding='utf-8')
+            with self.assertRaisesRegex(SystemExit, '^--paths: '):
+                project_files.chosen_paths(p)
+
     def test_chosen_paths_in_both_forms(self):
         """The update in place asked for another form than the one the recovery writes and the documentation shows."""
         with tempfile.TemporaryDirectory() as d:
