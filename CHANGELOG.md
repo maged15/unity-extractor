@@ -3,6 +3,28 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). What is proven and what is not is in the
 [README](README.md#what-has-been-tested).
 
+## 0.4.1 - 2026-12-31
+
+### Fixed
+
+- `--scenes` with a range written backwards, such as `1-0`, was read as no scenes: the run ended with exit code 0 and a project
+  without its scenes. Such a range stops with a message now, in the command and in the window.
+- Paths that a game records (the table of Resources, Addressables ids and `--originals` releases) kept names that Windows
+  cannot write: `con`, `aux`, `nul`, `com1` and the like with any extension, and a dot or space at the end of a part. They get
+  the same per-part scrub as names of objects now. `--paths` refuses such a path with the message it had for paths that cannot
+  be written.
+- Update in place: when a changed texture became a native asset, the read-back of the staged files compared only sizes,
+  because `make_native` rewrites the staged references from type 3 to the 2 of a native asset. Only the files it changed are
+  compared by size now; every other staged file is read back and compared byte for byte again.
+- `--apply` took a backup folder inside the project. Old files and their `.meta` files went under `Assets/`, where Unity imports
+  them and meets the GUIDs of the files they back up. A backup folder inside the project is refused now, in the three-way and in
+  the in-place update.
+
+### Changed
+
+- Prefab outlining keeps its reference check per layout in `functools.lru_cache` instead of a default dict keyed by `id`.
+- In the in-place update, the condition that decides what "the rest in place" clears writes its `and` in parentheses.
+
 ## 0.4.0 - 2026-12-27
 
 ### Added
