@@ -139,7 +139,7 @@ def main():
         (work / 'patches').mkdir()
     if not made.same('the rest in place', {**builds, 'files': others}):
         for p in work.iterdir():
-            if p.suffix in ('.done', '.pkl') and not p.name.startswith('scenes-') or p.name in ('new-scenes.json', 'replaced-files.json', 'removed-files.json'):
+            if (p.suffix in ('.done', '.pkl') and not p.name.startswith('scenes-')) or p.name in ('new-scenes.json', 'replaced-files.json', 'removed-files.json'):
                 p.unlink()
         shutil.rmtree(work / 'staged', ignore_errors=True)
     before, after = scenes(a.old), scenes(a.new)
