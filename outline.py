@@ -10,7 +10,7 @@ one whose root is such a copy becomes a variant of it.
 
 On request, objects that repeat without a shipped prefab get a new one, made from their first copy.
 """
-import collections, hashlib, re
+import collections, functools, hashlib, re
 
 import broken
 import unity_text as ut
@@ -153,11 +153,10 @@ def sources(r):
     return out
 
 
-def has_reference(node, memo={}):
-    k = id(node)
-    if k not in memo:
-        memo[k] = node, node.type.startswith('PPtr<') or node.type == 'ManagedReferencesRegistry' or any(has_reference(c) for c in node.children)
-    return memo[k][1]
+@functools.lru_cache(maxsize=None)
+def has_reference(node):
+    """Whether the layout of this value holds a reference anywhere below it."""
+    return node.type.startswith('PPtr<') or node.type == 'ManagedReferencesRegistry' or any(has_reference(c) for c in node.children)
 
 
 def alike(a, b, same):
